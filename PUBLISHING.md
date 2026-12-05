@@ -1,18 +1,18 @@
 # Publishing Guide for `ComfyUI-OrbitX2V` (GitHub + Comfy Registry + ComfyUI-Manager)
 
-## 1. Push Code & Tag First Release on GitHub
+## 1. Push Code & Tag Release on GitHub (`v0.4.0`)
 ```bash
 cd ComfyUI-OrbitX2V
 git status
 git add .
-git commit -m "Initial release of ComfyUI-OrbitX2V v0.3.0"
+git commit -m "feat(v0.4.0): add OrbitX2VLoadH3UNET, MiniMini-H3 workflows, and UMA probe support"
 git branch -M main
 git push -u origin main
-git tag -a v0.3.0 -m "ComfyUI-OrbitX2V v0.3.0"
-git push origin v0.3.0
+git tag -a v0.4.0 -m "ComfyUI-OrbitX2V v0.4.0"
+git push origin v0.4.0
 ```
 
-> Note: Make sure `orbit-x2v>=0.3.0` is published on PyPI first (or temporarily replace `orbit-x2v>=0.3.0` in `requirements.txt` with `git+https://github.com/OrientLuna/OrbitX2V.git` before PyPI upload completes).
+> Note: Make sure `orbit-x2v>=0.4.0` is published on PyPI first (or temporarily replace `orbit-x2v>=0.4.0` in `requirements.txt` with `git+https://github.com/OrientLuna/OrbitX2V.git` before PyPI upload completes).
 
 ---
 
@@ -53,6 +53,6 @@ Fork `https://github.com/ltdrdata/ComfyUI-Manager`, append this JSON block insid
         "https://github.com/OrientLuna/ComfyUI-OrbitX2V"
       ],
       "install_type": "git-clone",
-      "description": "Expert-granularity tiered VRAM/Host-RAM streaming nodes to run LingBot-Video-MoE-30B-A3B on 16 GB GPUs + 32 GB RAM and plan MAGI-2-114B deployments."
+      "description": "Native ComfyUI nodes for OrbitX2V: run co-designed MiniMini-H3 (FL2VA/Ref2VA/Regen2K), LingBot-Video-MoE, and UMA workloads cleanly, plus MAGI-2 deployment planning."
     }
 ```

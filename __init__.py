@@ -8,6 +8,7 @@ if __package__:
         OrbitX2VHardwareProbe,
         OrbitX2VLingBotLoader,
         OrbitX2VLingBotSampler,
+        OrbitX2VLoadH3UNET,
         OrbitX2VMagi2Planner,
     )
 else:
@@ -18,6 +19,7 @@ else:
         OrbitX2VHardwareProbe,
         OrbitX2VLingBotLoader,
         OrbitX2VLingBotSampler,
+        OrbitX2VLoadH3UNET,
         OrbitX2VMagi2Planner,
     )
 
@@ -28,5 +30,6 @@ __all__ = [
     "OrbitX2VHardwareProbe",
     "OrbitX2VLingBotLoader",
     "OrbitX2VLingBotSampler",
+    "OrbitX2VLoadH3UNET",
     "OrbitX2VMagi2Planner",
 ]

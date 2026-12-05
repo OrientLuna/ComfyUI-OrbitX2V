@@ -210,13 +210,17 @@ class OrbitX2VLingBotLoader:
         try:
             from orbit_x2v.adapters.lingbot import LingBotMoEAdapter
             from orbit_x2v.scheduler import StageIsolatedPipeline
+            from orbit_x2v.uma import resolve_runtime_policy
         except ImportError as exc:
             raise RuntimeError(
                 "Missing 'orbit-x2v' package or LingBot runtime dependency / 未检测到 orbit-x2v 引擎包或 LingBot 依赖。\n"
                 "请在当前 ComfyUI Python 环境中安装：\n"
-                "  pip install orbit-x2v  （如未发版可用 pip install -r requirements.txt）\n"
+                "  pip install \"orbit-x2v>=0.4.0\"  （或运行 pip install -r requirements.txt）\n"
                 f"原始错误 / Underlying error: {exc}"
             ) from exc
+
+        policy = resolve_runtime_policy(0)
+        eff_vae_tiling = bool(policy.tiled_vae) if policy.is_unified_memory else bool(vae_tiling)
 
         resolved_root = _resolve_model_root(model_root, hf_mirror=hf_mirror)
         if str(resolved_root) not in sys.path:
@@ -244,8 +248,8 @@ class OrbitX2VLingBotLoader:
         stage_pipe = StageIsolatedPipeline(
             pipe,
             device="cuda",
-            enable_vae_tiling=bool(vae_tiling),
-            enable_vae_slicing=bool(vae_tiling),
+            enable_vae_tiling=eff_vae_tiling,
+            enable_vae_slicing=eff_vae_tiling,
         )
         adapter = LingBotMoEAdapter.from_pretrained(
             resolved_root,
@@ -277,6 +281,7 @@ class OrbitX2VLingBotLoader:
                 "attn_backend": attn_backend,
                 "kernel_mode": kernel_mode,
                 "hf_mirror": hf_mirror,
+                "runtime_paradigm": policy.paradigm,
             },
         )
         _ACTIVE_HANDLE_CACHE[cache_key] = handle
@@ -509,6 +514,7 @@ class OrbitX2VHardwareProbe:
 
     def probe(self, gpu_index: int) -> tuple[str]:
         from orbit_x2v.hardware import detect_hardware, read_cgroup_available_mb
+        from orbit_x2v.uma import detect_unified_memory, resolve_runtime_policy
 
         vm = psutil.virtual_memory()
         payload: dict[str, Any] = {
@@ -519,6 +525,12 @@ class OrbitX2VHardwareProbe:
             "hf_endpoint": os.environ.get("HF_ENDPOINT", "https://huggingface.co"),
         }
         try:
+            _, uma_info = detect_unified_memory(int(gpu_index))
+            payload["uma_detection"] = uma_info
+            payload["resolved_policy"] = resolve_runtime_policy(int(gpu_index)).to_dict()
+        except Exception as exc:
+            payload["uma_detection"] = {"status": "unavailable", "reason": str(exc)}
+        try:
             hw = detect_hardware(int(gpu_index), measure_pcie=False)
             payload["gpu_hardware"] = hw.to_dict()
         except Exception as exc:
@@ -526,9 +538,85 @@ class OrbitX2VHardwareProbe:
         return (json.dumps(payload, indent=2),)
 
 
+class OrbitX2VLoadH3UNET:
+    """Load heterogeneous pruned/mixed-precision SVDQuant MiniMini-H3 / MiniMax-H3 UNET."""
+
+    CATEGORY = "OrbitX2V"
+    RETURN_TYPES = ("MODEL",)
+    RETURN_NAMES = ("model",)
+    FUNCTION = "load_unet"
+
+    @classmethod
+    def INPUT_TYPES(cls) -> dict[str, Any]:
+        try:
+            import folder_paths  # type: ignore
+
+            files = folder_paths.get_filename_list("diffusion_models") or [
+                "minimini-h3-fl2va-svdq-v1.0.safetensors"
+            ]
+        except Exception:
+            files = ["minimini-h3-fl2va-svdq-v1.0.safetensors"]
+        return {
+            "required": {
+                "unet_name": (files,),
+                "weight_dtype": (["default", "fp8_e4m3fn", "fp8_e4m3fn_fast", "fp8_e5m2"],),
+            },
+            "optional": {
+                "parallel_workers": ("INT", {"default": 8, "min": 1, "max": 16, "step": 1}),
+                "mlp_chunk_size": ("INT", {"default": 0, "min": 0, "max": 65536, "step": 1024}),
+                "runtime_paradigm": (["auto", "discrete_offload", "uma_resident"], {"default": "auto"}),
+            },
+        }
+
+    def load_unet(
+        self,
+        unet_name: str,
+        weight_dtype: str = "default",
+        parallel_workers: int = 8,
+        mlp_chunk_size: int = 0,
+        runtime_paradigm: str = "auto",
+    ):
+        import folder_paths  # type: ignore
+
+        try:
+            from orbit_x2v.dense.loader import load_pruned_diffusion_model
+            from orbit_x2v.dense.streaming import install_sequence_chunked_mlp
+            from orbit_x2v.uma import resolve_runtime_policy
+        except ImportError as exc:
+            raise RuntimeError(
+                "Missing 'orbit-x2v>=0.4.0' dense loader runtime / 缺少 orbit-x2v>=0.4.0 引擎包。\n"
+                "请在当前 ComfyUI Python 环境中执行：\n"
+                "  pip install -r custom_nodes/ComfyUI-OrbitX2V/requirements.txt\n"
+                f"原始错误 / Underlying error: {exc}"
+            ) from exc
+
+        model_options: dict[str, Any] = {}
+        if weight_dtype == "fp8_e4m3fn":
+            model_options["dtype"] = torch.float8_e4m3fn
+        elif weight_dtype == "fp8_e4m3fn_fast":
+            model_options["dtype"] = torch.float8_e4m3fn
+            model_options["fp8_optimizations"] = True
+        elif weight_dtype == "fp8_e5m2":
+            model_options["dtype"] = torch.float8_e5m2
+
+        override = None if runtime_paradigm == "auto" else runtime_paradigm
+        policy = resolve_runtime_policy(0, override_paradigm=override)
+
+        unet_path = folder_paths.get_full_path_or_raise("diffusion_models", unet_name)
+        model_patcher = load_pruned_diffusion_model(
+            unet_path,
+            model_options=model_options,
+            parallel_workers=int(parallel_workers),
+        )
+        if int(mlp_chunk_size) > 0 and policy.paradigm != "uma_resident":
+            install_sequence_chunked_mlp(model_patcher, chunk_size=int(mlp_chunk_size))
+        return (model_patcher,)
+
+
 NODE_CLASS_MAPPINGS = {
     "OrbitX2VLingBotLoader": OrbitX2VLingBotLoader,
     "OrbitX2VLingBotSampler": OrbitX2VLingBotSampler,
+    "OrbitX2VLoadH3UNET": OrbitX2VLoadH3UNET,
     "OrbitX2VMagi2Planner": OrbitX2VMagi2Planner,
     "OrbitX2VHardwareProbe": OrbitX2VHardwareProbe,
 }
@@ -536,6 +624,7 @@ NODE_CLASS_MAPPINGS = {
 NODE_DISPLAY_NAME_MAPPINGS = {
     "OrbitX2VLingBotLoader": "OrbitX2V LingBot-30B Loader",
     "OrbitX2VLingBotSampler": "OrbitX2V LingBot-30B Sampler",
+    "OrbitX2VLoadH3UNET": "OrbitX2V Load H3 UNET (MiniMini-H3)",
     "OrbitX2VMagi2Planner": "OrbitX2V MAGI-2 114B Planner (CPU)",
     "OrbitX2VHardwareProbe": "OrbitX2V Hardware Probe",
 }

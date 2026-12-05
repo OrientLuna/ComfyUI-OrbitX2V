@@ -39,6 +39,7 @@ OrbitLingBotHandle = pkg.OrbitLingBotHandle
 OrbitX2VHardwareProbe = pkg.OrbitX2VHardwareProbe
 OrbitX2VLingBotLoader = pkg.OrbitX2VLingBotLoader
 OrbitX2VLingBotSampler = pkg.OrbitX2VLingBotSampler
+OrbitX2VLoadH3UNET = pkg.OrbitX2VLoadH3UNET
 OrbitX2VMagi2Planner = pkg.OrbitX2VMagi2Planner
 
 
@@ -46,6 +47,7 @@ def test_node_mappings_and_hf_mirror_schema() -> None:
     expected = {
         "OrbitX2VLingBotLoader",
         "OrbitX2VLingBotSampler",
+        "OrbitX2VLoadH3UNET",
         "OrbitX2VMagi2Planner",
         "OrbitX2VHardwareProbe",
     }
@@ -91,6 +93,8 @@ def test_magi2_planner_and_hardware_probe_cpu() -> None:
     tele = json.loads(telemetry)
     assert tele["host_total_gb"] > 0
     assert "hf_endpoint" in tele
+    assert "uma_detection" in tele
+    assert "resolved_policy" in tele
 
 
 def test_lingbot_sampler_mocked_cpu(monkeypatch) -> None:
@@ -172,3 +176,67 @@ def test_example_workflow_json_valid() -> None:
     assert {"OrbitX2VLingBotLoader", "OrbitX2VLingBotSampler", "OrbitX2VHardwareProbe"} <= types_in_wf
     loader_node = next(n for n in data["nodes"] if n["type"] == "OrbitX2VLingBotLoader")
     assert len(loader_node["widgets_values"]) == 11
+
+    for wf_name in (
+        "minimini_h3_fl2va_16g.json",
+        "minimini_h3_ref2va_16g.json",
+        "minimini_h3_regen2k_1080p_balanced.json",
+    ):
+        wf = json.loads((ROOT / "example_workflows" / wf_name).read_text(encoding="utf-8"))
+        class_types = {node.get("class_type") for node in wf.values() if isinstance(node, dict)}
+        assert "OrbitX2VLoadH3UNET" in class_types, f"{wf_name} missing OrbitX2VLoadH3UNET"
+
+
+def test_load_h3_unet_node_mocked_cpu(monkeypatch) -> None:
+    called: dict[str, object] = {}
+    chunked_calls: list[int] = []
+    fake_folder_paths = types.ModuleType("folder_paths")
+    fake_folder_paths.get_filename_list = lambda _kind: ["minimini-h3-fl2va-svdq-v1.0.safetensors"]
+    fake_folder_paths.get_full_path_or_raise = lambda _kind, name: f"/mock/{name}"
+    monkeypatch.setitem(sys.modules, "folder_paths", fake_folder_paths)
+
+    import orbit_x2v.dense.loader as dense_loader
+    import orbit_x2v.dense.streaming as dense_streaming
+
+    def _fake_loader(unet_path, model_options=None, parallel_workers=8):
+        called["unet_path"] = unet_path
+        called["model_options"] = dict(model_options or {})
+        called["parallel_workers"] = parallel_workers
+        return {"ok": True}
+
+    def _fake_install_chunked(_patcher, chunk_size=16384):
+        chunked_calls.append(chunk_size)
+        return 1
+
+    monkeypatch.setattr(dense_loader, "load_pruned_diffusion_model", _fake_loader)
+    monkeypatch.setattr(dense_streaming, "install_sequence_chunked_mlp", _fake_install_chunked)
+
+    node = OrbitX2VLoadH3UNET()
+    schema = node.INPUT_TYPES()
+    assert "unet_name" in schema["required"]
+    assert {"parallel_workers", "mlp_chunk_size", "runtime_paradigm"} <= set(schema["optional"])
+
+    (res,) = node.load_unet(
+        "minimini-h3-fl2va-svdq-v1.0.safetensors",
+        "fp8_e4m3fn_fast",
+        parallel_workers=4,
+        mlp_chunk_size=8192,
+        runtime_paradigm="discrete_offload",
+    )
+    assert res == {"ok": True}
+    assert called["unet_path"] == "/mock/minimini-h3-fl2va-svdq-v1.0.safetensors"
+    assert called["model_options"] == {"dtype": torch.float8_e4m3fn, "fp8_optimizations": True}
+    assert called["parallel_workers"] == 4
+    assert chunked_calls == [8192]
+
+    # On uma_resident, chunking must be skipped automatically even if requested
+    chunked_calls.clear()
+    node.load_unet(
+        "minimini-h3-fl2va-svdq-v1.0.safetensors",
+        "default",
+        parallel_workers=6,
+        mlp_chunk_size=8192,
+        runtime_paradigm="uma_resident",
+    )
+    assert called["parallel_workers"] == 6
+    assert chunked_calls == []
