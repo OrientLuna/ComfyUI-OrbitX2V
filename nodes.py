@@ -640,6 +640,8 @@ def _attach_h3_block_streamer(model_patcher: Any, dm: Any, *, keep_gpu_blocks: i
     model_patcher._orbit_streamer_state = state
     model_patcher.load = _streamed_load
     model_patcher.model_size = lambda: streamed_vram_bytes
+    if hasattr(model_patcher, "is_dynamic"):
+        model_patcher.is_dynamic = lambda: False
     if hasattr(model_patcher, "partially_unload"):
         model_patcher.partially_unload = lambda *args, **kwargs: 0
     if callable(orig_unpatch):

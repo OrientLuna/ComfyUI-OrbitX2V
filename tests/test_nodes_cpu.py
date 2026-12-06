@@ -240,6 +240,9 @@ def test_load_h3_unet_node_mocked_cpu(monkeypatch) -> None:
         def model_size(self):
             return 999
 
+        def is_dynamic(self):
+            return True
+
         def unpatch_model(self, *a, **kw):
             streamer_events.append(("orig_unpatch",))
 
@@ -292,6 +295,7 @@ def test_load_h3_unet_node_mocked_cpu(monkeypatch) -> None:
     # keeps active when unpatch_weights=False, and closes when unpatch_weights=True.
     assert 0 < res.model_size() < 999
     assert res.model_size() == int(999 * (20 + 3.0) / 50)
+    assert res.is_dynamic() is False
     assert streamer_events == []
     res.load()
     res.unpatch_model(unpatch_weights=False)
@@ -313,5 +317,6 @@ def test_load_h3_unet_node_mocked_cpu(monkeypatch) -> None:
     assert called["parallel_workers"] == 6
     assert chunked_calls == []
     assert res_uma.model_size() == 999
+    assert res_uma.is_dynamic() is True
     res_uma.load()
     assert streamer_events == [("orig_load",)]
