@@ -1,6 +1,6 @@
 {
-  "last_node_id": 24,
-  "last_link_id": 27,
+  "last_node_id": 25,
+  "last_link_id": 28,
   "nodes": [
     {
       "id": 1,
@@ -289,7 +289,8 @@
           "name": "CLIP",
           "type": "CLIP",
           "links": [
-            1
+            1,
+            28
           ]
         }
       ],
@@ -610,8 +611,7 @@
           "name": "positive",
           "type": "CONDITIONING",
           "links": [
-            6,
-            15
+            6
           ]
         },
         {
@@ -1459,6 +1459,55 @@
         "format.codec": "auto",
         "codec": "auto"
       }
+    },
+    {
+      "id": 25,
+      "type": "CLIPTextEncode",
+      "pos": [
+        1740,
+        410
+      ],
+      "size": [
+        320,
+        140
+      ],
+      "flags": {},
+      "order": 24,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 28
+        },
+        {
+          "name": "text",
+          "type": "STRING",
+          "link": null,
+          "widget": {
+            "name": "text"
+          }
+        }
+      ],
+      "outputs": [
+        {
+          "name": "CONDITIONING",
+          "type": "CONDITIONING",
+          "links": [
+            15
+          ]
+        }
+      ],
+      "title": "Stage 2 Conditioning (No 576p Keyframe)",
+      "properties": {
+        "Node name for S&R": "CLIPTextEncode"
+      },
+      "widgets_values": [
+        "Rainy neon alley at night, wet asphalt reflecting glowing izakaya and ramen signs, steady camera tracking forward."
+      ],
+      "widgets_values_named": {
+        "text": "Rainy neon alley at night, wet asphalt reflecting glowing izakaya and ramen signs, steady camera tracking forward."
+      }
     }
   ],
   "links": [
@@ -1576,7 +1625,7 @@
     ],
     [
       15,
-      9,
+      25,
       0,
       19,
       1,
@@ -1677,6 +1726,14 @@
       24,
       0,
       "VIDEO"
+    ],
+    [
+      28,
+      3,
+      0,
+      25,
+      0,
+      "CLIP"
     ]
   ],
   "groups": [],

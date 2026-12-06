@@ -126,7 +126,14 @@
     "class_type": "BasicGuider",
     "inputs": {
       "model": ["2", 0],
-      "conditioning": ["10", 0]
+      "conditioning": ["26", 0]
+    }
+  },
+  "26": {
+    "class_type": "CLIPTextEncode",
+    "inputs": {
+      "clip": ["3", 0],
+      "text": "Rainy neon alley at night, wet asphalt reflecting glowing izakaya and ramen signs, steady camera tracking forward."
     }
   },
   "21": {

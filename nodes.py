@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ctypes
+import gc
 import json
 import logging
 import os
@@ -542,46 +544,104 @@ class OrbitX2VHardwareProbe:
 
 def _attach_h3_block_streamer(model_patcher: Any, dm: Any, *, keep_gpu_blocks: int) -> None:
     """Attach lazy 2-slot FixedSlotBlockStreamer that spins up on `.load()` and closes on unload/detach."""
-    from orbit_x2v.dense.streaming import FixedSlotBlockStreamer
+    from orbit_x2v.dense.streaming import FixedSlotBlockStreamer, _move_module_to_device
 
     state: dict[str, Any] = {"streamer": None}
-    orig_load = model_patcher.load
-    orig_model_size = model_patcher.model_size
+    orig_model_size = getattr(model_patcher, "model_size", None)
     orig_unpatch = getattr(model_patcher, "unpatch_model", None)
     orig_detach = getattr(model_patcher, "detach", None)
+    n_blocks = max(1, len(getattr(dm, "blocks", [])))
+    orig_size = int(orig_model_size()) if callable(orig_model_size) else 0
+    streamed_vram_bytes = (
+        int(orig_size * min(1.0, (max(0, int(keep_gpu_blocks)) + 3.0) / n_blocks))
+        if orig_size > 0
+        else 0
+    )
 
     def _release_streamer() -> None:
         streamer = state.get("streamer")
         if streamer is not None:
             state["streamer"] = None
+            was_cuda = bool(getattr(streamer, "is_cuda", False))
             try:
                 streamer.close()
             except Exception:
                 pass
+            del streamer
+            gc.collect()
+            if sys.platform.startswith("linux"):
+                try:
+                    ctypes.CDLL("libc.so.6").malloc_trim(0)
+                except Exception:
+                    pass
+            if was_cuda and torch.cuda.is_available():
+                try:
+                    torch.cuda.empty_cache()
+                except Exception:
+                    pass
+            offload_dev = getattr(model_patcher, "offload_device", torch.device("cpu"))
+            if was_cuda and dm is not None:
+                try:
+                    _move_module_to_device(dm, offload_dev)
+                except Exception:
+                    pass
+            model_obj = getattr(model_patcher, "model", None)
+            if model_obj is not None:
+                model_obj.device = offload_dev
+                model_obj.model_loaded_weight_memory = 0
+                model_obj.model_offload_buffer_memory = 0
 
     def _streamed_load(device_to=None, *args, **kwargs):
         if state["streamer"] is None:
             dev = device_to
             if dev is None and torch.cuda.is_available():
                 dev = torch.device("cuda:0")
+            if dev is not None and getattr(dev, "type", None) == "cuda":
+                try:
+                    import comfy.model_management as mm  # type: ignore
+
+                    keep_self = [
+                        lm
+                        for lm in getattr(mm, "current_loaded_models", ())
+                        if getattr(lm, "model", None) is model_patcher
+                    ]
+                    mm.free_memory(mm.get_total_memory(dev), dev, keep_loaded=keep_self)
+                    mm.soft_empty_cache()
+                except Exception:
+                    pass
             state["streamer"] = FixedSlotBlockStreamer(dm, keep_gpu_blocks=int(keep_gpu_blocks), device=dev)
+            model_obj = getattr(model_patcher, "model", None)
+            if model_obj is not None and dev is not None:
+                model_obj.device = dev
+                model_obj.model_loaded_weight_memory = streamed_vram_bytes
+                model_obj.model_offload_buffer_memory = 0
         return None
 
     def _streamed_unpatch(*args, **kwargs):
-        _release_streamer()
+        unpatch_weights = bool(kwargs["unpatch_weights"]) if "unpatch_weights" in kwargs else (
+            bool(args[1]) if len(args) > 1 else True
+        )
+        if unpatch_weights:
+            _release_streamer()
         if callable(orig_unpatch):
             return orig_unpatch(*args, **kwargs)
         return None
 
     def _streamed_detach(*args, **kwargs):
-        _release_streamer()
+        unpatch_all = bool(kwargs["unpatch_all"]) if "unpatch_all" in kwargs else (
+            bool(args[0]) if len(args) > 0 else True
+        )
+        if unpatch_all:
+            _release_streamer()
         if callable(orig_detach):
             return orig_detach(*args, **kwargs)
         return None
 
     model_patcher._orbit_streamer_state = state
     model_patcher.load = _streamed_load
-    model_patcher.model_size = lambda: 0
+    model_patcher.model_size = lambda: streamed_vram_bytes
+    if hasattr(model_patcher, "partially_unload"):
+        model_patcher.partially_unload = lambda *args, **kwargs: 0
     if callable(orig_unpatch):
         model_patcher.unpatch_model = _streamed_unpatch
     if callable(orig_detach):

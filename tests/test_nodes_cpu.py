@@ -192,6 +192,12 @@ def test_example_workflow_json_valid() -> None:
         h3_loaders = [n for n in ui_wf["nodes"] if n["type"] == "OrbitX2VLoadH3UNET"]
         assert len(h3_loaders) >= 1
         assert len(h3_loaders[0]["widgets_values"]) == 8
+        if wf_name == "minimini_h3_regen2k_1080p_balanced.json":
+            links_by_id = {lk[0]: lk for lk in ui_wf["links"]}
+            nodes_by_id = {n["id"]: n for n in ui_wf["nodes"]}
+            cond_link_id = next(inp["link"] for inp in nodes_by_id[19]["inputs"] if inp["name"] == "conditioning")
+            src_node = nodes_by_id[links_by_id[cond_link_id][1]]
+            assert src_node["type"] == "CLIPTextEncode"
 
     for wf_name in (
         "minimini_h3_fl2va_16g_api.json",
@@ -201,6 +207,14 @@ def test_example_workflow_json_valid() -> None:
         wf = json.loads((api_dir / wf_name).read_text(encoding="utf-8"))
         class_types = {node.get("class_type") for node in wf.values() if isinstance(node, dict)}
         assert "OrbitX2VLoadH3UNET" in class_types, f"{wf_name} missing OrbitX2VLoadH3UNET"
+        if wf_name == "minimini_h3_ref2va_16g_api.json":
+            ref_inputs = wf["5"]["inputs"]
+            assert "ref_images" not in ref_inputs
+            assert ref_inputs["ref_images.ref_image_1"] == ["20", 0]
+            assert ref_inputs["ref_images.ref_image_2"] == ["21", 0]
+        if wf_name == "minimini_h3_regen2k_1080p_balanced_api.json":
+            cond_src_id = wf["19"]["inputs"]["conditioning"][0]
+            assert wf[cond_src_id]["class_type"] == "CLIPTextEncode"
 
 
 def test_load_h3_unet_node_mocked_cpu(monkeypatch) -> None:
@@ -274,12 +288,16 @@ def test_load_h3_unet_node_mocked_cpu(monkeypatch) -> None:
     assert called["model_options"] == {"dtype": torch.float8_e4m3fn, "fp8_optimizations": True}
     assert called["parallel_workers"] == 4
     assert chunked_calls == [8192]
-    # Lazy streamer activates only on `.load()` and closes on `.unpatch_model()`
-    assert res.model_size() == 0
+    # Streamer reports proportional resident VRAM budget; activates lazily on `.load()`,
+    # keeps active when unpatch_weights=False, and closes when unpatch_weights=True.
+    assert 0 < res.model_size() < 999
+    assert res.model_size() == int(999 * (20 + 3.0) / 50)
     assert streamer_events == []
     res.load()
-    res.unpatch_model()
-    assert streamer_events == [("init", 20, 50), ("close",), ("orig_unpatch",)]
+    res.unpatch_model(unpatch_weights=False)
+    assert streamer_events == [("init", 20, 50), ("orig_unpatch",)]
+    res.unpatch_model(unpatch_weights=True)
+    assert streamer_events == [("init", 20, 50), ("orig_unpatch",), ("close",), ("orig_unpatch",)]
 
     # On uma_resident, chunking and streaming must both be skipped automatically
     chunked_calls.clear()
