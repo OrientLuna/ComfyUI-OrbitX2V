@@ -1,4 +1,5 @@
-orbit-x2v>=0.4.0
+orbit-x2v>=0.4.1
+comfy-kitchen>=0.2.42
 huggingface-hub>=0.24
 diffusers>=0.31
 accelerate>=0.33

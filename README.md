@@ -1,4 +1,4 @@
-# ComfyUI-OrbitX2V (`v0.4.0`)
+# ComfyUI-OrbitX2V (`v0.4.1`)
 
 > **[中文安装与使用指南 / Chinese Guide](README_zh.md)**
 
@@ -39,24 +39,41 @@ pip install -r requirements.txt
 pip install git+https://github.com/Disty0/sdnq.git
 ```
 
+### Runtime Requirements (Required for `MiniMini-H3`)
+
+- Running `MiniMini-H3-Ref2VA v1.0` (which contains 128 `w3a8_int8` 8-entry codebook layers) requires **a ComfyUI release supporting `w3a8_int8`** AND **`comfy-kitchen >= 0.2.42`** (`pip install -U "comfy-kitchen>=0.2.42"`).
+- On physical `16 GB` GPUs without `comfy_aimdo` DynamicVRAM enabled, launch ComfyUI with **`--reserve-vram 3.5`** (or `--lowvram`) when running multi-image `MiniMaxH3ReferenceToVideo` so 32B Qwen3-VL has enough headroom in Stage 1.
+
 ## Example Workflows (`example_workflows/`)
 
-| Workflow File | Model | Description |
-| :--- | :--- | :--- |
-| [`example_workflows/minimini_h3_fl2va_16g.json`](example_workflows/minimini_h3_fl2va_16g.json) | `MiniMini-H3-FL2VA v1.0` | API workflow for T2V / I2V / First-Last-Frame (`1024×576×124f` + 32 kHz audio) |
-| [`example_workflows/minimini_h3_ref2va_16g.json`](example_workflows/minimini_h3_ref2va_16g.json) | `MiniMini-H3-Ref2VA v1.0` | API workflow for multi-image / image+audio reference conditioning (`MiniMaxH3ReferenceToVideo`) |
-| [`example_workflows/minimini_h3_regen2k_1080p_balanced.json`](example_workflows/minimini_h3_regen2k_1080p_balanced.json) | `MiniMini-H3-Regen2K v1.0` | API workflow for `1080p` Stage-2 refinement with CJK/Hanzi signage preservation (`sigmas = 0.5, 0.3, 0.12, 0.0`) |
-| [`example_workflows/lingbot_30b_16g_t2v.json`](example_workflows/lingbot_30b_16g_t2v.json) | `LingBot-30B` | UI workflow running 30B MoE on `16 GB` GPU + `30–32 GB` RAM |
+- **`example_workflows/ui/`**: Standard ComfyUI Canvas workflows (drag-and-drop directly into the browser).
+- **`example_workflows/api/`**: Headless API Prompt JSONs (Dev Mode → *Load (API Format)* or `/prompt` queue scripts).
+
+| Workflow File | Format | Description |
+| :--- | :---: | :--- |
+| [`example_workflows/ui/minimini_h3_fl2va_16g.json`](example_workflows/ui/minimini_h3_fl2va_16g.json) | UI Canvas | `MiniMini-H3-FL2VA v1.0` T2V / I2V / First-Last-Frame (`1024×576×124f` + 32 kHz audio) |
+| [`example_workflows/ui/minimini_h3_ref2va_16g.json`](example_workflows/ui/minimini_h3_ref2va_16g.json) | UI Canvas | `MiniMini-H3-Ref2VA v1.0` Multi-image / AV reference (`MiniMaxH3ReferenceToVideo`) |
+| [`example_workflows/ui/minimini_h3_regen2k_1080p_balanced.json`](example_workflows/ui/minimini_h3_regen2k_1080p_balanced.json) | UI Canvas | `MiniMini-H3-Regen2K v1.0` `1080p` refinement + Fast 24L VAE + CJK/Hanzi schedule (`0.5, 0.3, 0.12, 0.0`) |
+| [`example_workflows/ui/lingbot_30b_16g_t2v.json`](example_workflows/ui/lingbot_30b_16g_t2v.json) | UI Canvas | `LingBot-30B` MoE (`832×480` on `16 GB` GPU + `30–32 GB` RAM) |
+| `example_workflows/api/minimini_h3_*_api.json` | API Prompt | Headless API equivalents for all three `MiniMini-H3` graphs |
 
 ## Included Nodes (`OrbitX2V`)
 
 | Node | Purpose |
 | :--- | :--- |
-| **`OrbitX2VLoadH3UNET`** | Loads heterogeneous pruned, mixed-precision, and SVDQuant checkpoints across **`MiniMini-H3`** and compatible **`MiniMax-H3`** models, with parallel mmap loading and optional activation chunking |
+| **`OrbitX2VLoadH3UNET`** | Loads heterogeneous pruned, mixed-precision, and SVDQuant checkpoints across **`MiniMini-H3`** and compatible **`MiniMax-H3`** models, with parallel mmap loading, optional `mlp_chunk_size`, 2-slot `keep_gpu_blocks` block streaming (`-1` auto or `0..50` for `8G/12G` GPUs & `16G` 2K Regen2K), plus `sage_fp8_attention` and `step_cache_thresh` |
 | **`OrbitX2VLingBotLoader`** | Loads LingBot-Video-MoE with built-in `hf_mirror` selector, UMA-aware tiling policy, and single-slot eviction cache |
 | **`OrbitX2VLingBotSampler`** | Runs isolated Text Encode → MoE Denoise → VAE Decode; outputs `[T, H, W, 3]` `float32` `IMAGE` batch + optional MP4 + JSON telemetry |
 | **`OrbitX2VMagi2Planner`** | Pure-CPU capacity planner for MAGI-2 (`single` / `dual_pp`) |
 | **`OrbitX2VHardwareProbe`** | Inspects local GPU VRAM, host RAM, cgroup headroom, UMA detection/policy, and active `HF_ENDPOINT` |
+
+## Troubleshooting FAQ
+
+| Symptom / Error | Cause | Fix |
+| :--- | :--- | :--- |
+| `ValueError: Unsupported quantization format: w3a8_int8` or `codebook must have shape (16,), got (8,)` | Older ComfyUI or `comfy-kitchen <= 0.2.40` lacks 8-entry `w3a8_int8` support | Upgrade ComfyUI to a `w3a8_int8`-capable version and run `pip install -U "comfy-kitchen>=0.2.42"` |
+| Physical `16 GB` GPU OOMs inside `CLIPLoader` / multi-image `MiniMaxH3ReferenceToVideo` | Without `comfy_aimdo` DynamicVRAM, Stage-1 32B Qwen3-VL vision encoding needs extra reserved headroom | Start ComfyUI with `--reserve-vram 3.5` (or `--lowvram`); the `orbit-x2v` CLI sets this headroom automatically on 16G cards |
+| Dragging `example_workflows/api/*.json` into browser fails | API prompt JSONs require Dev Mode | Use files in `example_workflows/ui/` for browser drag-and-drop |
 
 ## License
 

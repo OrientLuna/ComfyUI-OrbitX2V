@@ -170,11 +170,13 @@ def test_lingbot_sampler_mocked_cpu(monkeypatch) -> None:
 
 
 def test_example_workflow_json_valid() -> None:
-    wf_path = ROOT / "example_workflows" / "lingbot_30b_16g_t2v.json"
-    data = json.loads(wf_path.read_text(encoding="utf-8"))
-    types_in_wf = {n["type"] for n in data["nodes"]}
+    ui_dir = ROOT / "example_workflows" / "ui"
+    api_dir = ROOT / "example_workflows" / "api"
+
+    lingbot_wf = json.loads((ui_dir / "lingbot_30b_16g_t2v.json").read_text(encoding="utf-8"))
+    types_in_wf = {n["type"] for n in lingbot_wf["nodes"]}
     assert {"OrbitX2VLingBotLoader", "OrbitX2VLingBotSampler", "OrbitX2VHardwareProbe"} <= types_in_wf
-    loader_node = next(n for n in data["nodes"] if n["type"] == "OrbitX2VLingBotLoader")
+    loader_node = next(n for n in lingbot_wf["nodes"] if n["type"] == "OrbitX2VLingBotLoader")
     assert len(loader_node["widgets_values"]) == 11
 
     for wf_name in (
@@ -182,7 +184,21 @@ def test_example_workflow_json_valid() -> None:
         "minimini_h3_ref2va_16g.json",
         "minimini_h3_regen2k_1080p_balanced.json",
     ):
-        wf = json.loads((ROOT / "example_workflows" / wf_name).read_text(encoding="utf-8"))
+        ui_wf = json.loads((ui_dir / wf_name).read_text(encoding="utf-8"))
+        assert {"nodes", "links", "version"} <= set(ui_wf.keys()), f"{wf_name} must be ComfyUI UI Canvas format"
+        node_ids = {n["id"] for n in ui_wf["nodes"]}
+        for link in ui_wf["links"]:
+            assert link[1] in node_ids and link[3] in node_ids
+        h3_loaders = [n for n in ui_wf["nodes"] if n["type"] == "OrbitX2VLoadH3UNET"]
+        assert len(h3_loaders) >= 1
+        assert len(h3_loaders[0]["widgets_values"]) == 8
+
+    for wf_name in (
+        "minimini_h3_fl2va_16g_api.json",
+        "minimini_h3_ref2va_16g_api.json",
+        "minimini_h3_regen2k_1080p_balanced_api.json",
+    ):
+        wf = json.loads((api_dir / wf_name).read_text(encoding="utf-8"))
         class_types = {node.get("class_type") for node in wf.values() if isinstance(node, dict)}
         assert "OrbitX2VLoadH3UNET" in class_types, f"{wf_name} missing OrbitX2VLoadH3UNET"
 
@@ -190,6 +206,7 @@ def test_example_workflow_json_valid() -> None:
 def test_load_h3_unet_node_mocked_cpu(monkeypatch) -> None:
     called: dict[str, object] = {}
     chunked_calls: list[int] = []
+    streamer_events: list[tuple] = []
     fake_folder_paths = types.ModuleType("folder_paths")
     fake_folder_paths.get_filename_list = lambda _kind: ["minimini-h3-fl2va-svdq-v1.0.safetensors"]
     fake_folder_paths.get_full_path_or_raise = lambda _kind, name: f"/mock/{name}"
@@ -198,23 +215,52 @@ def test_load_h3_unet_node_mocked_cpu(monkeypatch) -> None:
     import orbit_x2v.dense.loader as dense_loader
     import orbit_x2v.dense.streaming as dense_streaming
 
+    class _FakePatcher:
+        def __init__(self, n_blocks: int = 50):
+            dm = types.SimpleNamespace(blocks=[object() for _ in range(n_blocks)])
+            self.model = types.SimpleNamespace(diffusion_model=dm)
+
+        def load(self, *a, **kw):
+            streamer_events.append(("orig_load",))
+
+        def model_size(self):
+            return 999
+
+        def unpatch_model(self, *a, **kw):
+            streamer_events.append(("orig_unpatch",))
+
     def _fake_loader(unet_path, model_options=None, parallel_workers=8):
         called["unet_path"] = unet_path
         called["model_options"] = dict(model_options or {})
         called["parallel_workers"] = parallel_workers
-        return {"ok": True}
+        return _FakePatcher()
 
     def _fake_install_chunked(_patcher, chunk_size=16384):
         chunked_calls.append(chunk_size)
         return 1
 
+    class _FakeStreamer:
+        def __init__(self, dm, keep_gpu_blocks=24, device=None):
+            streamer_events.append(("init", keep_gpu_blocks, len(dm.blocks)))
+
+        def close(self):
+            streamer_events.append(("close",))
+
     monkeypatch.setattr(dense_loader, "load_pruned_diffusion_model", _fake_loader)
     monkeypatch.setattr(dense_streaming, "install_sequence_chunked_mlp", _fake_install_chunked)
+    monkeypatch.setattr(dense_streaming, "FixedSlotBlockStreamer", _FakeStreamer)
 
     node = OrbitX2VLoadH3UNET()
     schema = node.INPUT_TYPES()
     assert "unet_name" in schema["required"]
-    assert {"parallel_workers", "mlp_chunk_size", "runtime_paradigm"} <= set(schema["optional"])
+    assert {
+        "parallel_workers",
+        "mlp_chunk_size",
+        "runtime_paradigm",
+        "keep_gpu_blocks",
+        "sage_fp8_attention",
+        "step_cache_thresh",
+    } <= set(schema["optional"])
 
     (res,) = node.load_unet(
         "minimini-h3-fl2va-svdq-v1.0.safetensors",
@@ -222,21 +268,32 @@ def test_load_h3_unet_node_mocked_cpu(monkeypatch) -> None:
         parallel_workers=4,
         mlp_chunk_size=8192,
         runtime_paradigm="discrete_offload",
+        keep_gpu_blocks=20,
     )
-    assert res == {"ok": True}
     assert called["unet_path"] == "/mock/minimini-h3-fl2va-svdq-v1.0.safetensors"
     assert called["model_options"] == {"dtype": torch.float8_e4m3fn, "fp8_optimizations": True}
     assert called["parallel_workers"] == 4
     assert chunked_calls == [8192]
+    # Lazy streamer activates only on `.load()` and closes on `.unpatch_model()`
+    assert res.model_size() == 0
+    assert streamer_events == []
+    res.load()
+    res.unpatch_model()
+    assert streamer_events == [("init", 20, 50), ("close",), ("orig_unpatch",)]
 
-    # On uma_resident, chunking must be skipped automatically even if requested
+    # On uma_resident, chunking and streaming must both be skipped automatically
     chunked_calls.clear()
-    node.load_unet(
+    streamer_events.clear()
+    (res_uma,) = node.load_unet(
         "minimini-h3-fl2va-svdq-v1.0.safetensors",
         "default",
         parallel_workers=6,
         mlp_chunk_size=8192,
         runtime_paradigm="uma_resident",
+        keep_gpu_blocks=20,
     )
     assert called["parallel_workers"] == 6
     assert chunked_calls == []
+    assert res_uma.model_size() == 999
+    res_uma.load()
+    assert streamer_events == [("orig_load",)]

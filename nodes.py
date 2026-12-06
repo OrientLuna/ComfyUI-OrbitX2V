@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sys
 import time
+import weakref
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -215,7 +217,7 @@ class OrbitX2VLingBotLoader:
             raise RuntimeError(
                 "Missing 'orbit-x2v' package or LingBot runtime dependency / 未检测到 orbit-x2v 引擎包或 LingBot 依赖。\n"
                 "请在当前 ComfyUI Python 环境中安装：\n"
-                "  pip install \"orbit-x2v>=0.4.0\"  （或运行 pip install -r requirements.txt）\n"
+                "  pip install \"orbit-x2v>=0.4.1\"  （或运行 pip install -r requirements.txt）\n"
                 f"原始错误 / Underlying error: {exc}"
             ) from exc
 
@@ -538,6 +540,55 @@ class OrbitX2VHardwareProbe:
         return (json.dumps(payload, indent=2),)
 
 
+def _attach_h3_block_streamer(model_patcher: Any, dm: Any, *, keep_gpu_blocks: int) -> None:
+    """Attach lazy 2-slot FixedSlotBlockStreamer that spins up on `.load()` and closes on unload/detach."""
+    from orbit_x2v.dense.streaming import FixedSlotBlockStreamer
+
+    state: dict[str, Any] = {"streamer": None}
+    orig_load = model_patcher.load
+    orig_model_size = model_patcher.model_size
+    orig_unpatch = getattr(model_patcher, "unpatch_model", None)
+    orig_detach = getattr(model_patcher, "detach", None)
+
+    def _release_streamer() -> None:
+        streamer = state.get("streamer")
+        if streamer is not None:
+            state["streamer"] = None
+            try:
+                streamer.close()
+            except Exception:
+                pass
+
+    def _streamed_load(device_to=None, *args, **kwargs):
+        if state["streamer"] is None:
+            dev = device_to
+            if dev is None and torch.cuda.is_available():
+                dev = torch.device("cuda:0")
+            state["streamer"] = FixedSlotBlockStreamer(dm, keep_gpu_blocks=int(keep_gpu_blocks), device=dev)
+        return None
+
+    def _streamed_unpatch(*args, **kwargs):
+        _release_streamer()
+        if callable(orig_unpatch):
+            return orig_unpatch(*args, **kwargs)
+        return None
+
+    def _streamed_detach(*args, **kwargs):
+        _release_streamer()
+        if callable(orig_detach):
+            return orig_detach(*args, **kwargs)
+        return None
+
+    model_patcher._orbit_streamer_state = state
+    model_patcher.load = _streamed_load
+    model_patcher.model_size = lambda: 0
+    if callable(orig_unpatch):
+        model_patcher.unpatch_model = _streamed_unpatch
+    if callable(orig_detach):
+        model_patcher.detach = _streamed_detach
+    weakref.finalize(model_patcher, _release_streamer)
+
+
 class OrbitX2VLoadH3UNET:
     """Load heterogeneous pruned/mixed-precision SVDQuant MiniMini-H3 / MiniMax-H3 UNET."""
 
@@ -565,6 +616,18 @@ class OrbitX2VLoadH3UNET:
                 "parallel_workers": ("INT", {"default": 8, "min": 1, "max": 16, "step": 1}),
                 "mlp_chunk_size": ("INT", {"default": 0, "min": 0, "max": 65536, "step": 1024}),
                 "runtime_paradigm": (["auto", "discrete_offload", "uma_resident"], {"default": "auto"}),
+                "keep_gpu_blocks": (
+                    "INT",
+                    {
+                        "default": -1,
+                        "min": -1,
+                        "max": 64,
+                        "step": 1,
+                        "tooltip": "-1 = auto by VRAM budget; 0..49 streams remaining DiT blocks via 2-slot FixedSlotBlockStreamer (for 8G/12G cards or 16G 2K Regen2K).",
+                    },
+                ),
+                "sage_fp8_attention": ("BOOLEAN", {"default": False}),
+                "step_cache_thresh": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 0.30, "step": 0.01}),
             },
         }
 
@@ -575,16 +638,20 @@ class OrbitX2VLoadH3UNET:
         parallel_workers: int = 8,
         mlp_chunk_size: int = 0,
         runtime_paradigm: str = "auto",
+        keep_gpu_blocks: int = -1,
+        sage_fp8_attention: bool = False,
+        step_cache_thresh: float = 0.0,
     ):
         import folder_paths  # type: ignore
 
         try:
             from orbit_x2v.dense.loader import load_pruned_diffusion_model
+            from orbit_x2v.dense.runner import resolve_keep_gpu_blocks
             from orbit_x2v.dense.streaming import install_sequence_chunked_mlp
             from orbit_x2v.uma import resolve_runtime_policy
         except ImportError as exc:
             raise RuntimeError(
-                "Missing 'orbit-x2v>=0.4.0' dense loader runtime / 缺少 orbit-x2v>=0.4.0 引擎包。\n"
+                "Missing 'orbit-x2v>=0.4.1' dense loader runtime / 缺少 orbit-x2v>=0.4.1 引擎包。\n"
                 "请在当前 ComfyUI Python 环境中执行：\n"
                 "  pip install -r custom_nodes/ComfyUI-OrbitX2V/requirements.txt\n"
                 f"原始错误 / Underlying error: {exc}"
@@ -610,6 +677,43 @@ class OrbitX2VLoadH3UNET:
         )
         if int(mlp_chunk_size) > 0 and policy.paradigm != "uma_resident":
             install_sequence_chunked_mlp(model_patcher, chunk_size=int(mlp_chunk_size))
+
+        dm = getattr(getattr(model_patcher, "model", None), "diffusion_model", None)
+        n_blocks = len(getattr(dm, "blocks", [])) if dm is not None else 0
+        req_keep = "auto" if int(keep_gpu_blocks) < 0 else int(keep_gpu_blocks)
+        vram_gb = (
+            torch.cuda.get_device_properties(0).total_memory / (1024.0**3)
+            if torch.cuda.is_available()
+            else 16.0
+        )
+        resolved_keep = resolve_keep_gpu_blocks(
+            vram_gb,
+            n_blocks,
+            req_keep,
+            runtime_paradigm=policy.paradigm,
+        )
+        will_stream = bool(dm is not None and n_blocks > 0 and policy.offload and resolved_keep < n_blocks)
+        if will_stream:
+            _attach_h3_block_streamer(model_patcher, dm, keep_gpu_blocks=resolved_keep)
+            logging.info(
+                f"OrbitX2VLoadH3UNET enabled 2-slot FixedSlotBlockStreamer (keep_gpu_blocks={resolved_keep}/{n_blocks})"
+            )
+
+        if bool(sage_fp8_attention):
+            from orbit_x2v.dense.fast_attention import install_dense_sage_fp8
+
+            install_dense_sage_fp8(model_patcher)
+
+        if float(step_cache_thresh) > 0.0:
+            if will_stream:
+                logging.warning(
+                    "OrbitX2VLoadH3UNET skipped DenseStepCache because 2-slot FixedSlotBlockStreamer is active."
+                )
+            else:
+                from orbit_x2v.dense.step_cache import install_dense_step_cache
+
+                install_dense_step_cache(model_patcher, thresh=float(step_cache_thresh))
+
         return (model_patcher,)
 
 

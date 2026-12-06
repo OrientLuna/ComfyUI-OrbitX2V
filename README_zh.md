@@ -1,4 +1,4 @@
-# ComfyUI-OrbitX2V（中文安装与使用指南 · `v0.4.0`）
+# ComfyUI-OrbitX2V（中文安装与使用指南 · `v0.4.1`）
 
 这是 **[OrbitX2V](https://github.com/OrientLuna/OrbitX2V)** 的官方 ComfyUI 原生节点仓库，支持在 ComfyUI 画布上用消费级显卡、工作站或统一内存设备直接运行 **与引擎联合定制的 `MiniMini-H3`（`FL2VA` / `Ref2VA` / `Regen2K`）**、同架构兼容的 **`MiniMax-H3` 系列** 与 **`LingBot-Video-MoE`**，并在画布内规划 **`MAGI-2`** 多卡/单卡显存槽位。
 
@@ -48,18 +48,27 @@ pip install git+https://github.com/Disty0/sdnq.git
 
 ### 内置工作流（`example_workflows/`）
 
-| 工作流文件 | 对应模型 | 用途 |
-| :--- | :--- | :--- |
-| [`example_workflows/minimini_h3_fl2va_16g.json`](example_workflows/minimini_h3_fl2va_16g.json) | `MiniMini-H3-FL2VA v1.0` | 文生 / 图生 / 首尾帧音画联合（API 格式） |
-| [`example_workflows/minimini_h3_ref2va_16g.json`](example_workflows/minimini_h3_ref2va_16g.json) | `MiniMini-H3-Ref2VA v1.0` | 多图 / 图音全参考生成（`MiniMaxH3ReferenceToVideo`，API 格式） |
-| [`example_workflows/minimini_h3_regen2k_1080p_balanced.json`](example_workflows/minimini_h3_regen2k_1080p_balanced.json) | `MiniMini-H3-Regen2K v1.0` | `1080p` 二阶段精修，默认汉字保真调度 `sigmas = 0.5, 0.3, 0.12, 0.0` |
-| [`example_workflows/lingbot_30b_16g_t2v.json`](example_workflows/lingbot_30b_16g_t2v.json) | `LingBot-30B` | UI 画布工作流（`16 GB` 显卡跑 30B MoE） |
+- **`example_workflows/ui/`**：标准 **ComfyUI 画布工作流**（可直接拖入浏览器加载）；
+- **`example_workflows/api/`**：Headless **API Prompt 格式**（需在 ComfyUI 开启 Dev Mode 后点 *Load (API Format)*，或用于脚本/后端队列提交）。
+
+| 工作流文件 | 格式 | 对应模型与用途 |
+| :--- | :---: | :--- |
+| [`example_workflows/ui/minimini_h3_fl2va_16g.json`](example_workflows/ui/minimini_h3_fl2va_16g.json) | UI 画布 | `MiniMini-H3-FL2VA v1.0` 文生 / 图生 / 首尾帧音画联合（可直接拖入） |
+| [`example_workflows/ui/minimini_h3_ref2va_16g.json`](example_workflows/ui/minimini_h3_ref2va_16g.json) | UI 画布 | `MiniMini-H3-Ref2VA v1.0` 多图 / 音视频全参考生成（可直接拖入） |
+| [`example_workflows/ui/minimini_h3_regen2k_1080p_balanced.json`](example_workflows/ui/minimini_h3_regen2k_1080p_balanced.json) | UI 画布 | `MiniMini-H3-Regen2K v1.0` `1080p` 精修 + Fast 24L VAE + 汉字保真调度（可直接拖入） |
+| [`example_workflows/ui/lingbot_30b_16g_t2v.json`](example_workflows/ui/lingbot_30b_16g_t2v.json) | UI 画布 | `LingBot-30B`（`16 GB` 显卡跑 30B MoE，可直接拖入） |
+| `example_workflows/api/minimini_h3_*_api.json` | API Prompt | 以上 3 条 `MiniMini-H3` 流水线对应的 `/prompt` 接口预设 |
+
+### 运行环境要求（必读）
+
+- 加载 `MiniMini-H3-Ref2VA v1.0`（含 128 层 8 项 codebook `w3a8_int8`）要求：**ComfyUI 已更新至支持 `w3a8_int8` 的版本** 且 **`comfy-kitchen >= 0.2.42`**（运行 `pip install -U "comfy-kitchen>=0.2.42"`）；
+- 物理 `16 GB` 显卡若未启用 DynamicVRAM（`comfy_aimdo`）运行多图参考 Ref2VA，建议启动 ComfyUI 时加 `--reserve-vram 3.5` 为 32B Qwen3-VL 视觉塔预留足够编码显存。
 
 ---
 
 ## 四、包含节点（`OrbitX2V` 分类）
 
-- **`OrbitX2VLoadH3UNET`**：加载异构剪枝、混合量化与 SVDQuant 旁路权重（`MiniMini-H3` 及同架构兼容 `MiniMax-H3` 模型），支持并行分片加载与可选分段激活分块（统一内存下自动跳过）。
+- **`OrbitX2VLoadH3UNET`**：加载异构剪枝、混合量化与 SVDQuant 旁路权重（`MiniMini-H3` 及同架构兼容 `MiniMax-H3` 模型），支持并行分片加载、可选激活分块 `mlp_chunk_size`、2-slot `keep_gpu_blocks` 流式块卸载（`-1` 自动，或显式 `0..50` 适配 `8G/12G` 与 `16G` 跑 `2K Regen2K`），以及 `sage_fp8_attention` / `step_cache_thresh` 吞吐加速开关。
 - **`OrbitX2VLingBotLoader` / `OrbitX2VLingBotSampler`**：加载与推理 `LingBot-Video-MoE`（内置 `hf_mirror` 国内镜像切换、统一内存策略适配与单槽位显存清理缓存）。
 - **`OrbitX2VMagi2Planner`**：纯 CPU 规划 `MAGI-2` 单卡 / 双卡 `PP=2` 显存与内存槽位。
 - **`OrbitX2VHardwareProbe`**：探测本机 GPU 显存、宿主内存、`cgroup v2` 余量、统一内存（UMA）识别策略及当前 `HF_ENDPOINT`。
@@ -70,6 +79,9 @@ pip install git+https://github.com/Disty0/sdnq.git
 
 | 报错提示 / 现象 | 原因 | 解决办法 |
 | :--- | :--- | :--- |
+| `ValueError: Unsupported quantization format: w3a8_int8` 或 `codebook must have shape (16,), got (8,)` | 旧版 ComfyUI 或 `comfy-kitchen <= 0.2.40` 不支持 8 项 `w3a8_int8` codebook | 更新 ComfyUI 至支持 `w3a8_int8` 的版本，并执行 `pip install -U "comfy-kitchen>=0.2.42"`（整合包加 `.\python_embeded\python.exe -m`） |
+| 物理 `16G` 卡在 `CLIPLoader` / `MiniMaxH3ReferenceToVideo` 多图参考阶段 OOM | 未开启 `comfy_aimdo` DynamicVRAM 时，Stage 1 32B Qwen3-VL 视觉编码预留显存不足 | 启动 ComfyUI 时添加 `--reserve-vram 3.5`（或 `--lowvram`）；命令行版 `orbit-x2v` 已对物理 16G 卡 Stage 1 自动预留 |
+| 拖入 `minimini_h3_*.json` 到画布没反应或报错 | 导入了 `api/` 目录的 API 格式 | 请拖拽 **`example_workflows/ui/`** 目录下的文件；若用 `api/` 请在 ComfyUI 开启 Dev Mode 后点 `Load (API Format)` |
 | 下载模型卡死或 `ConnectTimeout` | 无法直连 `huggingface.co` | 节点中将 `hf_mirror` 选为 `https://hf-mirror.com (China Mirror)`，或填本地文件夹路径 |
 | `Missing 'orbit-x2v'` | 未安装核心加速库 | 确认在 **ComfyUI 同一个 Python** 下运行 `pip install orbit-x2v` |
 | 缺 `lingbot_video` 或 `sdnq` | 未安装 SDNQ 量化支持 | 运行 `pip install git+https://github.com/Disty0/sdnq.git` |
