@@ -26,12 +26,11 @@
 
 ## 二、硬件分档
 
-| 显卡与宿主内存 | 推荐模型与任务 | 说明 |
+| 显卡与宿主内存 | 推荐模型与任务 | 实测性能与说明 |
 | :--- | :--- | :--- |
-| **12G–16G 显存 + 32G 内存**<br>*(RTX 4060 Ti 16G / 5060 Ti 16G)* | **`MiniMini-H3` 全系列**（`FL2VA` / `Ref2VA` / `Regen2K`）与 **`LingBot-30B`** | `MiniMini-H3` 常驻仅 `11.5–12.2 GiB`；`LingBot-30B` 在 `30 GiB / 0 swap` 宿主峰值仅 `20.24 GiB` |
-| **单卡 24G 显存 + 32G 内存**<br>*(RTX 3090 / 4090 24G)* | **`MiniMini-H3` + `1080p` Regen2K** 与 **`LingBot-30B` 加速档** | 更多 MoE 专家常驻显存，且可全块常驻运行 `1080p` Regen2K |
-| **单卡 / 双卡 48G 显存** | **`MAGI-2 114B` `540p` 音画一体** | `540p` + 44.1 kHz 立体声的实用门槛；冷尾裁剪后仅需 `13G` 锁页内存 |
-| **128G 统一内存（DGX Spark GB10）** | **原生 `2K` Regen2K** 与 **零 Swap `LingBot-30B`** | 通过 `orbit-x2v` 自动开启 `uma_resident` 免拷贝策略 |
+| **12G–16G 显存 + 32G 内存** | **`MiniMini-H3` 全系列**（`FL2VA` / `Ref2VA` / `Regen2K`）与 **`LingBot-30B`** | `MiniMini-H3` `576p` 峰值 `11.5–15.5 GiB`；`SageFP8 + StepCache 0.08` 端到端提速 **`1.61×`（Stage-2 `1.70×`）**；`1080p` Stage-2 `keep=32` 峰值 `~13.1 GiB` |
+| **24G–48G 显存 + 32–64G 内存** *（单卡 / 双卡）* | **`MiniMini-H3` 全常驻 + `1080p/2K` Regen2K**、**`LingBot-30B`** 与 **`MAGI-2 114B`**（`48G`） | `50` 块全常驻；`576p` 单卡 `80.1 s/条`、双卡 `DP=2` 达 **`89.64 videos/hr`（`4.36×`）**；冷尾裁剪后 `MAGI-2` 仅需 `13G` 锁页内存 |
+| **128G+ 统一内存设备** | **全量 `MiniMini-H3`（含无分块原生 `2K` Regen2K）** 与 **零 Swap `LingBot-30B`** | 自动激活 `uma_resident`（热态 Stage-1 提速 `49×`、零重载；`576p` **`1.84×`**；`1080p`/`2K` **`1.10×` 端到端 / `1.20–1.23×` Attention**） |
 
 ---
 
@@ -62,13 +61,14 @@ pip install git+https://github.com/Disty0/sdnq.git
 ### 运行环境要求（必读）
 
 - 加载 `MiniMini-H3-Ref2VA v1.0`（含 128 层 8 项 codebook `w3a8_int8`）要求：**ComfyUI 已更新至支持 `w3a8_int8` 的版本** 且 **`comfy-kitchen >= 0.2.42`**（运行 `pip install -U "comfy-kitchen>=0.2.42"`）；
-- 物理 `16 GB` 显卡若未启用 DynamicVRAM（`comfy_aimdo`）运行多图参考 Ref2VA，建议启动 ComfyUI 时加 `--reserve-vram 3.5` 为 32B Qwen3-VL 视觉塔预留足够编码显存。
+- 物理 `16 GB` 显卡若未启用 DynamicVRAM（`comfy_aimdo`）运行多图参考 Ref2VA，建议启动 ComfyUI 时加 `--reserve-vram 3.0`–`3.5` 为 32B Qwen3-VL 视觉塔预留足够编码显存；
+- 一站式双 UNET 的 `minimini_h3_regen2k_1080p_balanced.json` 单图工作流在单进程内同时承载编码器与双阶段模型，建议 **`>32 GB` 宿主内存**（或开启 swap）；`≤32 GB` 或内存受限环境推荐拆分为「Stage 1 保存潜空间 + Stage 2 Regen2K」两段工作流，或改用分段隔离的 `orbit-x2v dense` CLI。
 
 ---
 
 ## 四、包含节点（`OrbitX2V` 分类）
 
-- **`OrbitX2VLoadH3UNET`**：加载异构剪枝、混合量化与 SVDQuant 旁路权重（`MiniMini-H3` 及同架构兼容 `MiniMax-H3` 模型），支持并行分片加载、可选激活分块 `mlp_chunk_size`、2-slot `keep_gpu_blocks` 流式块卸载（`-1` 自动，或显式 `0..50` 适配 `8G/12G` 与 `16G` 跑 `2K Regen2K`），以及 `sage_fp8_attention` / `step_cache_thresh` 吞吐加速开关。
+- **`OrbitX2VLoadH3UNET`**：加载异构剪枝、混合量化与 SVDQuant 旁路权重（`MiniMini-H3` 及同架构兼容 `MiniMax-H3` 模型），支持并行分片加载、可选激活分块 `mlp_chunk_size`、惰性 2-slot `keep_gpu_blocks` 流式块卸载（`-1` 自动，或显式 `0..50` 适配 `8G/12G` 与 `16G` 跑 `1080p/2K Regen2K`，按比例上报显存并在进入 `VAEDecode` 前自动释放），以及 `sage_fp8_attention` / `step_cache_thresh` 吞吐加速开关。
 - **`OrbitX2VLingBotLoader` / `OrbitX2VLingBotSampler`**：加载与推理 `LingBot-Video-MoE`（内置 `hf_mirror` 国内镜像切换、统一内存策略适配与单槽位显存清理缓存）。
 - **`OrbitX2VMagi2Planner`**：纯 CPU 规划 `MAGI-2` 单卡 / 双卡 `PP=2` 显存与内存槽位。
 - **`OrbitX2VHardwareProbe`**：探测本机 GPU 显存、宿主内存、`cgroup v2` 余量、统一内存（UMA）识别策略及当前 `HF_ENDPOINT`。
@@ -80,7 +80,8 @@ pip install git+https://github.com/Disty0/sdnq.git
 | 报错提示 / 现象 | 原因 | 解决办法 |
 | :--- | :--- | :--- |
 | `ValueError: Unsupported quantization format: w3a8_int8` 或 `codebook must have shape (16,), got (8,)` | 旧版 ComfyUI 或 `comfy-kitchen <= 0.2.40` 不支持 8 项 `w3a8_int8` codebook | 更新 ComfyUI 至支持 `w3a8_int8` 的版本，并执行 `pip install -U "comfy-kitchen>=0.2.42"`（整合包加 `.\python_embeded\python.exe -m`） |
-| 物理 `16G` 卡在 `CLIPLoader` / `MiniMaxH3ReferenceToVideo` 多图参考阶段 OOM | 未开启 `comfy_aimdo` DynamicVRAM 时，Stage 1 32B Qwen3-VL 视觉编码预留显存不足 | 启动 ComfyUI 时添加 `--reserve-vram 3.5`（或 `--lowvram`）；命令行版 `orbit-x2v` 已对物理 16G 卡 Stage 1 自动预留 |
+| 物理 `16G` 卡在 `CLIPLoader` / `MiniMaxH3ReferenceToVideo` 多图参考阶段 OOM | 未开启 `comfy_aimdo` DynamicVRAM 时，Stage 1 32B Qwen3-VL 视觉编码预留显存不足 | 启动 ComfyUI 时添加 `--reserve-vram 3.0`–`3.5`（或 `--lowvram`）；命令行版 `orbit-x2v` 已对物理 16G 卡 Stage 1 自动预留 |
+| `≤32G` 内存单进程跑一站式 `minimini_h3_regen2k_1080p_balanced.json` 被杀进程 | 单进程同时滞留 Qwen3-VL、VAE 与双阶段 UNET 超过 `20–32 GB` 物理内存阈值 | 拆分为 Stage 1 保存潜空间与 Stage 2 Regen2K 两段执行、开启适量 swap，或改用 `orbit-x2v dense` CLI |
 | 拖入 `minimini_h3_*.json` 到画布没反应或报错 | 导入了 `api/` 目录的 API 格式 | 请拖拽 **`example_workflows/ui/`** 目录下的文件；若用 `api/` 请在 ComfyUI 开启 Dev Mode 后点 `Load (API Format)` |
 | 下载模型卡死或 `ConnectTimeout` | 无法直连 `huggingface.co` | 节点中将 `hf_mirror` 选为 `https://hf-mirror.com (China Mirror)`，或填本地文件夹路径 |
 | `Missing 'orbit-x2v'` | 未安装核心加速库 | 确认在 **ComfyUI 同一个 Python** 下运行 `pip install orbit-x2v` |

@@ -15,12 +15,11 @@ Native ComfyUI custom nodes for **[OrbitX2V](https://github.com/OrientLuna/Orbit
 
 ## Hardware Tiers
 
-| GPU + System RAM | Supported Models & Workloads | Notes |
+| GPU + System RAM | Supported Models & Workloads | Measured Performance & Notes |
 | :--- | :--- | :--- |
-| **12–16 GB VRAM + 32 GB RAM** *(RTX 4060 Ti 16G / 5060 Ti 16G)* | **`MiniMini-H3-FL2VA / Ref2VA / Regen2K`** (`1024×576` A+V & `1080p` refine) + **`LingBot-30B`** (`832×480`, `25f`–`73f`, 3-shot) | Resident `11.5–12.2 GiB` (`MiniMini-H3`); `20.24 GiB` cgroup peak, zero swap (`LingBot-30B`) |
-| **24 GB VRAM + 32 GB RAM** *(RTX 3090 / 4090 24G)* | **`MiniMini-H3` (all variants + `1080p` Regen2K)** + **`LingBot-30B`** | Higher Tier-1 residency and full 50-block resident Regen2K |
-| **1× or 2× 48 GB VRAM + 32–64 GB RAM** | **`MAGI-2-preview 114B NVFP4`** (`540p` 10s audio+video) | Practical production floor for 114B audio-video |
-| **128 GB Unified Memory** *(DGX Spark GB10)* | **Full `MiniMini-H3` (`2K` Regen2K)** + **Zero-Swap `LingBot-30B`** | Automatic `uma_resident` policy via `orbit-x2v` |
+| **12–16 GB VRAM + 32 GB RAM** | **`MiniMini-H3-FL2VA / Ref2VA / Regen2K`** (`1024×576` A+V & `1080p` refine) + **`LingBot-30B`** (`832×480`, `25f`–`73f`, 3-shot) | Resident `11.5–15.5 GiB` (`MiniMini-H3`); **`1.61×` E2E / `1.70×` Stage-2** (`SageFP8 + StepCache 0.08`); `1080p` Stage-2 `keep=32` at `~13.1 GiB` NVML |
+| **24–48 GB VRAM + 32–64 GB RAM** *(Single / Dual GPU)* | **`MiniMini-H3`** (all variants + `1080p/2K` Regen2K) + **`LingBot-30B`** + **`MAGI-2 114B`** (`48 GB`) | Full 50-block resident; `576p` up to `80.1 s/video` (1× GPU) or **`89.64 videos/hr`** (2× GPU `DP=2`) |
+| **128 GB+ Unified Memory** | **Full `MiniMini-H3` (including untiled `2K` Regen2K)** + **Zero-Swap `LingBot-30B`** | Automatic `uma_resident` policy (`49×` warm Stage-1 speedup, zero reload; **`1.84×`** `576p` E2E; **`1.10×` E2E / `1.20–1.23×` Attn** at `1080p`/`2K`) |
 
 ## Installation
 
@@ -42,7 +41,8 @@ pip install git+https://github.com/Disty0/sdnq.git
 ### Runtime Requirements (Required for `MiniMini-H3`)
 
 - Running `MiniMini-H3-Ref2VA v1.0` (which contains 128 `w3a8_int8` 8-entry codebook layers) requires **a ComfyUI release supporting `w3a8_int8`** AND **`comfy-kitchen >= 0.2.42`** (`pip install -U "comfy-kitchen>=0.2.42"`).
-- On physical `16 GB` GPUs without `comfy_aimdo` DynamicVRAM enabled, launch ComfyUI with **`--reserve-vram 3.5`** (or `--lowvram`) when running multi-image `MiniMaxH3ReferenceToVideo` so 32B Qwen3-VL has enough headroom in Stage 1.
+- On physical `16 GB` GPUs without `comfy_aimdo` DynamicVRAM enabled, launch ComfyUI with **`--reserve-vram 3.0`**–**`3.5`** (or `--lowvram`) when running multi-image `MiniMaxH3ReferenceToVideo` so 32B Qwen3-VL has enough headroom in Stage 1.
+- The single-graph two-UNET `Regen2K` UI workflow (`minimini_h3_regen2k_1080p_balanced.json`) requires **`>32 GB` host RAM** (or active swap) when executed end-to-end inside one process; on `≤32 GB` / tight-memory setups, run Stage 1 and Stage 2 separately (saving the latent) or use the stage-isolated `orbit-x2v dense` CLI.
 
 ## Example Workflows (`example_workflows/`)
 
@@ -61,7 +61,7 @@ pip install git+https://github.com/Disty0/sdnq.git
 
 | Node | Purpose |
 | :--- | :--- |
-| **`OrbitX2VLoadH3UNET`** | Loads heterogeneous pruned, mixed-precision, and SVDQuant checkpoints across **`MiniMini-H3`** and compatible **`MiniMax-H3`** models, with parallel mmap loading, optional `mlp_chunk_size`, 2-slot `keep_gpu_blocks` block streaming (`-1` auto or `0..50` for `8G/12G` GPUs & `16G` 2K Regen2K), plus `sage_fp8_attention` and `step_cache_thresh` |
+| **`OrbitX2VLoadH3UNET`** | Loads heterogeneous pruned, mixed-precision, and SVDQuant checkpoints across **`MiniMini-H3`** and compatible **`MiniMax-H3`** models, with parallel mmap loading, optional `mlp_chunk_size`, lazy 2-slot `keep_gpu_blocks` block streaming (`-1` auto or `0..50` for `8G/12G` GPUs & `16G` `1080p/2K` Regen2K; reports proportional VRAM and releases cleanly before `VAEDecode`), plus `sage_fp8_attention` and `step_cache_thresh` |
 | **`OrbitX2VLingBotLoader`** | Loads LingBot-Video-MoE with built-in `hf_mirror` selector, UMA-aware tiling policy, and single-slot eviction cache |
 | **`OrbitX2VLingBotSampler`** | Runs isolated Text Encode → MoE Denoise → VAE Decode; outputs `[T, H, W, 3]` `float32` `IMAGE` batch + optional MP4 + JSON telemetry |
 | **`OrbitX2VMagi2Planner`** | Pure-CPU capacity planner for MAGI-2 (`single` / `dual_pp`) |
@@ -72,7 +72,8 @@ pip install git+https://github.com/Disty0/sdnq.git
 | Symptom / Error | Cause | Fix |
 | :--- | :--- | :--- |
 | `ValueError: Unsupported quantization format: w3a8_int8` or `codebook must have shape (16,), got (8,)` | Older ComfyUI or `comfy-kitchen <= 0.2.40` lacks 8-entry `w3a8_int8` support | Upgrade ComfyUI to a `w3a8_int8`-capable version and run `pip install -U "comfy-kitchen>=0.2.42"` |
-| Physical `16 GB` GPU OOMs inside `CLIPLoader` / multi-image `MiniMaxH3ReferenceToVideo` | Without `comfy_aimdo` DynamicVRAM, Stage-1 32B Qwen3-VL vision encoding needs extra reserved headroom | Start ComfyUI with `--reserve-vram 3.5` (or `--lowvram`); the `orbit-x2v` CLI sets this headroom automatically on 16G cards |
+| Physical `16 GB` GPU OOMs inside `CLIPLoader` / multi-image `MiniMaxH3ReferenceToVideo` | Without `comfy_aimdo` DynamicVRAM, Stage-1 32B Qwen3-VL vision encoding needs extra reserved headroom | Start ComfyUI with `--reserve-vram 3.0`–`3.5` (or `--lowvram`); the `orbit-x2v` CLI sets this headroom automatically on 16G cards |
+| Single-graph `minimini_h3_regen2k_1080p_balanced.json` gets OOM-killed on `≤32 GB` RAM | Holding both 32B Qwen3-VL, VAEs, and two UNETs simultaneously in one ComfyUI process exceeds `20–32 GB` host RAM without swap | Split Stage 1 (save latent) and Stage 2 `Regen2K` into separate graphs, enable host swap, or run via `orbit-x2v dense` CLI |
 | Dragging `example_workflows/api/*.json` into browser fails | API prompt JSONs require Dev Mode | Use files in `example_workflows/ui/` for browser drag-and-drop |
 
 ## License
