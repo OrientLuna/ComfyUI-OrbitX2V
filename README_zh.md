@@ -28,9 +28,9 @@
 
 | 显卡与宿主内存 | 推荐模型与任务 | 实测性能与说明 |
 | :--- | :--- | :--- |
-| **12G–16G 显存 + 32G 内存** | **`MiniMini-H3` 全系列**（`FL2VA` / `Ref2VA` / `Regen2K`）与 **`LingBot-30B`** | `MiniMini-H3` `576p` 峰值 `11.5–15.5 GiB`；`SageFP8 + StepCache 0.08` 端到端提速 **`1.61×`（Stage-2 `1.70×`）**；`1080p` Stage-2 `keep=32` 峰值 `~13.1 GiB` |
+| **12G–16G 显存 + 20G–32G 内存** | **`MiniMini-H3` 全系列**（`FL2VA` / `Ref2VA` / `Regen2K`）与 **`LingBot-30B`** | `MiniMini-H3` `576p` 峰值 `11.5–15.5 GiB`；`SageFP8 + StepCache 0.08` 端到端提速 **`1.61×`（Stage-2 `1.70×`）**；`1080p` Stage-2 `keep=32` 在 `aimdo`（`is_dynamic=False`）下 NVML 峰值降至 **`12.68 GiB`**（`VAEDecode` CUDA 峰值直降 `-5.25 GiB`） |
 | **24G–48G 显存 + 32–64G 内存** *（单卡 / 双卡）* | **`MiniMini-H3` 全常驻 + `1080p/2K` Regen2K**、**`LingBot-30B`** 与 **`MAGI-2 114B`**（`48G`） | `50` 块全常驻；`576p` 单卡 `80.1 s/条`、双卡 `DP=2` 达 **`89.64 videos/hr`（`4.36×`）**；冷尾裁剪后 `MAGI-2` 仅需 `13G` 锁页内存 |
-| **128G+ 统一内存设备** | **全量 `MiniMini-H3`（含无分块原生 `2K` Regen2K）** 与 **零 Swap `LingBot-30B`** | 自动激活 `uma_resident`（热态 Stage-1 提速 `49×`、零重载；`576p` **`1.84×`**；`1080p`/`2K` **`1.10×` 端到端 / `1.20–1.23×` Attention**） |
+| **128G+ 统一内存设备** | **全量 `MiniMini-H3`（含无分块原生 `2K` Regen2K）** 与 **零 Swap `LingBot-30B`** | 自动激活 `uma_resident`（热态 Stage-1 提速 `49×`、零重载；ComfyUI 默认 `DynamicVRAM` 下 FL2VA **`276.95 s`**；`576p` **`1.84×`**；`1080p`/`2K` **`1.10×` 端到端 / `1.20–1.23×` Attention**） |
 
 ---
 
@@ -68,10 +68,10 @@ pip install git+https://github.com/Disty0/sdnq.git
 
 ## 四、包含节点（`OrbitX2V` 分类）
 
-- **`OrbitX2VLoadH3UNET`**：加载异构剪枝、混合量化与 SVDQuant 旁路权重（`MiniMini-H3` 及同架构兼容 `MiniMax-H3` 模型），支持并行分片加载、可选激活分块 `mlp_chunk_size`、惰性 2-slot `keep_gpu_blocks` 流式块卸载（`-1` 自动，或显式 `0..50` 适配 `8G/12G` 与 `16G` 跑 `1080p/2K Regen2K`，按比例上报显存并在进入 `VAEDecode` 前自动释放），以及 `sage_fp8_attention` / `step_cache_thresh` 吞吐加速开关。
+- **`OrbitX2VLoadH3UNET`**：基于权重张量结构动态识别加载异构剪枝、混合量化与 SVDQuant 旁路权重（`MiniMini-H3` 及任意命名的同架构 `MiniMax-H3` 衍生权重，零文件名/SHA256 绑定），支持 `aimdo` 兼容加载、激活分块 `mlp_chunk_size`、惰性 2-slot `keep_gpu_blocks` 流式卸载（`-1` 自动，或显式 `0..50` 适配 `8G/12G` 与 `16G` 跑 `1080p/2K Regen2K`，流式模式覆写 `is_dynamic=False` 确保进入 `VAEDecode` 前彻底释放 VBAR/显存），以及 `sage_fp8_attention` / `step_cache_thresh` 加速开关。
 - **`OrbitX2VLingBotLoader` / `OrbitX2VLingBotSampler`**：加载与推理 `LingBot-Video-MoE`（内置 `hf_mirror` 国内镜像切换、统一内存策略适配与单槽位显存清理缓存）。
 - **`OrbitX2VMagi2Planner`**：纯 CPU 规划 `MAGI-2` 单卡 / 双卡 `PP=2` 显存与内存槽位。
-- **`OrbitX2VHardwareProbe`**：探测本机 GPU 显存、宿主内存、`cgroup v2` 余量、统一内存（UMA）识别策略及当前 `HF_ENDPOINT`。
+- **`OrbitX2VHardwareProbe`**：输出跨生态插件探测 `hardware_snapshot`（单卡/同构多卡/异构多卡/UMA 拓扑与 `cgroup v2` 余量）、`registered_plugins`、解析公式给出的 OOM 安全 `recommended_plans`，以及既有兼容性字段与当前 `HF_ENDPOINT`。
 
 ---
 

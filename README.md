@@ -17,9 +17,9 @@ Native ComfyUI custom nodes for **[OrbitX2V](https://github.com/OrientLuna/Orbit
 
 | GPU + System RAM | Supported Models & Workloads | Measured Performance & Notes |
 | :--- | :--- | :--- |
-| **12–16 GB VRAM + 32 GB RAM** | **`MiniMini-H3-FL2VA / Ref2VA / Regen2K`** (`1024×576` A+V & `1080p` refine) + **`LingBot-30B`** (`832×480`, `25f`–`73f`, 3-shot) | Resident `11.5–15.5 GiB` (`MiniMini-H3`); **`1.61×` E2E / `1.70×` Stage-2** (`SageFP8 + StepCache 0.08`); `1080p` Stage-2 `keep=32` at `~13.1 GiB` NVML |
+| **12–16 GB VRAM + 20–32 GB RAM** | **`MiniMini-H3-FL2VA / Ref2VA / Regen2K`** (`1024×576` A+V & `1080p` refine) + **`LingBot-30B`** (`832×480`, `25f`–`73f`, 3-shot) | Resident `11.5–15.5 GiB` (`MiniMini-H3`); **`1.61×` E2E / `1.70×` Stage-2** (`SageFP8 + StepCache 0.08`); `1080p` Stage-2 `keep=32` under `aimdo` (`is_dynamic=False`) peaks at **`12.68 GiB`** NVML (`-5.25 GiB` `VAEDecode` CUDA peak) |
 | **24–48 GB VRAM + 32–64 GB RAM** *(Single / Dual GPU)* | **`MiniMini-H3`** (all variants + `1080p/2K` Regen2K) + **`LingBot-30B`** + **`MAGI-2 114B`** (`48 GB`) | Full 50-block resident; `576p` up to `80.1 s/video` (1× GPU) or **`89.64 videos/hr`** (2× GPU `DP=2`) |
-| **128 GB+ Unified Memory** | **Full `MiniMini-H3` (including untiled `2K` Regen2K)** + **Zero-Swap `LingBot-30B`** | Automatic `uma_resident` policy (`49×` warm Stage-1 speedup, zero reload; **`1.84×`** `576p` E2E; **`1.10×` E2E / `1.20–1.23×` Attn** at `1080p`/`2K`) |
+| **128 GB+ Unified Memory** | **Full `MiniMini-H3` (including untiled `2K` Regen2K)** + **Zero-Swap `LingBot-30B`** | Automatic `uma_resident` policy (`49×` warm Stage-1 speedup, zero reload; ComfyUI default `DynamicVRAM` **`276.95 s`** FL2VA; **`1.84×`** `576p` E2E; **`1.10×` E2E / `1.20–1.23×` Attn** at `1080p`/`2K`) |
 
 ## Installation
 
@@ -61,11 +61,11 @@ pip install git+https://github.com/Disty0/sdnq.git
 
 | Node | Purpose |
 | :--- | :--- |
-| **`OrbitX2VLoadH3UNET`** | Loads heterogeneous pruned, mixed-precision, and SVDQuant checkpoints across **`MiniMini-H3`** and compatible **`MiniMax-H3`** models, with parallel mmap loading, optional `mlp_chunk_size`, lazy 2-slot `keep_gpu_blocks` block streaming (`-1` auto or `0..50` for `8G/12G` GPUs & `16G` `1080p/2K` Regen2K; reports proportional VRAM and releases cleanly before `VAEDecode`), plus `sage_fp8_attention` and `step_cache_thresh` |
+| **`OrbitX2VLoadH3UNET`** | Structurally loads heterogeneous pruned, mixed-precision, and SVDQuant checkpoints across **`MiniMini-H3`** and same-architecture **`MiniMax-H3`** fine-tunes (zero filename or SHA256 coupling via `ModelFamilyPlugin`), with `aimdo`-safe mmap loading, optional `mlp_chunk_size`, lazy 2-slot `keep_gpu_blocks` block streaming (`-1` auto or `0..50` for `8G/12G` GPUs & `16G` `1080p/2K` Regen2K; overrides `is_dynamic=False` so `VAEDecode` evicts the streamed UNET cleanly), plus `sage_fp8_attention` and `step_cache_thresh` |
 | **`OrbitX2VLingBotLoader`** | Loads LingBot-Video-MoE with built-in `hf_mirror` selector, UMA-aware tiling policy, and single-slot eviction cache |
 | **`OrbitX2VLingBotSampler`** | Runs isolated Text Encode → MoE Denoise → VAE Decode; outputs `[T, H, W, 3]` `float32` `IMAGE` batch + optional MP4 + JSON telemetry |
 | **`OrbitX2VMagi2Planner`** | Pure-CPU capacity planner for MAGI-2 (`single` / `dual_pp`) |
-| **`OrbitX2VHardwareProbe`** | Inspects local GPU VRAM, host RAM, cgroup headroom, UMA detection/policy, and active `HF_ENDPOINT` |
+| **`OrbitX2VHardwareProbe`** | Outputs vendor-agnostic `hardware_snapshot` (single/homogeneous/heterogeneous/UMA topology & `cgroup v2` headroom), `registered_plugins`, analytical OOM-safe `recommended_plans`, legacy `gpu_hardware` telemetry, and active `HF_ENDPOINT` |
 
 ## Troubleshooting FAQ
 
