@@ -219,7 +219,7 @@ class OrbitX2VLingBotLoader:
             raise RuntimeError(
                 "Missing 'orbit-x2v' package or LingBot runtime dependency / 未检测到 orbit-x2v 引擎包或 LingBot 依赖。\n"
                 "请在当前 ComfyUI Python 环境中安装：\n"
-                "  pip install \"orbit-x2v>=0.4.1\"  （或运行 pip install -r requirements.txt）\n"
+                "  pip install \"orbit-x2v>=0.4.2\"  （或运行 pip install -r requirements.txt）\n"
                 f"原始错误 / Underlying error: {exc}"
             ) from exc
 
@@ -738,7 +738,7 @@ class OrbitX2VLoadH3UNET:
             from orbit_x2v.uma import resolve_runtime_policy
         except ImportError as exc:
             raise RuntimeError(
-                "Missing 'orbit-x2v>=0.4.1' dense loader runtime / 缺少 orbit-x2v>=0.4.1 引擎包。\n"
+                "Missing 'orbit-x2v>=0.4.2' dense loader runtime / 缺少 orbit-x2v>=0.4.2 引擎包。\n"
                 "请在当前 ComfyUI Python 环境中执行：\n"
                 "  pip install -r custom_nodes/ComfyUI-OrbitX2V/requirements.txt\n"
                 f"原始错误 / Underlying error: {exc}"

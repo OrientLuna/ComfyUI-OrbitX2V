@@ -1,12 +1,12 @@
 [project]
 name = "comfyui-orbitx2v"
-version = "0.4.1"
+version = "0.4.2"
 description = "Native ComfyUI nodes for OrbitX2V: run MiniMini-H3 (FL2VA / Ref2VA / Regen2K) and LingBot-Video-MoE-30B-A3B on 16 GB consumer GPUs + 32 GB RAM and plan MAGI-2-114B NVFP4 deployments."
 license = { file = "LICENSE" }
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "orbit-x2v>=0.4.1",
+    "orbit-x2v>=0.4.2",
     "comfy-kitchen>=0.2.42",
     "huggingface-hub>=0.24",
     "diffusers>=0.31",

@@ -1,4 +1,4 @@
-# ComfyUI-OrbitX2V（中文安装与使用指南 · `v0.4.1`）
+# ComfyUI-OrbitX2V（中文安装与使用指南 · `v0.4.2`）
 
 这是 **[OrbitX2V](https://github.com/OrientLuna/OrbitX2V)** 的官方 ComfyUI 原生节点仓库，支持在 ComfyUI 画布上用消费级显卡、工作站或统一内存设备直接运行 **与引擎联合定制的 `MiniMini-H3`（`FL2VA` / `Ref2VA` / `Regen2K`）**、同架构兼容的 **`MiniMax-H3` 系列** 与 **`LingBot-Video-MoE`**，并在画布内规划 **`MAGI-2`** 多卡/单卡显存槽位。
 
