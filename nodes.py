@@ -539,6 +539,31 @@ class OrbitX2VHardwareProbe:
             payload["gpu_hardware"] = hw.to_dict()
         except Exception as exc:
             payload["gpu_hardware"] = {"status": "unavailable", "reason": str(exc)}
+        try:
+            from orbit_x2v.plugins import (
+                get_builtin_workload_spec,
+                list_accelerator_probes,
+                list_lora_mappers,
+                list_model_families,
+                list_policy_strategies,
+                probe_hardware,
+                recommend_best_plan,
+            )
+
+            snap = probe_hardware(measure_bandwidth=False)
+            payload["hardware_snapshot"] = snap.to_dict()
+            payload["registered_plugins"] = {
+                "accelerator_probes": list_accelerator_probes(),
+                "policy_strategies": list_policy_strategies(),
+                "model_families": list_model_families(),
+                "lora_mappers": list_lora_mappers(),
+            }
+            payload["recommended_plans"] = {
+                key: recommend_best_plan(snap, get_builtin_workload_spec(key)).to_dict()
+                for key in ("minimax_h3_svdq_576p", "minimax_h3_svdq_1080p", "lingbot_moe_30b")
+            }
+        except Exception as exc:
+            payload["hardware_snapshot"] = {"status": "unavailable", "reason": str(exc)}
         return (json.dumps(payload, indent=2),)
 
 

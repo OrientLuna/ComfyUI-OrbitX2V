@@ -95,6 +95,16 @@ def test_magi2_planner_and_hardware_probe_cpu() -> None:
     assert "hf_endpoint" in tele
     assert "uma_detection" in tele
     assert "resolved_policy" in tele
+    assert tele["hardware_snapshot"]["topology_kind"] in (
+        "cpu_only",
+        "single_discrete",
+        "single_uma",
+        "multi_homogeneous",
+        "multi_heterogeneous",
+    )
+    assert "minimax_h3_svdq_576p" in tele["recommended_plans"]
+    assert "accelerator_probes" in tele["registered_plugins"]
+    assert "model_families" in tele["registered_plugins"]
 
 
 def test_lingbot_sampler_mocked_cpu(monkeypatch) -> None:
