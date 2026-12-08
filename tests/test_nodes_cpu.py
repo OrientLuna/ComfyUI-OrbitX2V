@@ -619,3 +619,16 @@ def test_round4_clone_weight_patches_and_sibling_detach(monkeypatch) -> None:
     mp_b.detach(unpatch_all=True)
     assert events.count(("streamer_close",)) == 1
     assert ("orig_detach", "same_uuid", True) in events
+
+    # Real ComfyUI sibling eviction sequence: A.detach(unpatch_all=False) followed by B.detach(unpatch_all=True)
+    mp_c = _PatchedMP(patches={}, patches_uuid="evict_uuid")
+    _attach_h3_block_streamer(mp_c, mp_c.model.diffusion_model, keep_gpu_blocks=1)
+    mp_d = mp_c.clone()
+    events.clear()
+    mp_c.load()
+    mp_d.load()
+    mp_c.detach(unpatch_all=False)
+    assert events.count(("streamer_close",)) == 0
+    mp_d.detach(unpatch_all=True)
+    assert events.count(("streamer_close",)) == 1
+    assert ("orig_detach", "evict_uuid", True) in events

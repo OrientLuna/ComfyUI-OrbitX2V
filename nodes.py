@@ -785,14 +785,11 @@ def _attach_h3_block_streamer(
         state["loaded_owner_refs"] = loaded_refs
         return len(loaded_refs) == 0
 
-    def _streamed_unpatch(*args, **kwargs):
-        unpatch_weights = bool(kwargs["unpatch_weights"]) if "unpatch_weights" in kwargs else (
-            bool(args[1]) if len(args) > 1 else True
-        )
-        mp_cur = mp_ref()
-        if unpatch_weights:
-            if not _release_loaded_owner(mp_cur):
-                return None
+    def _finish_unload(mp_cur: Any, should_release: bool, orig_fn: Any, is_method: bool, *args: Any, **kwargs: Any) -> Any:
+        remaining_empty = _release_loaded_owner(mp_cur)
+        if not remaining_empty:
+            return None
+        if should_release:
             _release_streamer_state(state)
             state["active_owner_ref"] = None
             patched_owner = state["patched_owner_ref"]() if state.get("patched_owner_ref") is not None else None
@@ -800,32 +797,21 @@ def _attach_h3_block_streamer(
                 state["patched_uuid"] = None
                 state["patched_owner_ref"] = None
                 state["patched_unpatch"] = None
-        elif len([r for r in state.get("loaded_owner_refs", ()) if r() is not None and r() is not mp_cur]) > 0:
-            return None
-        if callable(orig_unpatch_fn):
-            return orig_unpatch_fn(mp_cur, *args, **kwargs) if unpatch_is_method else orig_unpatch_fn(*args, **kwargs)
+        if callable(orig_fn):
+            return orig_fn(mp_cur, *args, **kwargs) if is_method else orig_fn(*args, **kwargs)
         return None
+
+    def _streamed_unpatch(*args, **kwargs):
+        unpatch_weights = bool(kwargs["unpatch_weights"]) if "unpatch_weights" in kwargs else (
+            bool(args[1]) if len(args) > 1 else True
+        )
+        return _finish_unload(mp_ref(), unpatch_weights, orig_unpatch_fn, unpatch_is_method, *args, **kwargs)
 
     def _streamed_detach(*args, **kwargs):
         unpatch_all = bool(kwargs["unpatch_all"]) if "unpatch_all" in kwargs else (
             bool(args[0]) if len(args) > 0 else True
         )
-        mp_cur = mp_ref()
-        if unpatch_all:
-            if not _release_loaded_owner(mp_cur):
-                return None
-            _release_streamer_state(state)
-            state["active_owner_ref"] = None
-            patched_owner = state["patched_owner_ref"]() if state.get("patched_owner_ref") is not None else None
-            if patched_owner is None or patched_owner is mp_cur:
-                state["patched_uuid"] = None
-                state["patched_owner_ref"] = None
-                state["patched_unpatch"] = None
-        elif len([r for r in state.get("loaded_owner_refs", ()) if r() is not None and r() is not mp_cur]) > 0:
-            return None
-        if callable(orig_detach_fn):
-            return orig_detach_fn(mp_cur, *args, **kwargs) if detach_is_method else orig_detach_fn(*args, **kwargs)
-        return None
+        return _finish_unload(mp_ref(), unpatch_all, orig_detach_fn, detach_is_method, *args, **kwargs)
 
     def _streamed_clone(*args, **kwargs):
         if not callable(orig_clone_fn):
