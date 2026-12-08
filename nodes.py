@@ -573,11 +573,12 @@ class OrbitX2VHardwareProbe:
         return (json.dumps(payload, indent=2),)
 
 
-def _release_streamer_state(state: dict[str, Any]) -> None:
+def _release_streamer_state(state: dict[str, Any]) -> bool:
     """Release streamer resources held in ``state`` without keeping strong references to ``model_patcher``."""
     from orbit_x2v.dense.streaming import _move_module_to_device
 
     streamer = state.get("streamer")
+    dm_moved = True
     if streamer is not None:
         state["streamer"] = None
         was_cuda = bool(getattr(streamer, "is_cuda", False))
@@ -600,18 +601,19 @@ def _release_streamer_state(state: dict[str, Any]) -> None:
         offload_dev = torch.device("cpu")
         dm_ref = state.get("dm_ref")
         dm_obj = dm_ref() if dm_ref is not None else None
-        dm_moved = True
         if was_cuda and dm_obj is not None:
             try:
                 _move_module_to_device(dm_obj, offload_dev)
             except Exception:
                 dm_moved = False
+        state["offload_failed"] = not dm_moved
         model_ref = state.get("model_ref")
         model_obj = model_ref() if model_ref is not None else None
         if model_obj is not None and dm_moved:
             model_obj.device = offload_dev
             model_obj.model_loaded_weight_memory = 0
             model_obj.model_offload_buffer_memory = 0
+    return dm_moved
 
 
 def _release_if_last_owner(state: dict[str, Any]) -> None:
@@ -955,6 +957,7 @@ def _attach_h3_block_streamer(
                 if needs_patch:
                     _unpatch_previous_cpu_patches(fallback_owner=mp_cur)
                 raise
+        state["offload_failed"] = False
         state["active_owner_ref"] = mp_ref
         loaded_refs = state.setdefault("loaded_owner_refs", [])
         loaded_refs[:] = [r for r in loaded_refs if r() is not None and r() is not mp_cur]
@@ -970,6 +973,24 @@ def _attach_h3_block_streamer(
                 m_cur.current_weight_patches_uuid = cur_uuid
             m_cur.model_loaded_weight_memory = streamed_vram_bytes
             m_cur.model_offload_buffer_memory = 0
+            if mp_cur is not None:
+                lowvram_mem = kwargs.get("lowvram_model_memory", args[0] if len(args) > 0 else 0)
+                force_patch = bool(kwargs.get("force_patch_weights", args[1] if len(args) > 1 else False))
+                full_load_arg = bool(kwargs.get("full_load", args[2] if len(args) > 2 else False))
+                get_cbs = getattr(mp_cur, "get_all_callbacks", None)
+                if callable(get_cbs):
+                    try:
+                        from comfy.patcher_extension import CallbacksMP  # type: ignore
+
+                        on_load_key = CallbacksMP.ON_LOAD
+                    except ImportError:
+                        on_load_key = "on_load"
+                    for callback in get_cbs(on_load_key) or ():
+                        callback(mp_cur, dev_eff, lowvram_mem, force_patch, full_load_arg)
+                apply_hooks = getattr(mp_cur, "apply_hooks", None)
+                forced_hooks = getattr(mp_cur, "forced_hooks", None)
+                if callable(apply_hooks) and forced_hooks is not None:
+                    apply_hooks(forced_hooks, force_apply=True)
         return None
 
     def _release_loaded_owner(mp_cur: Any) -> bool:
@@ -981,8 +1002,15 @@ def _attach_h3_block_streamer(
         remaining_empty = _release_loaded_owner(mp_cur)
         if not remaining_empty:
             return None
+        m_cur = getattr(mp_cur, "model", None) if mp_cur is not None else None
+        had_failed_offload = bool(state.get("offload_failed"))
+        prev_dev = getattr(m_cur, "device", None) if m_cur is not None else None
+        prev_loaded_mem = getattr(m_cur, "model_loaded_weight_memory", None) if m_cur is not None else None
+        prev_offload_mem = getattr(m_cur, "model_offload_buffer_memory", None) if m_cur is not None else None
+        released_cleanly = True
         if should_release:
-            _release_streamer_state(state)
+            released_cleanly = _release_streamer_state(state)
+            had_failed_offload = had_failed_offload or (not released_cleanly)
             state["active_owner_ref"] = None
             patched_owner = state["patched_owner_ref"]() if state.get("patched_owner_ref") is not None else None
             if (patched_owner is not None and patched_owner is not mp_cur) or (
@@ -995,9 +1023,17 @@ def _attach_h3_block_streamer(
                     state["patched_uuid"] = None
                     state["patched_owner_ref"] = None
                     state["patched_unpatch"] = None
-        if callable(orig_fn) and (mp_cur is not None or not is_method):
-            return orig_fn(mp_cur, *args, **kwargs) if is_method else orig_fn(*args, **kwargs)
-        return None
+        ret = orig_fn(mp_cur, *args, **kwargs) if (callable(orig_fn) and (mp_cur is not None or not is_method)) else (
+            orig_fn(*args, **kwargs) if callable(orig_fn) else None
+        )
+        if had_failed_offload and m_cur is not None:
+            if prev_dev is not None:
+                m_cur.device = prev_dev
+            if prev_loaded_mem is not None:
+                m_cur.model_loaded_weight_memory = prev_loaded_mem
+            if prev_offload_mem is not None:
+                m_cur.model_offload_buffer_memory = prev_offload_mem
+        return ret
 
     def _streamed_unpatch(*args, **kwargs):
         unpatch_weights = bool(kwargs["unpatch_weights"]) if "unpatch_weights" in kwargs else (
@@ -1140,11 +1176,9 @@ class OrbitX2VLoadH3UNET:
             install_uma_mem_info_patch(dev_idx, headroom_gib=policy.memory_pool_headroom_gib)
 
         unet_path = folder_paths.get_full_path_or_raise("diffusion_models", unet_name)
-        pre_n_blocks = 0
         try:
             if str(unet_path).endswith(".safetensors") and os.path.isfile(unet_path):
                 sig = inspect_safetensors_signature(unet_path)
-                pre_n_blocks = int(getattr(sig, "num_blocks", 0) or 0)
                 fam, _ = detect_model_family(sig)
                 if not fam.family_id.startswith("minimax_h3"):
                     logging.warning(
@@ -1155,60 +1189,9 @@ class OrbitX2VLoadH3UNET:
         except Exception:
             pass
 
-        def _estimate_available_vram_gb(load_dev_obj: Any = None) -> float:
-            est_gb = 16.0
-            if rt.is_available() and rt.backend_name in ("cuda", "rocm"):
-                try:
-                    target_dev = rt.normalize_device(load_dev_obj if load_dev_obj is not None else dev_idx)
-                    free_b, total_b = rt.mem_get_info(target_dev)
-                    evictable_b = 0
-                    try:
-                        import comfy.model_management as mm  # type: ignore
-
-                        for lm in getattr(mm, "current_loaded_models", ()):
-                            lm_dev = getattr(lm, "device", None) or getattr(getattr(lm, "model", None), "load_device", None)
-                            if lm_dev == target_dev:
-                                loaded_fn = getattr(lm, "model_loaded_memory", None)
-                                if callable(loaded_fn):
-                                    evictable_b += int(loaded_fn())
-                                else:
-                                    evictable_b += int(getattr(lm, "model_memory", lambda: 0)())
-                    except Exception:
-                        evictable_b = 0
-                    est_gb = min(float(total_b), float(free_b + evictable_b) + 0.5 * (1024.0**3)) / (1024.0**3)
-                except Exception:
-                    est_gb = (
-                        torch.cuda.get_device_properties(dev_idx).total_memory / (1024.0**3)
-                        if torch.cuda.is_available()
-                        else 16.0
-                    )
-            return est_gb
-
-        unet_size_gib: float | None = None
-        try:
-            if os.path.isfile(unet_path):
-                unet_size_gib = os.path.getsize(unet_path) / (1024.0**3)
-        except OSError:
-            unet_size_gib = None
-
-        req_keep = "auto" if int(keep_gpu_blocks) < 0 else int(keep_gpu_blocks)
-        vram_gb = _estimate_available_vram_gb()
         if policy.offload:
-            if pre_n_blocks > 0:
-                pre_keep = resolve_keep_gpu_blocks(
-                    vram_gb,
-                    pre_n_blocks,
-                    req_keep,
-                    runtime_paradigm=policy.paradigm,
-                    unet_size_gib=unet_size_gib,
-                    chunked_mlp=(int(mlp_chunk_size) > 0),
-                )
-                will_stream_pre = pre_keep < pre_n_blocks
-            else:
-                will_stream_pre = req_keep != "all"
-            if will_stream_pre:
-                # Stage weights & backups on CPU from construction onward (even in HIGH_VRAM mode)
-                model_options["offload_device"] = torch.device("cpu")
+            # Always stage offload-policy models on CPU during construction to avoid HIGH_VRAM CUDA OOM before eviction
+            model_options["offload_device"] = torch.device("cpu")
 
         model_patcher = load_pruned_diffusion_model(
             unet_path,
@@ -1221,9 +1204,40 @@ class OrbitX2VLoadH3UNET:
         dm = getattr(getattr(model_patcher, "model", None), "diffusion_model", None)
         _, dm_blocks = _find_block_container(dm) if dm is not None else (None, None)
         n_blocks = len(dm_blocks) if dm_blocks is not None else 0
+        req_keep = "auto" if int(keep_gpu_blocks) < 0 else int(keep_gpu_blocks)
         load_dev = getattr(model_patcher, "load_device", None)
-        if load_dev is not None:
-            vram_gb = _estimate_available_vram_gb(load_dev)
+        vram_gb = 16.0
+        if rt.is_available() and rt.backend_name in ("cuda", "rocm"):
+            try:
+                target_dev = rt.normalize_device(load_dev if load_dev is not None else dev_idx)
+                free_b, total_b = rt.mem_get_info(target_dev)
+                evictable_b = 0
+                try:
+                    import comfy.model_management as mm  # type: ignore
+
+                    for lm in getattr(mm, "current_loaded_models", ()):
+                        lm_dev = getattr(lm, "device", None) or getattr(getattr(lm, "model", None), "load_device", None)
+                        if lm_dev == target_dev:
+                            loaded_fn = getattr(lm, "model_loaded_memory", None)
+                            if callable(loaded_fn):
+                                evictable_b += int(loaded_fn())
+                            else:
+                                evictable_b += int(getattr(lm, "model_memory", lambda: 0)())
+                except Exception:
+                    evictable_b = 0
+                vram_gb = min(float(total_b), float(free_b + evictable_b) + 0.5 * (1024.0**3)) / (1024.0**3)
+            except Exception:
+                vram_gb = (
+                    torch.cuda.get_device_properties(dev_idx).total_memory / (1024.0**3)
+                    if torch.cuda.is_available()
+                    else 16.0
+                )
+        unet_size_gib: float | None = None
+        try:
+            if os.path.isfile(unet_path):
+                unet_size_gib = os.path.getsize(unet_path) / (1024.0**3)
+        except OSError:
+            unet_size_gib = None
         if unet_size_gib is None and hasattr(model_patcher, "model_size"):
             try:
                 sz_b = int(model_patcher.model_size())
