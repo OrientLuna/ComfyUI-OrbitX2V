@@ -605,3 +605,17 @@ def test_round4_clone_weight_patches_and_sibling_detach(monkeypatch) -> None:
     # Detaching active clone mp2 closes its streamer
     mp2.detach(unpatch_all=True)
     assert events.count(("streamer_close",)) == 2
+
+    # Same-UUID clone ownership: A.load() -> B.load() -> A.detach() keeps B's streamer & weights alive!
+    mp_a = _PatchedMP(patches={}, patches_uuid="same_uuid")
+    _attach_h3_block_streamer(mp_a, mp_a.model.diffusion_model, keep_gpu_blocks=1)
+    mp_b = mp_a.clone()
+    events.clear()
+    mp_a.load()
+    mp_b.load()
+    mp_a.detach(unpatch_all=True)
+    assert events.count(("streamer_close",)) == 0
+    assert not any(ev[0] == "orig_detach" for ev in events)
+    mp_b.detach(unpatch_all=True)
+    assert events.count(("streamer_close",)) == 1
+    assert ("orig_detach", "same_uuid", True) in events

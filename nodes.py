@@ -677,6 +677,7 @@ def _attach_h3_block_streamer(
             "offload_device": getattr(model_patcher, "offload_device", torch.device("cpu")),
             "default_device": getattr(model_patcher, "load_device", None),
             "owner_refs": [mp_ref],
+            "loaded_owner_refs": [],
             "streamed_vram_bytes": streamed_vram_bytes,
             "patched_uuid": None,
             "patched_owner_ref": None,
@@ -710,6 +711,7 @@ def _attach_h3_block_streamer(
             if cur_uuid != state.get("patched_uuid") and (bool(mp_patches) or state.get("patched_uuid") is not None):
                 _release_streamer_state(state)
                 state["active_owner_ref"] = None
+                state["loaded_owner_refs"] = []
                 _unpatch_previous_cpu_patches()
 
         if state["streamer"] is None:
@@ -761,7 +763,11 @@ def _attach_h3_block_streamer(
                     if existing is not None
                     else FixedSlotBlockStreamer(dm_cur, keep_gpu_blocks=int(keep_gpu_blocks), device=dev)
                 )
-            state["active_owner_ref"] = mp_ref
+        state["active_owner_ref"] = mp_ref
+        loaded_refs = state.setdefault("loaded_owner_refs", [])
+        loaded_refs[:] = [r for r in loaded_refs if r() is not None and r() is not mp_cur]
+        if mp_cur is not None:
+            loaded_refs.append(mp_ref)
         if m_cur is not None:
             dev_eff = device_to if device_to is not None else state.get("default_device")
             if dev_eff is None and state["streamer"] is not None:
@@ -774,17 +780,19 @@ def _attach_h3_block_streamer(
             m_cur.model_offload_buffer_memory = 0
         return None
 
-    def _can_release_shared(mp_cur: Any) -> bool:
-        alive_count = sum(1 for r in state.get("owner_refs", ()) if r() is not None)
-        active = state["active_owner_ref"]() if state.get("active_owner_ref") is not None else None
-        return active is None or active is mp_cur or alive_count <= 1
+    def _release_loaded_owner(mp_cur: Any) -> bool:
+        loaded_refs = [r for r in state.get("loaded_owner_refs", ()) if r() is not None and r() is not mp_cur]
+        state["loaded_owner_refs"] = loaded_refs
+        return len(loaded_refs) == 0
 
     def _streamed_unpatch(*args, **kwargs):
         unpatch_weights = bool(kwargs["unpatch_weights"]) if "unpatch_weights" in kwargs else (
             bool(args[1]) if len(args) > 1 else True
         )
         mp_cur = mp_ref()
-        if unpatch_weights and _can_release_shared(mp_cur):
+        if unpatch_weights:
+            if not _release_loaded_owner(mp_cur):
+                return None
             _release_streamer_state(state)
             state["active_owner_ref"] = None
             patched_owner = state["patched_owner_ref"]() if state.get("patched_owner_ref") is not None else None
@@ -792,6 +800,8 @@ def _attach_h3_block_streamer(
                 state["patched_uuid"] = None
                 state["patched_owner_ref"] = None
                 state["patched_unpatch"] = None
+        elif len([r for r in state.get("loaded_owner_refs", ()) if r() is not None and r() is not mp_cur]) > 0:
+            return None
         if callable(orig_unpatch_fn):
             return orig_unpatch_fn(mp_cur, *args, **kwargs) if unpatch_is_method else orig_unpatch_fn(*args, **kwargs)
         return None
@@ -801,7 +811,9 @@ def _attach_h3_block_streamer(
             bool(args[0]) if len(args) > 0 else True
         )
         mp_cur = mp_ref()
-        if unpatch_all and _can_release_shared(mp_cur):
+        if unpatch_all:
+            if not _release_loaded_owner(mp_cur):
+                return None
             _release_streamer_state(state)
             state["active_owner_ref"] = None
             patched_owner = state["patched_owner_ref"]() if state.get("patched_owner_ref") is not None else None
@@ -809,6 +821,8 @@ def _attach_h3_block_streamer(
                 state["patched_uuid"] = None
                 state["patched_owner_ref"] = None
                 state["patched_unpatch"] = None
+        elif len([r for r in state.get("loaded_owner_refs", ()) if r() is not None and r() is not mp_cur]) > 0:
+            return None
         if callable(orig_detach_fn):
             return orig_detach_fn(mp_cur, *args, **kwargs) if detach_is_method else orig_detach_fn(*args, **kwargs)
         return None
