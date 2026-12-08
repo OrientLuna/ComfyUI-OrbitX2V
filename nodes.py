@@ -841,9 +841,10 @@ def _attach_h3_block_streamer(
                     if callable(patch_key_fn):
                         for patch_key in list(mp_patches.keys()):
                             if use_gpu_patch:
+                                patched_on_gpu = False
                                 try:
                                     patch_key_fn(patch_key, device_to=patch_dev)
-                                    _offload_patched_key_to_device(m_cur, patch_key, cpu_dev, fallback_obj=dm_cur)
+                                    patched_on_gpu = True
                                 except RuntimeError as exc:
                                     is_oom = (oom_exc_cls is not None and isinstance(exc, oom_exc_cls)) or (
                                         "out of memory" in str(exc).lower()
@@ -853,6 +854,18 @@ def _attach_h3_block_streamer(
                                         patch_key_fn(patch_key, device_to=cpu_dev)
                                     else:
                                         raise
+                                if patched_on_gpu:
+                                    try:
+                                        _offload_patched_key_to_device(m_cur, patch_key, cpu_dev, fallback_obj=dm_cur)
+                                    except RuntimeError as exc:
+                                        is_oom = (oom_exc_cls is not None and isinstance(exc, oom_exc_cls)) or (
+                                            "out of memory" in str(exc).lower()
+                                        )
+                                        if is_oom:
+                                            torch.cuda.empty_cache()
+                                            _offload_patched_key_to_device(m_cur, patch_key, cpu_dev, fallback_obj=dm_cur)
+                                        else:
+                                            raise
                             else:
                                 patch_key_fn(patch_key, device_to=cpu_dev)
                         if use_gpu_patch:

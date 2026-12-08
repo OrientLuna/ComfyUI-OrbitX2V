@@ -861,3 +861,112 @@ def test_offload_patched_key_ignores_non_tensor_attr() -> None:
     _offload_patched_key_to_device(dm, "blocks.0.bias", torch.device("cpu"))
     _offload_patched_key_to_device(dm, "blocks.0.tag", torch.device("cpu"))
     assert blk.bias is None and blk.tag == "not_a_tensor"
+
+
+def test_post_patch_offload_oom_never_double_patches_lora(monkeypatch) -> None:
+    """Round-3 P1 regression: post-patch offload OOM must NEVER re-invoke patch_weight_to_device (0 -> 1 -> 2)."""
+    import pytest
+    import nodes as nodes_mod
+    import orbit_x2v.dense.streaming as dense_streaming
+    from nodes import _attach_h3_block_streamer
+
+    class _NoopStreamer:
+        def __init__(self, dm, keep_gpu_blocks=1, device=None):
+            self.device = device
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(dense_streaming, "FixedSlotBlockStreamer", _NoopStreamer)
+
+    class _FakeCudaTensor(torch.Tensor):
+        @staticmethod
+        def __new__(cls, data: torch.Tensor):
+            return torch.Tensor._make_subclass(cls, data)
+
+        @property
+        def device(self):
+            return torch.device("cuda", 0)
+
+        def to(self, *args, **kwargs):
+            target = kwargs.get("device", args[0] if args else None)
+            if target is not None and str(target) == "cpu":
+                return self.as_subclass(torch.Tensor).clone()
+            return super().to(*args, **kwargs)
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+
+    def _make_additive_mp():
+        patch_calls: list[tuple[str, str]] = []
+
+        class _AdditiveMP:
+            def __init__(self):
+                b0 = torch.nn.Module()
+                b0.register_parameter("weight", torch.nn.Parameter(torch.zeros((2, 2)), requires_grad=False))
+                self.model = types.SimpleNamespace(diffusion_model=types.SimpleNamespace(blocks=torch.nn.ModuleList([b0])))
+                self.offload_device = torch.device("cpu")
+                self.load_device = torch.device("cuda", 0)
+                self.patches = {"blocks.0.weight": ("lora", 1.0)}
+                self.patches_uuid = "add_u1"
+                self.backup = {}
+
+            def model_size(self):
+                return 1000
+
+            def patch_weight_to_device(self, key, device_to=None):
+                patch_calls.append((key, str(device_to)))
+                b0 = self.model.diffusion_model.blocks[0]
+                if key not in self.backup:
+                    self.backup[key] = types.SimpleNamespace(weight=b0.weight.data.as_subclass(torch.Tensor).clone())
+                new_val = b0.weight.data.as_subclass(torch.Tensor) + 1.0
+                if device_to is not None and device_to.type == "cuda":
+                    new_val = _FakeCudaTensor(new_val)
+                b0.register_parameter("weight", torch.nn.Parameter(new_val, requires_grad=False))
+
+            def restore_loaded_backups(self):
+                for k in list(self.backup.keys()):
+                    bk = self.backup.pop(k)
+                    self.model.diffusion_model.blocks[0].register_parameter(
+                        "weight", torch.nn.Parameter(bk.weight, requires_grad=False)
+                    )
+
+            def unpatch_model(self, device_to=None, unpatch_weights=True):
+                pass
+
+        return _AdditiveMP(), patch_calls
+
+    orig_offload = nodes_mod._offload_patched_key_to_device
+
+    # Case A: transient OOM on first offload attempt -> retries offload (not patch_weight_to_device) -> weight == 1.0
+    mp_a, calls_a = _make_additive_mp()
+    offload_attempts_a = {"n": 0}
+
+    def _transient_oom_offload(m_obj, pkey, tdev, *, fallback_obj=None):
+        offload_attempts_a["n"] += 1
+        if offload_attempts_a["n"] == 1:
+            raise RuntimeError("CUDA out of memory during quantized offload")
+        return orig_offload(m_obj, pkey, tdev, fallback_obj=fallback_obj)
+
+    monkeypatch.setattr(nodes_mod, "_offload_patched_key_to_device", _transient_oom_offload)
+    _attach_h3_block_streamer(mp_a, mp_a.model.diffusion_model, keep_gpu_blocks=1)
+    mp_a.load()
+    assert calls_a == [("blocks.0.weight", "cuda:0")]
+    assert offload_attempts_a["n"] == 2
+    assert torch.allclose(mp_a.model.diffusion_model.blocks[0].weight.data, torch.ones((2, 2)))
+    assert mp_a._orbit_streamer_state["patched_uuid"] == "add_u1"
+
+    # Case B: persistent OOM on offload retry -> propagates & rolls back cleanly without re-patching
+    mp_b, calls_b = _make_additive_mp()
+
+    def _persistent_oom_offload(*_a, **_kw):
+        raise RuntimeError("CUDA out of memory")
+
+    monkeypatch.setattr(nodes_mod, "_offload_patched_key_to_device", _persistent_oom_offload)
+    _attach_h3_block_streamer(mp_b, mp_b.model.diffusion_model, keep_gpu_blocks=1)
+    with pytest.raises(RuntimeError, match="out of memory"):
+        mp_b.load()
+    assert calls_b == [("blocks.0.weight", "cuda:0")]
+    assert mp_b._orbit_streamer_state["patched_uuid"] is None
+    assert torch.allclose(mp_b.model.diffusion_model.blocks[0].weight.data, torch.zeros((2, 2)))
