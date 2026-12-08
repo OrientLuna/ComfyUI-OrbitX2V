@@ -705,3 +705,93 @@ def test_round4_clone_weight_patches_and_sibling_detach(monkeypatch) -> None:
     assert torch.allclose(dyn_mp.model.diffusion_model.w_test, torch.ones((2, 2)))
     assert dyn_mp.backup == {}
     dyn_mp.detach(unpatch_all=True)
+
+
+def test_round5_streamed_load_gpu_patch_and_offload(monkeypatch) -> None:
+    import types
+    import torch
+    import orbit_x2v.dense.streaming as dense_streaming
+    from nodes import _attach_h3_block_streamer, _offload_patched_key_to_device
+
+    class _FakeCudaTensor(torch.Tensor):
+        @staticmethod
+        def __new__(cls, data: torch.Tensor):
+            return torch.Tensor._make_subclass(cls, data)
+
+        @property
+        def device(self):  # type: ignore[override]
+            return torch.device("cuda", 0)
+
+        def to(self, *args, **kwargs):  # type: ignore[override]
+            target = kwargs.get("device", args[0] if args else None)
+            if target is not None and str(target) == "cpu":
+                return self.as_subclass(torch.Tensor).clone()
+            return super().to(*args, **kwargs)
+
+    # Verify _offload_patched_key_to_device offloads a Parameter back to CPU and re-wraps nn.Parameter
+    block0 = torch.nn.Module()
+    block0.register_parameter("weight", torch.nn.Parameter(_FakeCudaTensor(torch.full((2, 2), 3.0)), requires_grad=False))
+    base_model = types.SimpleNamespace(diffusion_model=types.SimpleNamespace(blocks=torch.nn.ModuleList([block0])))
+    _offload_patched_key_to_device(base_model, "diffusion_model.blocks.0.weight", torch.device("cpu"))
+    offloaded_param = block0.weight
+    assert isinstance(offloaded_param, torch.nn.Parameter)
+    assert type(offloaded_param) is torch.nn.Parameter
+    assert offloaded_param.device == torch.device("cpu")
+    assert torch.allclose(offloaded_param.data, torch.full((2, 2), 3.0))
+
+    # Verify _streamed_load patches on CUDA device when available, offloads each key, and falls back to CPU on OOM
+    events: list[tuple] = []
+
+    class _NoopStreamer:
+        def __init__(self, dm, keep_gpu_blocks=1, device=None):
+            self.device = device
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(dense_streaming, "FixedSlotBlockStreamer", _NoopStreamer)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: events.append(("empty_cache",)))
+
+    class _GpuPatchMP:
+        def __init__(self, raise_oom: bool = False):
+            blk = torch.nn.Module()
+            blk.register_parameter("weight", torch.nn.Parameter(torch.ones((2, 2)), requires_grad=False))
+            self.model = types.SimpleNamespace(diffusion_model=types.SimpleNamespace(blocks=torch.nn.ModuleList([blk])))
+            self.offload_device = torch.device("cpu")
+            self.load_device = torch.device("cuda", 0)
+            self.patches = {"blocks.0.weight": ("lora", 1.0)}
+            self.patches_uuid = "gpu_patch_u1"
+            self.raise_oom = raise_oom
+
+        def model_size(self):
+            return 1000
+
+        def patch_weight_to_device(self, key, device_to=None):
+            events.append(("patch", key, str(device_to)))
+            if self.raise_oom and device_to is not None and device_to.type == "cuda":
+                raise RuntimeError("CUDA out of memory")
+            blk0 = self.model.diffusion_model.blocks[0]
+            tensor_val = _FakeCudaTensor(torch.full((2, 2), 5.0)) if (device_to and device_to.type == "cuda") else torch.full((2, 2), 5.0)
+            blk0.register_parameter("weight", torch.nn.Parameter(tensor_val, requires_grad=False))
+
+    mp_gpu = _GpuPatchMP(raise_oom=False)
+    _attach_h3_block_streamer(mp_gpu, mp_gpu.model.diffusion_model, keep_gpu_blocks=1)
+    mp_gpu.load()
+    assert ("patch", "blocks.0.weight", "cuda:0") in events
+    assert ("empty_cache",) in events
+    assert mp_gpu.model.diffusion_model.blocks[0].weight.device == torch.device("cpu")
+    assert torch.allclose(mp_gpu.model.diffusion_model.blocks[0].weight.data, torch.full((2, 2), 5.0))
+
+    events.clear()
+    mp_oom = _GpuPatchMP(raise_oom=True)
+    _attach_h3_block_streamer(mp_oom, mp_oom.model.diffusion_model, keep_gpu_blocks=1)
+    mp_oom.load()
+    assert events[:4] == [
+        ("patch", "blocks.0.weight", "cuda:0"),
+        ("empty_cache",),
+        ("patch", "blocks.0.weight", "cpu"),
+        ("empty_cache",),
+    ]
+    assert mp_oom.model.diffusion_model.blocks[0].weight.device == torch.device("cpu")

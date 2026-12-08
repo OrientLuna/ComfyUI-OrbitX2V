@@ -628,6 +628,55 @@ def _unwrap_method(obj: Any, attr: str) -> tuple[Any, bool]:
     return fn, False
 
 
+def _resolve_attr_parent(root_obj: Any, parts: list[str]) -> tuple[Any, str] | None:
+    if root_obj is None or not parts:
+        return None
+    cur = root_obj
+    for part in parts[:-1]:
+        cur = getattr(cur, part, None)
+        if cur is None:
+            return None
+    leaf = parts[-1]
+    if not hasattr(cur, leaf):
+        return None
+    return cur, leaf
+
+
+def _offload_patched_key_to_device(
+    model_obj: Any,
+    patch_key: str,
+    target_dev: torch.device,
+    *,
+    fallback_obj: Any = None,
+) -> None:
+    """Move a single freshly GPU-patched weight/parameter back to target CPU device."""
+    if not patch_key:
+        return
+    parts = [p for p in str(patch_key).split(".") if p]
+    resolved = None
+    for root in (model_obj, getattr(model_obj, "diffusion_model", None), fallback_obj):
+        resolved = _resolve_attr_parent(root, parts)
+        if resolved is not None:
+            break
+    if resolved is None:
+        return
+    parent, leaf = resolved
+    val = getattr(parent, leaf, None)
+    if not isinstance(val, torch.Tensor) or val.device == target_dev:
+        return
+    moved = val.to(device=target_dev)
+    if (not torch.is_inference_mode_enabled()) and moved.is_inference():
+        moved = moved.clone()
+    if isinstance(val, torch.nn.Parameter):
+        param = torch.nn.Parameter(moved, requires_grad=False)
+        if isinstance(parent, torch.nn.Module):
+            parent.register_parameter(leaf, param)
+        else:
+            setattr(parent, leaf, param)
+    else:
+        setattr(parent, leaf, moved)
+
+
 def _attach_h3_block_streamer(
     model_patcher: Any,
     dm: Any,
@@ -768,10 +817,29 @@ def _attach_h3_block_streamer(
                 if state.get("patched_uuid") is not None and state.get("patched_uuid") != cur_uuid:
                     _unpatch_previous_cpu_patches(fallback_owner=mp_cur)
                 cpu_dev = state.get("offload_device", torch.device("cpu"))
+                use_gpu_patch = bool(dev is not None and getattr(dev, "type", None) == "cuda" and torch.cuda.is_available())
+                patch_dev = dev if use_gpu_patch else cpu_dev
+                oom_exc_cls = getattr(torch, "OutOfMemoryError", None)
                 patch_key_fn = getattr(mp_cur, "patch_weight_to_device", None)
                 if callable(patch_key_fn):
                     for patch_key in list(mp_patches.keys()):
-                        patch_key_fn(patch_key, device_to=cpu_dev)
+                        if use_gpu_patch:
+                            try:
+                                patch_key_fn(patch_key, device_to=patch_dev)
+                                _offload_patched_key_to_device(m_cur, patch_key, cpu_dev, fallback_obj=dm_cur)
+                            except RuntimeError as exc:
+                                is_oom = (oom_exc_cls is not None and isinstance(exc, oom_exc_cls)) or (
+                                    "out of memory" in str(exc).lower()
+                                )
+                                if is_oom:
+                                    torch.cuda.empty_cache()
+                                    patch_key_fn(patch_key, device_to=cpu_dev)
+                                else:
+                                    raise
+                        else:
+                            patch_key_fn(patch_key, device_to=cpu_dev)
+                    if use_gpu_patch:
+                        torch.cuda.empty_cache()
                 elif callable(orig_load_fn):
                     try:
                         _call_unwrapped(
