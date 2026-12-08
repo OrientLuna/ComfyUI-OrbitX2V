@@ -597,7 +597,7 @@ def _release_streamer_state(state: dict[str, Any]) -> None:
                 torch.cuda.empty_cache()
             except Exception:
                 pass
-        offload_dev = state.get("offload_device", torch.device("cpu"))
+        offload_dev = torch.device("cpu")
         dm_ref = state.get("dm_ref")
         dm_obj = dm_ref() if dm_ref is not None else None
         if was_cuda and dm_obj is not None:
@@ -737,7 +737,7 @@ def _attach_h3_block_streamer(
             "streamer": None,
             "dm_ref": dm_ref,
             "model_ref": model_ref,
-            "offload_device": getattr(model_patcher, "offload_device", torch.device("cpu")),
+            "offload_device": torch.device("cpu"),
             "default_device": getattr(model_patcher, "load_device", None),
             "owner_refs": [mp_ref],
             "loaded_owner_refs": [],
@@ -868,7 +868,7 @@ def _attach_h3_block_streamer(
                     if state.get("patched_uuid") is not None and state.get("patched_uuid") != cur_uuid:
                         _unpatch_previous_cpu_patches(fallback_owner=mp_cur)
                         _reapply_object_patches(mp_cur)
-                    cpu_dev = state.get("offload_device", torch.device("cpu"))
+                    cpu_dev = torch.device("cpu")
                     patch_dev = dev if use_gpu_patch else cpu_dev
                     oom_exc_cls = getattr(torch, "OutOfMemoryError", None)
                     patch_key_fn = getattr(mp_cur, "patch_weight_to_device", None)
@@ -1000,6 +1000,12 @@ def _attach_h3_block_streamer(
         unpatch_weights = bool(kwargs["unpatch_weights"]) if "unpatch_weights" in kwargs else (
             bool(args[1]) if len(args) > 1 else True
         )
+        if unpatch_weights:
+            cpu_dev = torch.device("cpu")
+            if "device_to" in kwargs and kwargs["device_to"] is not None:
+                kwargs = dict(kwargs, device_to=cpu_dev)
+            elif len(args) >= 1 and args[0] is not None:
+                args = (cpu_dev,) + args[1:]
         return _finish_unload(mp_ref(), unpatch_weights, orig_unpatch_fn, unpatch_is_method, *args, **kwargs)
 
     def _streamed_detach(*args, **kwargs):

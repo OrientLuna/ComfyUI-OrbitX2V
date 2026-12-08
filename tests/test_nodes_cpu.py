@@ -1165,6 +1165,8 @@ def test_streamer_init_oom_moves_partial_cuda_modules_back_to_cpu(monkeypatch) -
     dm = torch.nn.Module()
     dm.blocks = torch.nn.ModuleList([b0])
 
+    unpatch_targets: list[tuple[object, bool]] = []
+
     class _MP:
         def __init__(self):
             self.model = types.SimpleNamespace(
@@ -1181,11 +1183,30 @@ def test_streamer_init_oom_moves_partial_cuda_modules_back_to_cpu(monkeypatch) -
         def model_size(self):
             return 1000
 
+        def unpatch_model(self, device_to=None, unpatch_weights=True):
+            unpatch_targets.append((device_to, bool(unpatch_weights)))
+            if device_to is not None:
+                self.model.device = device_to
+            self.model.model_loaded_weight_memory = 0
+
+        def detach(self, unpatch_all=True):
+            self.unpatch_model(self.offload_device, unpatch_weights=unpatch_all)
+            return self.model
+
+        def partially_load(self, device_to):
+            try:
+                self.load(device_to=device_to)
+            except Exception:
+                self.detach()
+                raise
+
     mp = _MP()
     _attach_h3_block_streamer(mp, dm, keep_gpu_blocks=1)
     with pytest.raises(RuntimeError, match="2 slots"):
-        mp.load(device_to=torch.device("cuda", 0))
+        mp.partially_load(torch.device("cuda", 0))
+    assert unpatch_targets == [(torch.device("cpu"), True)]
     assert b0.weight.device == torch.device("cpu")
+    assert mp.model.device == torch.device("cpu")
     assert mp.model.model_loaded_weight_memory == 0
 
     # If the CPU offload transfer itself raises, loaded_weight_memory must NOT be falsely zeroed
@@ -1246,3 +1267,51 @@ def test_chunked_mlp_preserves_comfy_h3_lora_keys() -> None:
     x = torch.randn(5, 4)
     y = dm.blocks[0].mlp(x)
     assert y.shape == (5, 4)
+
+
+def test_high_vram_lora_gpu_oom_retries_on_cpu(monkeypatch) -> None:
+    """Round-7 P2 regression: HIGH_VRAM offload_device=cuda:0 must still fall back to CPU on patch OOM."""
+    import orbit_x2v.dense.streaming as dense_streaming
+    from nodes import _attach_h3_block_streamer
+
+    class _NoopStreamer:
+        def __init__(self, dm, keep_gpu_blocks=1, device=None):
+            self.device = device
+            self.is_cuda = False
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(dense_streaming, "FixedSlotBlockStreamer", _NoopStreamer)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+
+    patch_attempts: list[tuple[str, str]] = []
+
+    class _HighVramOomMP:
+        def __init__(self):
+            blk = torch.nn.Module()
+            blk.register_parameter("weight", torch.nn.Parameter(torch.ones((2, 2)), requires_grad=False))
+            self.model = types.SimpleNamespace(diffusion_model=types.SimpleNamespace(blocks=torch.nn.ModuleList([blk])))
+            self.offload_device = torch.device("cuda", 0)
+            self.load_device = torch.device("cuda", 0)
+            self.patches = {"blocks.0.weight": ("lora", 1.0)}
+            self.patches_uuid = "hv_u1"
+
+        def model_size(self):
+            return 1000
+
+        def patch_weight_to_device(self, key, device_to=None):
+            patch_attempts.append((key, str(device_to)))
+            if device_to is not None and device_to.type == "cuda":
+                raise RuntimeError("CUDA out of memory")
+            blk = self.model.diffusion_model.blocks[0]
+            blk.register_parameter("weight", torch.nn.Parameter(torch.full((2, 2), 4.0), requires_grad=False))
+
+    mp = _HighVramOomMP()
+    _attach_h3_block_streamer(mp, mp.model.diffusion_model, keep_gpu_blocks=1)
+    mp.load(device_to=torch.device("cuda", 0))
+    assert patch_attempts == [("blocks.0.weight", "cuda:0"), ("blocks.0.weight", "cpu")]
+    assert mp.model.diffusion_model.blocks[0].weight.device == torch.device("cpu")
+    assert torch.allclose(mp.model.diffusion_model.blocks[0].weight.data, torch.full((2, 2), 4.0))
