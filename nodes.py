@@ -662,15 +662,18 @@ def _offload_patched_key_to_device(
         return
     parent, leaf = resolved
     val = getattr(parent, leaf, None)
-    moved = None
+    if not isinstance(val, torch.Tensor):
+        return
     try:
         from orbit_x2v.dense.streaming import _move_tensor_obj
-
+    except ImportError:
+        _move_tensor_obj = None
+    if _move_tensor_obj is not None:
         if val.device != target_dev or getattr(val, "_qdata", None) is not None:
             moved = _move_tensor_obj(val, target_dev)
         else:
             return
-    except Exception:
+    else:
         if val.device == target_dev:
             return
         moved = val.to(device=target_dev)

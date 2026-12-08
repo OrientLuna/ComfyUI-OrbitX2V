@@ -848,3 +848,16 @@ def test_round5_streamed_load_gpu_patch_and_offload(monkeypatch) -> None:
     assert "restored" in rollback_events
     assert mp_rb._orbit_streamer_state["patched_uuid"] is None
     assert torch.allclose(mp_rb.model.diffusion_model.blocks[0].weight.data, torch.ones((2, 2)))
+
+
+def test_offload_patched_key_ignores_non_tensor_attr() -> None:
+    """Round-2 guard: _offload_patched_key_to_device must ignore None/non-tensor leaf attrs cleanly."""
+    from nodes import _offload_patched_key_to_device
+
+    blk = torch.nn.Module()
+    blk.bias = None  # Common Optional[Parameter] attribute that should not crash offloading
+    blk.tag = "not_a_tensor"
+    dm = types.SimpleNamespace(blocks=torch.nn.ModuleList([blk]))
+    _offload_patched_key_to_device(dm, "blocks.0.bias", torch.device("cpu"))
+    _offload_patched_key_to_device(dm, "blocks.0.tag", torch.device("cpu"))
+    assert blk.bias is None and blk.tag == "not_a_tensor"
