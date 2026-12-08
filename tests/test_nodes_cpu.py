@@ -1487,6 +1487,24 @@ def test_release_streamer_state_preserves_accounting_on_failed_offload() -> None
     assert model_obj.model_loaded_weight_memory == 12345
     assert model_obj.model_offload_buffer_memory == 678
 
+    # If orig_detach raises (e.g. ON_DETACH callback failure) AFTER restore_loaded_backups() zeroed memory, accounting still stays intact!
+    import pytest
+
+    class _ExplodingDetachMP(_DynBackupMP):
+        def detach(self, unpatch_all=True):
+            self.unpatch_model(self.offload_device, unpatch_weights=unpatch_all)
+            raise RuntimeError("ON_DETACH boom")
+
+    mp_err = _ExplodingDetachMP()
+    _attach_h3_block_streamer(mp_err, meta_mod, keep_gpu_blocks=1)
+    mp_err._orbit_streamer_state["streamer"] = _FakeCudaStreamer()
+    mp_err._orbit_streamer_state["loaded_owner_refs"] = [weakref.ref(mp_err)]
+    with pytest.raises(RuntimeError, match="ON_DETACH boom"):
+        mp_err.detach(unpatch_all=True)
+    assert model_obj.device == torch.device("cuda", 0)
+    assert model_obj.model_loaded_weight_memory == 12345
+    assert model_obj.model_offload_buffer_memory == 678
+
 
 def test_streamed_load_dispatches_on_load_callbacks(monkeypatch) -> None:
     """Round-9 P2 regression: _streamed_load must invoke ON_LOAD callbacks after setting up streamer."""
@@ -1527,3 +1545,185 @@ def test_streamed_load_dispatches_on_load_callbacks(monkeypatch) -> None:
     _attach_h3_block_streamer(mp, mp.model.diffusion_model, keep_gpu_blocks=1)
     mp.load(device_to=torch.device("cpu"))
     assert len(cb_calls) == 1 and cb_calls[0][:5] == (True, torch.device("cpu"), 0, False, False)
+
+
+def test_streamed_weight_hook_updates_streamed_block_forward_and_clears_on_none() -> None:
+    """Round-10 P1/P2 regression: hooks mutate streamed blocks via host_packed refresh, and forced_hooks=None unpatches."""
+    from nodes import _attach_h3_block_streamer
+
+    class _Blk(torch.nn.Module):
+        def __init__(self, fill_v: float) -> None:
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.full((2, 2), fill_v, dtype=torch.float32), requires_grad=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x * self.weight.mean()
+
+    class _DM(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocks = torch.nn.ModuleList([_Blk(1.0), _Blk(2.0)])
+
+    dm = _DM()
+
+    class _HookMP:
+        def __init__(self) -> None:
+            self.model = types.SimpleNamespace(
+                diffusion_model=dm,
+                device=torch.device("cpu"),
+                model_loaded_weight_memory=0,
+                model_offload_buffer_memory=0,
+            )
+            self.offload_device = torch.device("cpu")
+            self.load_device = torch.device("cpu")
+            self.patches = {}
+            self.patches_uuid = None
+            self.forced_hooks = None
+            self.current_hooks = None
+            self.hook_backup = {}
+
+        def model_size(self):
+            return 1000
+
+        def unpatch_model(self, *a, **kw):
+            pass
+
+        def patch_hooks(self, hooks):
+            if hooks is not None:
+                if "b1" not in self.hook_backup:
+                    self.hook_backup["b1"] = dm.blocks[1].weight.data.clone()
+                with torch.no_grad():
+                    dm.blocks[1].weight.fill_(float(hooks))
+            else:
+                self.unpatch_hooks()
+            self.current_hooks = hooks
+
+        def unpatch_hooks(self, whitelist_keys_set=None):
+            if "b1" in self.hook_backup:
+                with torch.no_grad():
+                    dm.blocks[1].weight.copy_(self.hook_backup.pop("b1"))
+            self.current_hooks = None
+
+        def apply_hooks(self, hooks, transformer_options=None, force_apply=False):
+            if self.current_hooks == hooks and (not force_apply or hooks is None):
+                if not (hooks is None and "b1" in self.hook_backup):
+                    return {}
+            self.patch_hooks(hooks)
+            return {}
+
+    mp = _HookMP()
+    _attach_h3_block_streamer(mp, dm, keep_gpu_blocks=1)
+    mp.load(device_to=torch.device("cpu"))
+    streamer = mp._orbit_streamer_state["streamer"]
+
+    out = [torch.ones((2, 2))]
+
+    def _step_all():
+        out[0] = torch.ones((2, 2))
+        streamer.step_blocks(lambda _i, blk: out.__setitem__(0, blk(out[0])))
+        return out[0]
+
+    assert torch.allclose(_step_all(), torch.full((2, 2), 2.0))
+
+    # Apply weight hook targeting streamed block 1 -> forward must immediately reflect 4.0!
+    mp.apply_hooks(4.0)
+    assert torch.allclose(_step_all(), torch.full((2, 2), 4.0))
+
+    # Transition forced_hooks -> None during load() -> must unpatch back to 2.0 and clear hook!
+    mp.forced_hooks = None
+    mp.load(device_to=torch.device("cpu"))
+    assert mp.current_hooks is None
+    assert torch.allclose(_step_all(), torch.full((2, 2), 2.0))
+    mp.unpatch_model(torch.device("cpu"), unpatch_weights=True)
+
+
+def test_streamed_dynamic_patcher_hooks_and_deep_clone_size_and_opts(monkeypatch, tmp_path: Path) -> None:
+    """Round-10 P2 regressions: dynamic hook method rebinding + deep clone preserves parent size (no double discount) and H3 opts."""
+    import copy
+    import orbit_x2v.dense.loader as dense_loader
+    import orbit_x2v.plugins.model_registry as model_reg
+    from nodes import OrbitX2VLoadH3UNET
+
+    fake_ckpt = tmp_path / "deep_clone_h3.safetensors"
+    fake_ckpt.write_bytes(b"0")
+    monkeypatch.setitem(
+        sys.modules,
+        "folder_paths",
+        types.SimpleNamespace(get_full_path_or_raise=lambda _cat, _name: str(fake_ckpt)),
+    )
+    monkeypatch.setattr(
+        model_reg,
+        "inspect_safetensors_signature",
+        lambda _p: types.SimpleNamespace(num_blocks=50, family_hint="minimax_h3_dense"),
+    )
+    monkeypatch.setattr(
+        model_reg,
+        "detect_model_family",
+        lambda _s: (types.SimpleNamespace(family_id="minimax_h3_dense"), 1.0),
+    )
+
+    class _Blk(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.mlp = torch.nn.Linear(4, 4, bias=False)
+            self.attn = types.SimpleNamespace(heads=1, head_dim=4, forward=lambda x, **_kw: x)
+
+    def _make_dm():
+        dm = torch.nn.Module()
+        dm.blocks = torch.nn.ModuleList([_Blk() for _ in range(50)])
+        dm._run_blocks = lambda h, *a, **kw: h
+        return dm
+
+    class _DeepCloneableMP:
+        def __init__(self, dm=None, size: int = 10000):
+            self.size = size
+            self.load_device = torch.device("cpu")
+            self.offload_device = torch.device("cpu")
+            self.model_options = {}
+            self.model = types.SimpleNamespace(diffusion_model=dm if dm is not None else _make_dm())
+
+        def model_size(self):
+            return self.size
+
+        def clone(self, force_deepcopy: bool = False):
+            # Emulate ComfyUI ModelPatcher.clone(): seeds cloned.size from parent.model_size()!
+            new_dm = copy.deepcopy(self.model.diffusion_model) if force_deepcopy else self.model.diffusion_model
+            return _DeepCloneableMP(dm=new_dm, size=self.model_size())
+
+    monkeypatch.setattr(dense_loader, "load_pruned_diffusion_model", lambda *_a, **_kw: _DeepCloneableMP(size=10000))
+    (parent_mp,) = OrbitX2VLoadH3UNET().load_unet(
+        "deep_clone_h3.safetensors",
+        "default",
+        runtime_paradigm="discrete_offload",
+        keep_gpu_blocks=7,
+        mlp_chunk_size=128,
+        sage_fp8_attention=False,
+        step_cache_thresh=0.08,
+    )
+    expected_streamed = int(10000 * min(1.0, (7 + 3.0) / 50))
+    assert parent_mp.model_size() == expected_streamed
+
+    deep_cloned = parent_mp.clone(force_deepcopy=True)
+    # Cloned patcher must NOT discount streamed VRAM a second time (2000 -> 400)!
+    assert deep_cloned.model_size() == expected_streamed
+    # Deep clone must re-install chunked MLP and step cache onto the fresh diffusion_model
+    assert hasattr(deep_cloned.model.diffusion_model.blocks[0].mlp, "_orbit_orig_mlp_forward")
+    assert deep_cloned.model.diffusion_model.blocks[0].mlp.chunk_size == 128
+    assert hasattr(deep_cloned.model.diffusion_model, "_orbit_step_cache_orig_run_blocks")
+
+    # Also verify ModelPatcherDynamic hook method rebinding when ComfyUI is on PYTHONPATH
+    try:
+        import comfy.model_patcher as comfy_mp  # type: ignore
+        from nodes import _attach_h3_block_streamer
+
+        dyn_mp = object.__new__(comfy_mp.ModelPatcherDynamic)
+        dyn_mp.model = types.SimpleNamespace(diffusion_model=_make_dm())
+        dyn_mp.load_device = torch.device("cuda", 0)
+        dyn_mp.offload_device = torch.device("cpu")
+        dyn_mp.size = 1000
+        _attach_h3_block_streamer(dyn_mp, dyn_mp.model.diffusion_model, keep_gpu_blocks=5)
+        assert dyn_mp.is_dynamic() is False
+        assert dyn_mp.patch_hook_weight_to_device.__func__ is comfy_mp.ModelPatcher.patch_hook_weight_to_device
+        assert dyn_mp.patch_cached_hook_weights.__func__ is comfy_mp.ModelPatcher.patch_cached_hook_weights
+    except ImportError:
+        pass

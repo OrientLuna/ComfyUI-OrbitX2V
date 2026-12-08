@@ -694,12 +694,62 @@ def _offload_patched_key_to_device(
         setattr(parent, leaf, moved)
 
 
+def _apply_h3_exec_options(
+    model_patcher: Any,
+    exec_opts: dict[str, Any] | None,
+) -> None:
+    """Apply saved OrbitX2V H3 execution options (chunked MLP, SageFP8, StepCache) onto a fresh patcher."""
+    if not exec_opts or model_patcher is None:
+        return
+    from orbit_x2v.dense.streaming import install_sequence_chunked_mlp
+
+    mlp_chunk_size = int(exec_opts.get("mlp_chunk_size", 0) or 0)
+    paradigm = exec_opts.get("paradigm")
+    if mlp_chunk_size > 0 and paradigm != "uma_resident":
+        install_sequence_chunked_mlp(model_patcher, chunk_size=mlp_chunk_size)
+    if bool(exec_opts.get("sage_fp8_attention", False)):
+        from orbit_x2v.dense.fast_attention import install_dense_sage_fp8
+
+        install_dense_sage_fp8(model_patcher)
+    step_cache_thresh = float(exec_opts.get("step_cache_thresh", 0.0) or 0.0)
+    if step_cache_thresh > 0.0:
+        from orbit_x2v.dense.step_cache import install_dense_step_cache
+
+        install_dense_step_cache(model_patcher, thresh=step_cache_thresh)
+
+
+def _wrap_h3_nonstreamed_clone(model_patcher: Any, exec_opts: dict[str, Any] | None) -> None:
+    """Re-apply H3 execution options cleanly when force_deepcopy/disable_dynamic clones a non-streamed model."""
+    if not exec_opts or model_patcher is None:
+        return
+    orig_clone_fn, clone_is_method = _unwrap_method(model_patcher, "clone")
+    if not callable(orig_clone_fn):
+        return
+    mp_ref = weakref.ref(model_patcher)
+    opts_copy = dict(exec_opts)
+
+    def _cloned_with_h3_opts(*args, **kwargs):
+        mp_cur = mp_ref()
+        cloned = orig_clone_fn(mp_cur, *args, **kwargs) if clone_is_method else orig_clone_fn(*args, **kwargs)
+        if cloned is not None:
+            cur_dm = getattr(getattr(mp_cur, "model", None), "diffusion_model", None)
+            cloned_dm = getattr(getattr(cloned, "model", None), "diffusion_model", None)
+            if cloned_dm is not None and cloned_dm is not cur_dm:
+                _apply_h3_exec_options(cloned, opts_copy)
+            _wrap_h3_nonstreamed_clone(cloned, opts_copy)
+        return cloned
+
+    model_patcher.clone = _cloned_with_h3_opts
+
+
 def _attach_h3_block_streamer(
     model_patcher: Any,
     dm: Any,
     *,
     keep_gpu_blocks: int,
     _shared_state: dict[str, Any] | None = None,
+    _full_model_size: int | None = None,
+    _exec_opts: dict[str, Any] | None = None,
 ) -> None:
     """Attach lazy 2-slot FixedSlotBlockStreamer that spins up on `.load()`, shares state across `.clone()`, and cleans up without cycles."""
     from orbit_x2v.dense.streaming import FixedSlotBlockStreamer, _find_block_container
@@ -730,7 +780,10 @@ def _attach_h3_block_streamer(
     else:
         _, blk_container = _find_block_container(dm) if dm is not None else (None, [])
         n_blocks = max(1, len(blk_container) if blk_container is not None else 0)
-        orig_size = int(orig_model_size()) if callable(orig_model_size) else 0
+        if _full_model_size is not None and int(_full_model_size) > 0:
+            orig_size = int(_full_model_size)
+        else:
+            orig_size = int(orig_model_size()) if callable(orig_model_size) else 0
         streamed_vram_bytes = (
             int(orig_size * min(1.0, (max(0, int(keep_gpu_blocks)) + 3.0) / n_blocks))
             if orig_size > 0
@@ -744,7 +797,10 @@ def _attach_h3_block_streamer(
             "default_device": getattr(model_patcher, "load_device", None),
             "owner_refs": [mp_ref],
             "loaded_owner_refs": [],
+            "full_model_size": orig_size,
             "streamed_vram_bytes": streamed_vram_bytes,
+            "exec_opts": dict(_exec_opts) if _exec_opts else None,
+            "in_hook_sync": False,
             "patched_uuid": None,
             "patched_owner_ref": None,
             "patched_unpatch": None,
@@ -989,7 +1045,7 @@ def _attach_h3_block_streamer(
                         callback(mp_cur, dev_eff, lowvram_mem, force_patch, full_load_arg)
                 apply_hooks = getattr(mp_cur, "apply_hooks", None)
                 forced_hooks = getattr(mp_cur, "forced_hooks", None)
-                if callable(apply_hooks) and forced_hooks is not None:
+                if callable(apply_hooks):
                     apply_hooks(forced_hooks, force_apply=True)
         return None
 
@@ -1008,32 +1064,35 @@ def _attach_h3_block_streamer(
         prev_loaded_mem = getattr(m_cur, "model_loaded_weight_memory", None) if m_cur is not None else None
         prev_offload_mem = getattr(m_cur, "model_offload_buffer_memory", None) if m_cur is not None else None
         released_cleanly = True
-        if should_release:
-            released_cleanly = _release_streamer_state(state)
-            had_failed_offload = had_failed_offload or (not released_cleanly)
-            state["active_owner_ref"] = None
-            patched_owner = state["patched_owner_ref"]() if state.get("patched_owner_ref") is not None else None
-            if (patched_owner is not None and patched_owner is not mp_cur) or (
-                patched_owner is None and state.get("patched_uuid") is not None
-            ):
-                _unpatch_previous_cpu_patches(fallback_owner=mp_cur)
-            else:
-                _restore_owner_backups(mp_cur)
-                if patched_owner is None or patched_owner is mp_cur:
-                    state["patched_uuid"] = None
-                    state["patched_owner_ref"] = None
-                    state["patched_unpatch"] = None
-        ret = orig_fn(mp_cur, *args, **kwargs) if (callable(orig_fn) and (mp_cur is not None or not is_method)) else (
-            orig_fn(*args, **kwargs) if callable(orig_fn) else None
-        )
-        if had_failed_offload and m_cur is not None:
-            if prev_dev is not None:
-                m_cur.device = prev_dev
-            if prev_loaded_mem is not None:
-                m_cur.model_loaded_weight_memory = prev_loaded_mem
-            if prev_offload_mem is not None:
-                m_cur.model_offload_buffer_memory = prev_offload_mem
-        return ret
+        try:
+            if should_release:
+                released_cleanly = _release_streamer_state(state)
+                had_failed_offload = had_failed_offload or (not released_cleanly)
+                state["active_owner_ref"] = None
+                patched_owner = state["patched_owner_ref"]() if state.get("patched_owner_ref") is not None else None
+                if (patched_owner is not None and patched_owner is not mp_cur) or (
+                    patched_owner is None and state.get("patched_uuid") is not None
+                ):
+                    _unpatch_previous_cpu_patches(fallback_owner=mp_cur)
+                else:
+                    _restore_owner_backups(mp_cur)
+                    if patched_owner is None or patched_owner is mp_cur:
+                        state["patched_uuid"] = None
+                        state["patched_owner_ref"] = None
+                        state["patched_unpatch"] = None
+            return (
+                orig_fn(mp_cur, *args, **kwargs)
+                if (callable(orig_fn) and (mp_cur is not None or not is_method))
+                else (orig_fn(*args, **kwargs) if callable(orig_fn) else None)
+            )
+        finally:
+            if had_failed_offload and m_cur is not None:
+                if prev_dev is not None:
+                    m_cur.device = prev_dev
+                if prev_loaded_mem is not None:
+                    m_cur.model_loaded_weight_memory = prev_loaded_mem
+                if prev_offload_mem is not None:
+                    m_cur.model_offload_buffer_memory = prev_offload_mem
 
     def _streamed_unpatch(*args, **kwargs):
         unpatch_weights = bool(kwargs["unpatch_weights"]) if "unpatch_weights" in kwargs else (
@@ -1062,13 +1121,61 @@ def _attach_h3_block_streamer(
             cur_dm = dm_ref() if dm_ref is not None else getattr(getattr(mp_cur, "model", None), "diffusion_model", None)
             cloned_dm = getattr(getattr(cloned, "model", None), "diffusion_model", None)
             same_dm = cloned_dm is not None and cloned_dm is cur_dm
+            full_sz = int(state.get("full_model_size", 0) or 0)
+            if not same_dm:
+                if full_sz > 0 and hasattr(cloned, "size"):
+                    cloned.size = full_sz
+                _apply_h3_exec_options(cloned, state.get("exec_opts"))
             _attach_h3_block_streamer(
                 cloned,
                 cloned_dm,
                 keep_gpu_blocks=keep_gpu_blocks,
                 _shared_state=(state if same_dm else None),
+                _full_model_size=(full_sz if full_sz > 0 else None),
+                _exec_opts=state.get("exec_opts"),
             )
         return cloned
+
+    # Delegate ModelPatcherDynamic hook stubs to standard ModelPatcher hook methods when overriding is_dynamic=False
+    try:
+        import types as _types
+        from comfy.model_patcher import ModelPatcher as _ComfyMP  # type: ignore
+
+        if isinstance(model_patcher, _ComfyMP) and type(model_patcher) is not _ComfyMP:
+            for _hook_attr in ("patch_hook_weight_to_device", "patch_cached_hook_weights", "unpatch_hooks"):
+                _base_fn = getattr(_ComfyMP, _hook_attr, None)
+                if callable(_base_fn):
+                    setattr(model_patcher, _hook_attr, _types.MethodType(_base_fn, model_patcher))
+    except ImportError:
+        pass
+
+    def _wrap_hook_sync(attr_name: str) -> None:
+        orig_hook_fn, hook_is_meth = _unwrap_method(model_patcher, attr_name)
+        if not callable(orig_hook_fn):
+            return
+
+        def _synced_hook(*hargs, **hkwargs):
+            mp_cur = mp_ref()
+            streamer = state.get("streamer")
+            is_outer = (not state.get("in_hook_sync")) and (streamer is not None)
+            if is_outer:
+                state["in_hook_sync"] = True
+                streamer.restore_host_refs()
+            try:
+                return _call_unwrapped(orig_hook_fn, hook_is_meth, mp_cur, *hargs, **hkwargs)
+            finally:
+                if is_outer:
+                    try:
+                        cur_streamer = state.get("streamer")
+                        if cur_streamer is not None:
+                            cur_streamer.refresh_offloaded_blocks()
+                    finally:
+                        state["in_hook_sync"] = False
+
+        setattr(model_patcher, attr_name, _synced_hook)
+
+    for _hk_attr in ("patch_hooks", "unpatch_hooks", "apply_hooks"):
+        _wrap_hook_sync(_hk_attr)
 
     model_patcher._orbit_streamer_state = state
     if hasattr(model_patcher, "offload_device"):
@@ -1253,12 +1360,25 @@ class OrbitX2VLoadH3UNET:
             unet_size_gib=unet_size_gib,
             chunked_mlp=(int(mlp_chunk_size) > 0),
         )
+        exec_opts = {
+            "mlp_chunk_size": int(mlp_chunk_size),
+            "paradigm": policy.paradigm,
+            "sage_fp8_attention": bool(sage_fp8_attention),
+            "step_cache_thresh": float(step_cache_thresh),
+        }
         will_stream = bool(dm is not None and n_blocks > 0 and policy.offload and resolved_keep < n_blocks)
         if will_stream:
-            _attach_h3_block_streamer(model_patcher, dm, keep_gpu_blocks=resolved_keep)
+            _attach_h3_block_streamer(
+                model_patcher,
+                dm,
+                keep_gpu_blocks=resolved_keep,
+                _exec_opts=exec_opts,
+            )
             logging.info(
                 f"OrbitX2VLoadH3UNET enabled 2-slot FixedSlotBlockStreamer (keep_gpu_blocks={resolved_keep}/{n_blocks})"
             )
+        else:
+            _wrap_h3_nonstreamed_clone(model_patcher, exec_opts)
 
         if bool(sage_fp8_attention):
             from orbit_x2v.dense.fast_attention import install_dense_sage_fp8
