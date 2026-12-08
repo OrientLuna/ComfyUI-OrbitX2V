@@ -2162,6 +2162,94 @@ def test_real_comfyui_integration_lifecycle() -> None:
     assert clone_wr() is None
     assert clone_state["streamer"] is None
 
+    # 7. P1 #1 (Round-15): torch.inference_mode() weights + real ModelPatcher hooks never crash on _version
+    with torch.inference_mode():
+        dm_inf = _DM()
+        mp_inf = comfy_mp.ModelPatcher(_BaseModelWrap(dm_inf), cpu, cpu, size=1000)
+        sc_inf = install_dense_step_cache(
+            mp_inf, thresh=0.1, warmup_steps=1, tail_steps=0, max_consecutive_skips=4, total_steps=10
+        )
+        try:
+            assert torch.allclose(dm_inf._run_blocks(x.clone(), None, None, layout, {}), torch.full((2, 2), 6.0))
+            assert torch.allclose(dm_inf._run_blocks(x.clone(), None, None, layout, {}), torch.full((2, 2), 6.0))
+            hg_inf = comfy_hooks.HookGroup()
+            mp_inf.hook_mode = comfy_hooks.EnumHookMode.MinVram
+            mp_inf.cached_hook_patches[hg_inf] = {key: (torch.full((2, 2), 5.0), cpu)}
+            mp_inf.apply_hooks(hg_inf)
+            assert torch.allclose(dm_inf._run_blocks(x.clone(), None, None, layout, {}), torch.full((2, 2), 10.0))
+            mp_inf.apply_hooks(None)
+            assert torch.allclose(dm_inf._run_blocks(x.clone(), None, None, layout, {}), torch.full((2, 2), 6.0))
+        finally:
+            sc_inf.uninstall()
+
+    # 8. P1 #2 (Round-15): Copied quantized override with identical _qdata and different _params.scale restores scale cleanly
+    try:
+        from comfy_kitchen.tensor import QuantizedTensor, TensorCoreFP8Layout  # type: ignore
+
+        q_raw = torch.ones((2, 2), dtype=torch.bfloat16).to(torch.float8_e4m3fn)
+
+        def _make_qt_mp(scale_val: float):
+            dm_q = _DM()
+            qt = QuantizedTensor(
+                q_raw.clone(),
+                "TensorCoreFP8Layout",
+                TensorCoreFP8Layout.Params(
+                    scale=torch.tensor(scale_val, dtype=torch.float32),
+                    orig_dtype=torch.bfloat16,
+                    orig_shape=(2, 2),
+                ),
+            )
+            dm_q.blocks[1].weight = torch.nn.Parameter(qt, requires_grad=False)
+            return comfy_mp.ModelPatcher(_BaseModelWrap(dm_q), cpu, cpu, size=1000)
+
+        q_src = _make_qt_mp(2.0)
+        _attach_h3_block_streamer(q_src, q_src.model.diffusion_model, keep_gpu_blocks=1)
+        hg_q = comfy_hooks.HookGroup()
+        q_bk = QuantizedTensor(
+            q_raw.clone(),
+            "TensorCoreFP8Layout",
+            TensorCoreFP8Layout.Params(
+                scale=torch.tensor(1.0, dtype=torch.float32),
+                orig_dtype=torch.bfloat16,
+                orig_shape=(2, 2),
+            ),
+        )
+        q_src.hook_backup[key] = (q_bk, cpu)
+        q_src.current_hooks = hg_q
+
+        # Copied quantized override has identical _qdata but scale=2.0 vs backup scale=1.0 -> backup MUST be preserved independently!
+        q_cln = q_src.clone(model_override=_make_qt_mp(2.0).get_clone_model_override())
+        assert q_cln.hook_backup is not q_src.hook_backup
+        assert key in q_cln.hook_backup
+        assert torch.allclose(q_cln.hook_backup[key][0]._params.scale, torch.tensor(1.0))
+        assert q_cln.current_hooks == hg_q
+        q_cln.apply_hooks(None)
+        assert q_cln.hook_backup == {}
+        assert q_cln.current_hooks is None
+        assert key in q_src.hook_backup
+        assert torch.allclose(q_src.hook_backup[key][0]._params.scale, torch.tensor(1.0))
+        q_src.apply_hooks(None)
+        assert q_src.hook_backup == {}
+    except ImportError:
+        pass
+
+    # 9. P1 #3 (Round-15): copy.deepcopy(model) override does NOT inherit source streamer state or corrupt source memory accounting
+    dm_dc_src = _DM()
+    dc_src = comfy_mp.ModelPatcher(_BaseModelWrap(dm_dc_src), cpu, cpu, size=1000)
+    _attach_h3_block_streamer(dc_src, dm_dc_src, keep_gpu_blocks=1)
+    dc_src.load(cpu)
+    expected_mem = dc_src.model.model_loaded_weight_memory
+    assert expected_mem > 0
+
+    copied_model = copy.deepcopy(dc_src.model)
+    dc_cln = dc_src.clone(model_override=(copied_model, ({}, {}, {}, set())))
+    assert dc_cln._orbit_streamer_state is not dc_src._orbit_streamer_state
+    dc_cln.load(cpu)
+    dc_cln.detach(unpatch_all=True)
+    assert dc_src.model.model_loaded_weight_memory == expected_mem
+    assert dc_src._orbit_streamer_state["streamer"] is not None
+    dc_src.detach(unpatch_all=True)
+
 
 def test_lingbot_sampler_reopens_closed_handle_after_release_after(monkeypatch) -> None:
     """Round-14 P1 #5 regression: OrbitX2VLingBotSampler reopens closed cached handle transparently."""
@@ -2474,3 +2562,75 @@ def test_round13_resident_sibling_deep_clone_partially_load_and_cyclic_gc() -> N
         sys.unraisablehook = orig_unraisable
     assert unraisable_errors == []
     assert cyc_state["streamer"] is None
+
+
+def test_lingbot_sampler_mp4_path_containment_and_hf_mirror_endpoint(monkeypatch, tmp_path: Path) -> None:
+    """Round-15 P1 #4 & P2 #1 regressions: MP4 export blocks traversal outside out_dir & HF mirror passes explicit endpoint."""
+    import nodes as nodes_mod
+    import orbit_x2v.scheduler as sched_mod
+    import pytest
+
+    # P2 #1: explicit endpoint forwarded to snapshot_download when huggingface_hub is already imported
+    dl_calls: list[tuple[str, dict]] = []
+
+    def _fake_snapshot_download(repo_id: str, endpoint: str | None = None, **_kw):
+        dl_calls.append((repo_id, {"endpoint": endpoint}))
+        return str(tmp_path)
+
+    hf_mod = types.ModuleType("huggingface_hub")
+    hf_mod.snapshot_download = _fake_snapshot_download
+    monkeypatch.setitem(sys.modules, "huggingface_hub", hf_mod)
+    resolved = nodes_mod._resolve_model_root("org/nonexistent-repo", hf_mirror="https://hf-mirror.com (China Mirror)")
+    assert resolved == tmp_path
+    assert dl_calls == [("org/nonexistent-repo", {"endpoint": "https://hf-mirror.com"})]
+
+    # P1 #4: MP4 export containment
+    out_dir = tmp_path / "comfy_out"
+    out_dir.mkdir()
+    monkeypatch.setattr(nodes_mod, "_get_comfy_output_dir", lambda: out_dir)
+    exported: list[str] = []
+    diff_pkg = types.ModuleType("diffusers")
+    diff_utils = types.ModuleType("diffusers.utils")
+    diff_utils.export_to_video = lambda _frames, path_str, fps=24: exported.append(path_str)
+    diff_pkg.utils = diff_utils
+    monkeypatch.setitem(sys.modules, "diffusers", diff_pkg)
+    monkeypatch.setitem(sys.modules, "diffusers.utils", diff_utils)
+
+    class _FakeStagePipe:
+        device = torch.device("cpu")
+
+        def encode_prompts(self, *_a, **_kw):
+            return torch.zeros((1, 1)), torch.ones((1, 1)), torch.zeros((1, 1)), torch.ones((1, 1))
+
+        def decode_latents(self, *_a, **_kw):
+            return torch.zeros((1, 5, 16, 16, 3))
+
+    class _FakeAdapter:
+        _closed = False
+        engine = types.SimpleNamespace(stats={})
+        step_cache = types.SimpleNamespace(stats={})
+
+    class _FakeRunner:
+        def __init__(self, _sched) -> None:
+            pass
+
+        def run(self, moe_adapter, latents, **_kw):
+            return latents, {"steps": 1}
+
+    monkeypatch.setattr(sched_mod, "MoEDenoiseRunner", _FakeRunner)
+    handle = nodes_mod.OrbitLingBotHandle(
+        stage_pipe=_FakeStagePipe(),
+        adapter=_FakeAdapter(),
+        scheduler=object(),
+        model_root=str(tmp_path),
+    )
+    sampler = nodes_mod.OrbitX2VLingBotSampler()
+
+    for bad_prefix in ("/tmp/evil", "../escape", "sub/../../outside"):
+        with pytest.raises(ValueError, match="output_filename_prefix"):
+            sampler.generate(handle, "t", "", 256, 256, 5, 4, 3.0, 3.0, 1, False, True, bad_prefix, 24, False)
+
+    # Relative nested prefix inside out_dir is permitted and creates parent subfolder cleanly
+    _imgs, mp4_path, _ = sampler.generate(handle, "t", "", 256, 256, 5, 4, 3.0, 3.0, 7, False, True, "nested/shot", 24, False)
+    assert Path(mp4_path).resolve().is_relative_to(out_dir.resolve())
+    assert exported == [mp4_path]

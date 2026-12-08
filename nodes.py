@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import gc
+import inspect
 import json
 import logging
 import os
@@ -59,7 +60,17 @@ def _resolve_model_root(model_ref: str, hf_mirror: str = "auto (follow env)") ->
         ) from exc
 
     try:
-        return Path(snapshot_download(ref)).resolve()
+        dl_kwargs: dict[str, Any] = {}
+        if endpoint:
+            try:
+                sig = inspect.signature(snapshot_download)
+                if "endpoint" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    dl_kwargs["endpoint"] = endpoint
+            except (TypeError, ValueError):
+                pass
+        return Path(snapshot_download(ref, **dl_kwargs)).resolve()
     except Exception as exc:
         raise RuntimeError(
             f"无法加载或下载模型 '{ref}' (当前 HF_ENDPOINT={endpoint or 'https://huggingface.co'})。\n"
@@ -451,9 +462,14 @@ class OrbitX2VLingBotSampler:
         if save_mp4:
             from diffusers.utils import export_to_video
 
-            out_dir = _get_comfy_output_dir()
-            out_dir.mkdir(parents=True, exist_ok=True)
-            mp4_file = out_dir / f"{output_filename_prefix}_{int(seed)}_{int(num_frames)}f.mp4"
+            out_dir = _get_comfy_output_dir().resolve()
+            raw_prefix = str(output_filename_prefix or "").strip() or "orbit_x2v"
+            if Path(raw_prefix).is_absolute():
+                raise ValueError(f"output_filename_prefix must be relative to output dir, got: {raw_prefix!r}")
+            mp4_file = (out_dir / f"{raw_prefix}_{int(seed)}_{int(num_frames)}f.mp4").resolve()
+            if not mp4_file.is_relative_to(out_dir):
+                raise ValueError(f"output_filename_prefix escapes output dir: {raw_prefix!r}")
+            mp4_file.parent.mkdir(parents=True, exist_ok=True)
             np_frames = (images.numpy() * 255.0).round().clip(0, 255).astype(np.uint8)
             export_to_video(list(np_frames), str(mp4_file), fps=int(fps))
             mp4_path_str = str(mp4_file)
@@ -761,6 +777,58 @@ def _call_unwrapped(fn: Any, is_method: bool, target: Any, *args: Any, **kwargs:
     return fn(*args, **kwargs)
 
 
+def _tensor_snapshot_parts(tensor_obj: Any) -> tuple[torch.Tensor, list[tuple[str, torch.Tensor]], list[tuple[str, Any]]]:
+    """Capture raw payload plus any QuantizedTensor _params tensors/scalars on CPU for exact structural equality."""
+    q = getattr(tensor_obj, "_qdata", None)
+    payload = (q if isinstance(q, torch.Tensor) else tensor_obj).detach().cpu()
+    extra_tensors: list[tuple[str, torch.Tensor]] = []
+    extra_scalars: list[tuple[str, Any]] = []
+    params = getattr(tensor_obj, "_params", None)
+    if params is not None:
+        names: list[str] = []
+        if hasattr(params, "__dict__"):
+            names.extend(sorted(k for k in vars(params).keys() if not k.startswith("__")))
+        for fallback_attr in ("scale", "block_scale", "orig_dtype"):
+            if fallback_attr not in names and hasattr(params, fallback_attr):
+                names.append(fallback_attr)
+        for name in names:
+            val = getattr(params, name, None)
+            if isinstance(val, torch.Tensor):
+                extra_tensors.append((name, val.detach().cpu()))
+            elif isinstance(val, (int, float, bool, str, torch.dtype)) or val is None:
+                extra_scalars.append((name, val))
+    return payload, extra_tensors, extra_scalars
+
+
+def _tensor_snapshots_equal(a: Any, b: Any) -> bool:
+    pa, ta, sa = _tensor_snapshot_parts(a)
+    pb, tb, sb = _tensor_snapshot_parts(b)
+    if pa.shape != pb.shape or pa.dtype != pb.dtype or not torch.equal(pa, pb):
+        return False
+    if len(ta) != len(tb):
+        return False
+    for (na, xa), (nb, xb) in zip(ta, tb):
+        if na != nb or xa.shape != xb.shape or xa.dtype != xb.dtype or not torch.equal(xa, xb):
+            return False
+    return sa == sb
+
+
+def _get_canonical_dm_state(dm_obj: Any) -> dict[str, Any] | None:
+    """Return dm_obj._orbit_streamer_state only if owned by dm_obj (ignoring copy.deepcopy-cloned dicts)."""
+    if dm_obj is None:
+        return None
+    st = getattr(dm_obj, "_orbit_streamer_state", None)
+    if isinstance(st, dict):
+        st_dm_ref = st.get("dm_ref")
+        if st_dm_ref is not None and st_dm_ref() is dm_obj:
+            return st
+        dm_obj._orbit_streamer_state = None
+    existing_blk_st = getattr(dm_obj, "_orbit_block_streamer", None)
+    if existing_blk_st is not None and getattr(existing_blk_st, "dm", None) is not dm_obj:
+        dm_obj._orbit_block_streamer = None
+    return None
+
+
 def _isolate_fresh_clone_hook_state(source_mp: Any, cloned_mp: Any) -> None:
     """Isolate fresh vs copied clone hook state so unpatching it cannot mutate source or orphan copied hooks."""
     if source_mp is None or cloned_mp is None:
@@ -777,11 +845,6 @@ def _isolate_fresh_clone_hook_state(source_mp: Any, cloned_mp: Any) -> None:
     cln_model = getattr(cloned_mp, "model", None)
     copied_hooked_weights = False
     resolved_any = False
-
-    def _raw_cpu(tensor_obj: Any) -> torch.Tensor:
-        q = getattr(tensor_obj, "_qdata", None)
-        t = q if isinstance(q, torch.Tensor) else tensor_obj
-        return t.detach().cpu()
 
     for key, bk_entry in src_hb.items():
         parts = [p for p in str(key).split(".") if p]
@@ -804,11 +867,8 @@ def _isolate_fresh_clone_hook_state(source_mp: Any, cloned_mp: Any) -> None:
             and isinstance(src_tensor, torch.Tensor)
         ):
             resolved_any = True
-            bk_raw = _raw_cpu(bk_tensor)
-            cln_raw = _raw_cpu(cln_tensor)
-            src_raw = _raw_cpu(src_tensor)
-            if (cln_raw.shape != bk_raw.shape or cln_raw.dtype != bk_raw.dtype or not torch.equal(cln_raw, bk_raw)) and (
-                cln_raw.shape == src_raw.shape and cln_raw.dtype == src_raw.dtype and torch.equal(cln_raw, src_raw)
+            if (not _tensor_snapshots_equal(cln_tensor, bk_tensor)) and _tensor_snapshots_equal(
+                cln_tensor, src_tensor
             ):
                 copied_hooked_weights = True
                 break
@@ -1004,9 +1064,7 @@ def _attach_h3_block_streamer(
     mp_ref = weakref.ref(model_patcher)
 
     if _shared_state is None and dm is not None:
-        existing_dm_state = getattr(dm, "_orbit_streamer_state", None)
-        if isinstance(existing_dm_state, dict):
-            _shared_state = existing_dm_state
+        _shared_state = _get_canonical_dm_state(dm)
 
     if _shared_state is not None:
         state = _shared_state
@@ -1391,12 +1449,10 @@ def _attach_h3_block_streamer(
             cloned_dm = getattr(getattr(cloned, "model", None), "diffusion_model", None)
             same_dm = cloned_dm is not None and cloned_dm is cur_dm
             existing_dm_state = (
-                getattr(cloned_dm, "_orbit_streamer_state", None)
+                _get_canonical_dm_state(cloned_dm)
                 if (not same_dm and cloned_dm is not None)
                 else None
             )
-            if not isinstance(existing_dm_state, dict):
-                existing_dm_state = None
             full_sz = int(state.get("full_model_size", 0) or 0)
             if not same_dm:
                 _isolate_fresh_clone_hook_state(mp_cur, cloned)
