@@ -827,17 +827,23 @@ def _attach_h3_block_streamer(
             dm_cur = dm_ref() if dm_ref is not None else None
             if dm_cur is None and mp_cur is not None:
                 dm_cur = getattr(getattr(mp_cur, "model", None), "diffusion_model", None)
-            if bool(mp_patches) and dm_cur is not None:
-                if state.get("patched_uuid") is not None and state.get("patched_uuid") != cur_uuid:
-                    _unpatch_previous_cpu_patches(fallback_owner=mp_cur)
-                cpu_dev = state.get("offload_device", torch.device("cpu"))
-                use_gpu_patch = bool(dev is not None and getattr(dev, "type", None) == "cuda" and torch.cuda.is_available())
-                patch_dev = dev if use_gpu_patch else cpu_dev
-                oom_exc_cls = getattr(torch, "OutOfMemoryError", None)
-                patch_key_fn = getattr(mp_cur, "patch_weight_to_device", None)
-                state["patched_owner_ref"] = mp_ref
-                state["patched_unpatch"] = (orig_unpatch_fn, unpatch_is_method) if callable(orig_unpatch_fn) else None
-                try:
+            use_gpu_patch = bool(dev is not None and getattr(dev, "type", None) == "cuda" and torch.cuda.is_available())
+            did_apply_patches = False
+            needs_patch = bool(
+                mp_patches
+                and dm_cur is not None
+                and not (cur_uuid is not None and state.get("patched_uuid") == cur_uuid)
+            )
+            try:
+                if needs_patch:
+                    if state.get("patched_uuid") is not None and state.get("patched_uuid") != cur_uuid:
+                        _unpatch_previous_cpu_patches(fallback_owner=mp_cur)
+                    cpu_dev = state.get("offload_device", torch.device("cpu"))
+                    patch_dev = dev if use_gpu_patch else cpu_dev
+                    oom_exc_cls = getattr(torch, "OutOfMemoryError", None)
+                    patch_key_fn = getattr(mp_cur, "patch_weight_to_device", None)
+                    state["patched_owner_ref"] = mp_ref
+                    state["patched_unpatch"] = (orig_unpatch_fn, unpatch_is_method) if callable(orig_unpatch_fn) else None
                     if callable(patch_key_fn):
                         for patch_key in list(mp_patches.keys()):
                             if use_gpu_patch:
@@ -883,22 +889,25 @@ def _attach_h3_block_streamer(
                             )
                         except TypeError:
                             _call_unwrapped(orig_load_fn, load_is_method, mp_cur, cpu_dev)
-                except Exception:
-                    if use_gpu_patch:
-                        try:
-                            torch.cuda.empty_cache()
-                        except Exception:
-                            pass
+                    did_apply_patches = True
+                if dm_cur is not None:
+                    existing = getattr(dm_cur, "_orbit_block_streamer", None)
+                    state["streamer"] = (
+                        existing
+                        if existing is not None
+                        else FixedSlotBlockStreamer(dm_cur, keep_gpu_blocks=int(keep_gpu_blocks), device=dev)
+                    )
+                if did_apply_patches:
+                    state["patched_uuid"] = cur_uuid
+            except Exception:
+                if use_gpu_patch:
+                    try:
+                        torch.cuda.empty_cache()
+                    except Exception:
+                        pass
+                if needs_patch:
                     _unpatch_previous_cpu_patches(fallback_owner=mp_cur)
-                    raise
-                state["patched_uuid"] = cur_uuid
-            if dm_cur is not None:
-                existing = getattr(dm_cur, "_orbit_block_streamer", None)
-                state["streamer"] = (
-                    existing
-                    if existing is not None
-                    else FixedSlotBlockStreamer(dm_cur, keep_gpu_blocks=int(keep_gpu_blocks), device=dev)
-                )
+                raise
         state["active_owner_ref"] = mp_ref
         loaded_refs = state.setdefault("loaded_owner_refs", [])
         loaded_refs[:] = [r for r in loaded_refs if r() is not None and r() is not mp_cur]

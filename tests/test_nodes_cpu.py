@@ -970,3 +970,75 @@ def test_post_patch_offload_oom_never_double_patches_lora(monkeypatch) -> None:
     assert calls_b == [("blocks.0.weight", "cuda:0")]
     assert mp_b._orbit_streamer_state["patched_uuid"] is None
     assert torch.allclose(mp_b.model.diffusion_model.blocks[0].weight.data, torch.zeros((2, 2)))
+
+
+def test_streamer_init_failure_rolls_back_lora_and_retry_patches_once(monkeypatch) -> None:
+    """Round-4 P1 regression: FixedSlotBlockStreamer.__init__ failure must roll back LoRA patches and retry patches once (0 -> 1)."""
+    import pytest
+    import orbit_x2v.dense.streaming as dense_streaming
+    from nodes import _attach_h3_block_streamer
+
+    streamer_attempts = {"n": 0}
+
+    class _FlakyStreamer:
+        def __init__(self, dm, keep_gpu_blocks=1, device=None):
+            streamer_attempts["n"] += 1
+            if streamer_attempts["n"] == 1:
+                raise RuntimeError("CUDA out of memory allocating GPU slots")
+            self.device = device
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(dense_streaming, "FixedSlotBlockStreamer", _FlakyStreamer)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+
+    patch_calls: list[tuple[str, str]] = []
+
+    class _AdditiveMP:
+        def __init__(self):
+            b0 = torch.nn.Module()
+            b0.register_parameter("weight", torch.nn.Parameter(torch.zeros((2, 2)), requires_grad=False))
+            self.model = types.SimpleNamespace(diffusion_model=types.SimpleNamespace(blocks=torch.nn.ModuleList([b0])))
+            self.offload_device = torch.device("cpu")
+            self.load_device = torch.device("cpu")
+            self.patches = {"blocks.0.weight": ("lora", 1.0)}
+            self.patches_uuid = "flaky_u1"
+            self.backup = {}
+
+        def model_size(self):
+            return 1000
+
+        def patch_weight_to_device(self, key, device_to=None):
+            patch_calls.append((key, str(device_to)))
+            b0 = self.model.diffusion_model.blocks[0]
+            if key not in self.backup:
+                self.backup[key] = types.SimpleNamespace(weight=b0.weight.data.clone())
+            b0.register_parameter("weight", torch.nn.Parameter(b0.weight.data + 1.0, requires_grad=False))
+
+        def restore_loaded_backups(self):
+            for k in list(self.backup.keys()):
+                bk = self.backup.pop(k)
+                self.model.diffusion_model.blocks[0].register_parameter(
+                    "weight", torch.nn.Parameter(bk.weight, requires_grad=False)
+                )
+
+        def unpatch_model(self, device_to=None, unpatch_weights=True):
+            pass
+
+    mp = _AdditiveMP()
+    _attach_h3_block_streamer(mp, mp.model.diffusion_model, keep_gpu_blocks=1)
+
+    with pytest.raises(RuntimeError, match="GPU slots"):
+        mp.load()
+    assert mp._orbit_streamer_state["streamer"] is None
+    assert mp._orbit_streamer_state["patched_uuid"] is None
+    assert torch.allclose(mp.model.diffusion_model.blocks[0].weight.data, torch.zeros((2, 2)))
+
+    # Retry load() must patch once cleanly (0 -> 1, never 0 -> 1 -> 2)
+    mp.load()
+    assert streamer_attempts["n"] == 2
+    assert len(patch_calls) == 2  # 1 failed attempt (rolled back) + 1 retry
+    assert mp._orbit_streamer_state["streamer"] is not None
+    assert mp._orbit_streamer_state["patched_uuid"] == "flaky_u1"
+    assert torch.allclose(mp.model.diffusion_model.blocks[0].weight.data, torch.ones((2, 2)))
