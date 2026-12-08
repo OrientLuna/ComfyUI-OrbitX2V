@@ -613,9 +613,30 @@ def _release_streamer_state(state: dict[str, Any]) -> None:
             model_obj.model_offload_buffer_memory = 0
 
 
-def _attach_h3_block_streamer(model_patcher: Any, dm: Any, *, keep_gpu_blocks: int) -> None:
-    """Attach lazy 2-slot FixedSlotBlockStreamer that spins up on `.load()` and closes on unload/detach."""
-    from orbit_x2v.dense.streaming import FixedSlotBlockStreamer
+def _release_if_last_owner(state: dict[str, Any]) -> None:
+    refs = state.get("owner_refs")
+    if refs is None or not any(r() is not None for r in refs):
+        _release_streamer_state(state)
+
+
+def _unwrap_method(obj: Any, attr: str) -> tuple[Any, bool]:
+    fn = getattr(obj, attr, None)
+    if fn is None:
+        return None, False
+    if getattr(fn, "__self__", None) is obj and hasattr(fn, "__func__"):
+        return fn.__func__, True
+    return fn, False
+
+
+def _attach_h3_block_streamer(
+    model_patcher: Any,
+    dm: Any,
+    *,
+    keep_gpu_blocks: int,
+    _shared_state: dict[str, Any] | None = None,
+) -> None:
+    """Attach lazy 2-slot FixedSlotBlockStreamer that spins up on `.load()`, shares state across `.clone()`, and cleans up without cycles."""
+    from orbit_x2v.dense.streaming import FixedSlotBlockStreamer, _find_block_container
 
     model_obj = getattr(model_patcher, "model", None)
     try:
@@ -627,51 +648,78 @@ def _attach_h3_block_streamer(model_patcher: Any, dm: Any, *, keep_gpu_blocks: i
     except TypeError:
         model_ref = None
 
-    state: dict[str, Any] = {
-        "streamer": None,
-        "dm_ref": dm_ref,
-        "model_ref": model_ref,
-        "offload_device": getattr(model_patcher, "offload_device", torch.device("cpu")),
-        "default_device": getattr(model_patcher, "load_device", None),
-    }
     orig_model_size = getattr(model_patcher, "model_size", None)
-    orig_unpatch = getattr(model_patcher, "unpatch_model", None)
-    orig_detach = getattr(model_patcher, "detach", None)
-    n_blocks = max(1, len(getattr(dm, "blocks", [])))
-    orig_size = int(orig_model_size()) if callable(orig_model_size) else 0
-    streamed_vram_bytes = (
-        int(orig_size * min(1.0, (max(0, int(keep_gpu_blocks)) + 3.0) / n_blocks))
-        if orig_size > 0
-        else 0
-    )
+    orig_unpatch_fn, unpatch_is_method = _unwrap_method(model_patcher, "unpatch_model")
+    orig_detach_fn, detach_is_method = _unwrap_method(model_patcher, "detach")
+    orig_clone_fn, clone_is_method = _unwrap_method(model_patcher, "clone")
     mp_ref = weakref.ref(model_patcher)
 
+    if _shared_state is not None:
+        state = _shared_state
+        owner_refs = state.setdefault("owner_refs", [])
+        owner_refs[:] = [r for r in owner_refs if r() is not None]
+        owner_refs.append(mp_ref)
+        streamed_vram_bytes = int(state.get("streamed_vram_bytes", 0))
+    else:
+        _, blk_container = _find_block_container(dm) if dm is not None else (None, [])
+        n_blocks = max(1, len(blk_container) if blk_container is not None else 0)
+        orig_size = int(orig_model_size()) if callable(orig_model_size) else 0
+        streamed_vram_bytes = (
+            int(orig_size * min(1.0, (max(0, int(keep_gpu_blocks)) + 3.0) / n_blocks))
+            if orig_size > 0
+            else 0
+        )
+        state = {
+            "streamer": None,
+            "dm_ref": dm_ref,
+            "model_ref": model_ref,
+            "offload_device": getattr(model_patcher, "offload_device", torch.device("cpu")),
+            "default_device": getattr(model_patcher, "load_device", None),
+            "owner_refs": [mp_ref],
+            "streamed_vram_bytes": streamed_vram_bytes,
+        }
+
     def _streamed_load(device_to=None, *args, **kwargs):
+        mp_cur = mp_ref()
+        m_cur = getattr(mp_cur, "model", None) if mp_cur is not None else None
         if state["streamer"] is None:
             dev = device_to if device_to is not None else state.get("default_device")
             if dev is None and torch.cuda.is_available():
                 dev = torch.device("cuda", torch.cuda.current_device())
-            mp_cur = mp_ref()
             if dev is not None and getattr(dev, "type", None) == "cuda":
                 try:
                     import comfy.model_management as mm  # type: ignore
 
+                    owner_objs = [r() for r in state.get("owner_refs", ()) if r() is not None]
                     keep_self = [
                         lm
                         for lm in getattr(mm, "current_loaded_models", ())
-                        if getattr(lm, "model", None) is mp_cur
+                        if (getattr(lm, "model", None) is mp_cur)
+                        or any(getattr(lm, "model", None) is o for o in owner_objs)
+                        or (m_cur is not None and getattr(getattr(lm, "model", None), "model", None) is m_cur)
                     ]
                     mm.free_memory(mm.get_total_memory(dev), dev, keep_loaded=keep_self)
                     mm.soft_empty_cache()
                 except Exception:
                     pass
-            dm_cur = dm_ref() if dm_ref is not None else dm
-            state["streamer"] = FixedSlotBlockStreamer(dm_cur, keep_gpu_blocks=int(keep_gpu_blocks), device=dev)
-            m_cur = getattr(mp_cur, "model", None) if mp_cur is not None else None
-            if m_cur is not None and dev is not None:
-                m_cur.device = dev
-                m_cur.model_loaded_weight_memory = streamed_vram_bytes
-                m_cur.model_offload_buffer_memory = 0
+            dm_cur = dm_ref() if dm_ref is not None else None
+            if dm_cur is None and mp_cur is not None:
+                dm_cur = getattr(getattr(mp_cur, "model", None), "diffusion_model", None)
+            if dm_cur is not None:
+                existing = getattr(dm_cur, "_orbit_block_streamer", None)
+                state["streamer"] = (
+                    existing
+                    if existing is not None
+                    else FixedSlotBlockStreamer(dm_cur, keep_gpu_blocks=int(keep_gpu_blocks), device=dev)
+                )
+        if m_cur is not None:
+            dev_eff = device_to if device_to is not None else state.get("default_device")
+            if dev_eff is None and state["streamer"] is not None:
+                dev_eff = getattr(state["streamer"], "device", None)
+            if dev_eff is not None:
+                m_cur.device = dev_eff
+            m_cur.model_loaded_weight_memory = streamed_vram_bytes
+            m_cur.model_offload_buffer_memory = 0
         return None
 
     def _streamed_unpatch(*args, **kwargs):
@@ -680,8 +728,9 @@ def _attach_h3_block_streamer(model_patcher: Any, dm: Any, *, keep_gpu_blocks: i
         )
         if unpatch_weights:
             _release_streamer_state(state)
-        if callable(orig_unpatch):
-            return orig_unpatch(*args, **kwargs)
+        if callable(orig_unpatch_fn):
+            mp_cur = mp_ref()
+            return orig_unpatch_fn(mp_cur, *args, **kwargs) if unpatch_is_method else orig_unpatch_fn(*args, **kwargs)
         return None
 
     def _streamed_detach(*args, **kwargs):
@@ -690,9 +739,27 @@ def _attach_h3_block_streamer(model_patcher: Any, dm: Any, *, keep_gpu_blocks: i
         )
         if unpatch_all:
             _release_streamer_state(state)
-        if callable(orig_detach):
-            return orig_detach(*args, **kwargs)
+        if callable(orig_detach_fn):
+            mp_cur = mp_ref()
+            return orig_detach_fn(mp_cur, *args, **kwargs) if detach_is_method else orig_detach_fn(*args, **kwargs)
         return None
+
+    def _streamed_clone(*args, **kwargs):
+        if not callable(orig_clone_fn):
+            return None
+        mp_cur = mp_ref()
+        cloned = orig_clone_fn(mp_cur, *args, **kwargs) if clone_is_method else orig_clone_fn(*args, **kwargs)
+        if cloned is not None:
+            cur_dm = dm_ref() if dm_ref is not None else getattr(getattr(mp_cur, "model", None), "diffusion_model", None)
+            cloned_dm = getattr(getattr(cloned, "model", None), "diffusion_model", None)
+            same_dm = cloned_dm is not None and cloned_dm is cur_dm
+            _attach_h3_block_streamer(
+                cloned,
+                cloned_dm,
+                keep_gpu_blocks=keep_gpu_blocks,
+                _shared_state=(state if same_dm else None),
+            )
+        return cloned
 
     model_patcher._orbit_streamer_state = state
     model_patcher.load = _streamed_load
@@ -701,11 +768,13 @@ def _attach_h3_block_streamer(model_patcher: Any, dm: Any, *, keep_gpu_blocks: i
         model_patcher.is_dynamic = lambda: False
     if hasattr(model_patcher, "partially_unload"):
         model_patcher.partially_unload = lambda *args, **kwargs: 0
-    if callable(orig_unpatch):
+    if callable(orig_unpatch_fn):
         model_patcher.unpatch_model = _streamed_unpatch
-    if callable(orig_detach):
+    if callable(orig_detach_fn):
         model_patcher.detach = _streamed_detach
-    weakref.finalize(model_patcher, _release_streamer_state, state)
+    if callable(orig_clone_fn):
+        model_patcher.clone = _streamed_clone
+    weakref.finalize(model_patcher, _release_if_last_owner, state)
 
 
 class OrbitX2VLoadH3UNET:
@@ -767,9 +836,9 @@ class OrbitX2VLoadH3UNET:
             from orbit_x2v.backends.runtime import get_device_runtime
             from orbit_x2v.dense.loader import load_pruned_diffusion_model
             from orbit_x2v.dense.runner import resolve_keep_gpu_blocks
-            from orbit_x2v.dense.streaming import install_sequence_chunked_mlp
+            from orbit_x2v.dense.streaming import _find_block_container, install_sequence_chunked_mlp
             from orbit_x2v.plugins.model_registry import detect_model_family, inspect_safetensors_signature
-            from orbit_x2v.uma import resolve_runtime_policy
+            from orbit_x2v.uma import install_uma_mem_info_patch, resolve_runtime_policy
         except ImportError as exc:
             raise RuntimeError(
                 "Missing 'orbit-x2v>=0.4.2' dense loader runtime / 缺少 orbit-x2v>=0.4.2 引擎包。\n"
@@ -791,6 +860,8 @@ class OrbitX2VLoadH3UNET:
         dev_idx = rt.current_device() if rt.is_available() else 0
         override = None if runtime_paradigm == "auto" else runtime_paradigm
         policy = resolve_runtime_policy(dev_idx, override_paradigm=override)
+        if policy.is_unified_memory:
+            install_uma_mem_info_patch(dev_idx, headroom_gib=policy.memory_pool_headroom_gib)
 
         unet_path = folder_paths.get_full_path_or_raise("diffusion_models", unet_name)
         try:
@@ -815,14 +886,25 @@ class OrbitX2VLoadH3UNET:
             install_sequence_chunked_mlp(model_patcher, chunk_size=int(mlp_chunk_size))
 
         dm = getattr(getattr(model_patcher, "model", None), "diffusion_model", None)
-        n_blocks = len(getattr(dm, "blocks", [])) if dm is not None else 0
+        _, dm_blocks = _find_block_container(dm) if dm is not None else (None, None)
+        n_blocks = len(dm_blocks) if dm_blocks is not None else 0
         req_keep = "auto" if int(keep_gpu_blocks) < 0 else int(keep_gpu_blocks)
         load_dev = getattr(model_patcher, "load_device", None)
         vram_gb = 16.0
         if rt.is_available() and rt.backend_name in ("cuda", "rocm"):
             try:
-                free_b, total_b = rt.mem_get_info(load_dev if load_dev is not None else dev_idx)
-                vram_gb = min(float(total_b), float(free_b) + 0.5 * (1024.0**3)) / (1024.0**3)
+                target_dev = load_dev if load_dev is not None else dev_idx
+                free_b, total_b = rt.mem_get_info(target_dev)
+                evictable_b = 0
+                try:
+                    import comfy.model_management as mm  # type: ignore
+
+                    for lm in getattr(mm, "current_loaded_models", ()):
+                        if getattr(lm, "device", None) == target_dev or getattr(getattr(lm, "model", None), "load_device", None) == target_dev:
+                            evictable_b += int(getattr(lm, "model_memory", lambda: 0)())
+                except Exception:
+                    evictable_b = 0
+                vram_gb = min(float(total_b), float(free_b + evictable_b) + 0.5 * (1024.0**3)) / (1024.0**3)
             except Exception:
                 vram_gb = (
                     torch.cuda.get_device_properties(dev_idx).total_memory / (1024.0**3)

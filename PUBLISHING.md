@@ -5,11 +5,11 @@
 cd ComfyUI-OrbitX2V
 git status
 git add .
-git commit -m "feat(v0.4.0): add OrbitX2VLoadH3UNET, MiniMini-H3 workflows, and UMA probe support"
+git commit -m "feat(v0.4.2): add OrbitX2VLoadH3UNET, MiniMini-H3 workflows, and UMA probe support"
 git branch -M main
 git push -u origin main
-git tag -a v0.4.0 -m "ComfyUI-OrbitX2V v0.4.0"
-git push origin v0.4.0
+git tag -a v0.4.2 -m "ComfyUI-OrbitX2V v0.4.2"
+git push origin v0.4.2
 ```
 
 > Note: Make sure `orbit-x2v>=0.4.2` is published on PyPI first (or temporarily replace `orbit-x2v>=0.4.2` in `requirements.txt` with `git+https://github.com/OrientLuna/OrbitX2V.git` before PyPI upload completes).

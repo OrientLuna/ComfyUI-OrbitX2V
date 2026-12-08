@@ -403,3 +403,129 @@ def test_streamer_finalize_no_strong_ref_leak_and_probe_gpu_index(monkeypatch) -
     monkeypatch.setattr(dense_step_cache, "install_dense_step_cache", lambda mp_arg, thresh=0.08: step_cache_calls.append(thresh))
     OrbitX2VLoadH3UNET().load_unet("m.safetensors", runtime_paradigm="discrete_offload", keep_gpu_blocks=1, step_cache_thresh=0.05)
     assert step_cache_calls == [0.05]
+
+
+def test_round3_clone_preserves_streamer_and_uma_vram_accounting(monkeypatch) -> None:
+    import gc
+    import weakref
+    import types
+    import torch
+    import orbit_x2v.backends.runtime as backends_runtime
+    import orbit_x2v.dense.loader as dense_loader
+    import orbit_x2v.dense.runner as dense_runner
+    import orbit_x2v.dense.streaming as dense_streaming
+    import orbit_x2v.uma as uma_mod
+    from nodes import OrbitX2VLoadH3UNET, _attach_h3_block_streamer
+
+    created_streamers: list[object] = []
+    closed_flags: list[bool] = []
+
+    class _CloneCheckStreamer:
+        is_cuda = False
+
+        def __init__(self, dm, keep_gpu_blocks=24, device=None):
+            self.dm = dm
+            self.device = torch.device("cpu")
+            dm._orbit_block_streamer = self
+            created_streamers.append(self)
+
+        def close(self):
+            if hasattr(self.dm, "_orbit_block_streamer"):
+                delattr(self.dm, "_orbit_block_streamer")
+            closed_flags.append(True)
+
+    monkeypatch.setattr(dense_streaming, "FixedSlotBlockStreamer", _CloneCheckStreamer)
+
+    class _CloneableMP:
+        def __init__(self, dm=None):
+            self.model = types.SimpleNamespace(
+                diffusion_model=dm or types.SimpleNamespace(blocks=[object() for _ in range(4)])
+            )
+            self.offload_device = torch.device("cpu")
+            self.load_device = torch.device("cpu")
+
+        def model_size(self):
+            return 1000
+
+        def is_dynamic(self):
+            return True
+
+        def clone(self):
+            c = _CloneableMP(dm=self.model.diffusion_model)
+            c.load_device = self.load_device
+            c.offload_device = self.offload_device
+            return c
+
+    mp = _CloneableMP()
+    _attach_h3_block_streamer(mp, mp.model.diffusion_model, keep_gpu_blocks=1)
+    mp2 = mp.clone()
+    mp_ref = weakref.ref(mp)
+    mp2_ref = weakref.ref(mp2)
+
+    mp.load()
+    mp2.load()
+    assert len(created_streamers) == 1, "clone sharing diffusion_model must reuse single FixedSlotBlockStreamer"
+
+    # Releasing original mp while clone mp2 lives must keep streamer active
+    del mp
+    gc.collect()
+    assert mp_ref() is None and mp2_ref() is not None
+    assert closed_flags == []
+
+    # Dropping last owner closes streamer and frees both weakrefs
+    del mp2
+    gc.collect()
+    assert mp2_ref() is None
+    assert closed_flags == [True]
+
+    # UMA load_unet installs UMA mem_info patch & counts evictable loaded model VRAM
+    uma_patches: list[tuple[int, float]] = []
+    seen_vram_gb: list[float] = []
+    dev0 = torch.device("cuda", 0)
+
+    monkeypatch.setattr(
+        backends_runtime,
+        "get_device_runtime",
+        lambda *_a, **_kw: types.SimpleNamespace(
+            backend_name="cuda",
+            is_available=lambda: True,
+            current_device=lambda: 0,
+            mem_get_info=lambda _d: (4 * (1024**3), 128 * (1024**3)),
+        ),
+    )
+    monkeypatch.setattr(
+        uma_mod,
+        "resolve_runtime_policy",
+        lambda *_a, **_kw: types.SimpleNamespace(
+            is_unified_memory=True,
+            paradigm="uma_staged_resident",
+            offload=False,
+            memory_pool_headroom_gib=12.0,
+        ),
+    )
+    monkeypatch.setattr(uma_mod, "install_uma_mem_info_patch", lambda dev_idx=0, headroom_gib=16.0: uma_patches.append((dev_idx, headroom_gib)) or True)
+
+    fake_mm = types.ModuleType("comfy.model_management")
+    fake_mm.current_loaded_models = [types.SimpleNamespace(device=dev0, model_memory=lambda: 20 * (1024**3))]
+    fake_comfy = types.ModuleType("comfy")
+    fake_comfy.model_management = fake_mm
+    monkeypatch.setitem(sys.modules, "comfy", fake_comfy)
+    monkeypatch.setitem(sys.modules, "comfy.model_management", fake_mm)
+
+    fake_fp = types.ModuleType("folder_paths")
+    fake_fp.get_filename_list = lambda _kind: ["m.safetensors"]
+    fake_fp.get_full_path_or_raise = lambda _kind, name: f"/mock/{name}"
+    monkeypatch.setitem(sys.modules, "folder_paths", fake_fp)
+
+    uma_mp = _CloneableMP()
+    uma_mp.load_device = dev0
+    monkeypatch.setattr(dense_loader, "load_pruned_diffusion_model", lambda *a, **kw: uma_mp)
+    monkeypatch.setattr(
+        dense_runner,
+        "resolve_keep_gpu_blocks",
+        lambda vram_gb, *_a, **_kw: seen_vram_gb.append(float(vram_gb)) or 4,
+    )
+    OrbitX2VLoadH3UNET().load_unet("m.safetensors", runtime_paradigm="auto", keep_gpu_blocks=-1)
+    assert uma_patches == [(0, 12.0)]
+    assert len(seen_vram_gb) == 1 and seen_vram_gb[0] >= 24.0
+
