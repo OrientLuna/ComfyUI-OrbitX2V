@@ -649,6 +649,7 @@ def _attach_h3_block_streamer(
         model_ref = None
 
     orig_model_size = getattr(model_patcher, "model_size", None)
+    orig_load_fn, load_is_method = _unwrap_method(model_patcher, "load")
     orig_unpatch_fn, unpatch_is_method = _unwrap_method(model_patcher, "unpatch_model")
     orig_detach_fn, detach_is_method = _unwrap_method(model_patcher, "detach")
     orig_clone_fn, clone_is_method = _unwrap_method(model_patcher, "clone")
@@ -677,11 +678,40 @@ def _attach_h3_block_streamer(
             "default_device": getattr(model_patcher, "load_device", None),
             "owner_refs": [mp_ref],
             "streamed_vram_bytes": streamed_vram_bytes,
+            "patched_uuid": None,
+            "patched_owner_ref": None,
+            "patched_unpatch": None,
+            "active_owner_ref": None,
         }
+
+    def _call_unwrapped(fn: Any, is_method: bool, target: Any, *args: Any, **kwargs: Any) -> Any:
+        return fn(target, *args, **kwargs) if is_method else fn(*args, **kwargs)
+
+    def _unpatch_previous_cpu_patches() -> None:
+        prev_ref = state.get("patched_owner_ref")
+        prev_unpatch = state.get("patched_unpatch")
+        prev_owner = prev_ref() if prev_ref is not None else None
+        if prev_owner is not None and prev_unpatch is not None and callable(prev_unpatch[0]):
+            try:
+                _call_unwrapped(prev_unpatch[0], prev_unpatch[1], prev_owner, torch.device("cpu"), unpatch_weights=True)
+            except TypeError:
+                _call_unwrapped(prev_unpatch[0], prev_unpatch[1], prev_owner, unpatch_weights=True)
+        state["patched_uuid"] = None
+        state["patched_owner_ref"] = None
+        state["patched_unpatch"] = None
 
     def _streamed_load(device_to=None, *args, **kwargs):
         mp_cur = mp_ref()
         m_cur = getattr(mp_cur, "model", None) if mp_cur is not None else None
+        mp_patches = getattr(mp_cur, "patches", None) if mp_cur is not None else None
+        cur_uuid = getattr(mp_cur, "patches_uuid", None) if mp_cur is not None else None
+
+        if state["streamer"] is not None:
+            if cur_uuid != state.get("patched_uuid") and (bool(mp_patches) or state.get("patched_uuid") is not None):
+                _release_streamer_state(state)
+                state["active_owner_ref"] = None
+                _unpatch_previous_cpu_patches()
+
         if state["streamer"] is None:
             dev = device_to if device_to is not None else state.get("default_device")
             if dev is None and torch.cuda.is_available():
@@ -705,6 +735,25 @@ def _attach_h3_block_streamer(
             dm_cur = dm_ref() if dm_ref is not None else None
             if dm_cur is None and mp_cur is not None:
                 dm_cur = getattr(getattr(mp_cur, "model", None), "diffusion_model", None)
+            if bool(mp_patches) and callable(orig_load_fn) and dm_cur is not None:
+                if state.get("patched_uuid") is not None and state.get("patched_uuid") != cur_uuid:
+                    _unpatch_previous_cpu_patches()
+                cpu_dev = state.get("offload_device", torch.device("cpu"))
+                try:
+                    _call_unwrapped(
+                        orig_load_fn,
+                        load_is_method,
+                        mp_cur,
+                        cpu_dev,
+                        lowvram_model_memory=0,
+                        force_patch_weights=True,
+                        full_load=False,
+                    )
+                except TypeError:
+                    _call_unwrapped(orig_load_fn, load_is_method, mp_cur, cpu_dev)
+                state["patched_uuid"] = cur_uuid
+                state["patched_owner_ref"] = mp_ref
+                state["patched_unpatch"] = (orig_unpatch_fn, unpatch_is_method) if callable(orig_unpatch_fn) else None
             if dm_cur is not None:
                 existing = getattr(dm_cur, "_orbit_block_streamer", None)
                 state["streamer"] = (
@@ -712,24 +761,38 @@ def _attach_h3_block_streamer(
                     if existing is not None
                     else FixedSlotBlockStreamer(dm_cur, keep_gpu_blocks=int(keep_gpu_blocks), device=dev)
                 )
+            state["active_owner_ref"] = mp_ref
         if m_cur is not None:
             dev_eff = device_to if device_to is not None else state.get("default_device")
             if dev_eff is None and state["streamer"] is not None:
                 dev_eff = getattr(state["streamer"], "device", None)
             if dev_eff is not None:
                 m_cur.device = dev_eff
+            if cur_uuid is not None:
+                m_cur.current_weight_patches_uuid = cur_uuid
             m_cur.model_loaded_weight_memory = streamed_vram_bytes
             m_cur.model_offload_buffer_memory = 0
         return None
+
+    def _can_release_shared(mp_cur: Any) -> bool:
+        alive_count = sum(1 for r in state.get("owner_refs", ()) if r() is not None)
+        active = state["active_owner_ref"]() if state.get("active_owner_ref") is not None else None
+        return active is None or active is mp_cur or alive_count <= 1
 
     def _streamed_unpatch(*args, **kwargs):
         unpatch_weights = bool(kwargs["unpatch_weights"]) if "unpatch_weights" in kwargs else (
             bool(args[1]) if len(args) > 1 else True
         )
-        if unpatch_weights:
+        mp_cur = mp_ref()
+        if unpatch_weights and _can_release_shared(mp_cur):
             _release_streamer_state(state)
+            state["active_owner_ref"] = None
+            patched_owner = state["patched_owner_ref"]() if state.get("patched_owner_ref") is not None else None
+            if patched_owner is None or patched_owner is mp_cur:
+                state["patched_uuid"] = None
+                state["patched_owner_ref"] = None
+                state["patched_unpatch"] = None
         if callable(orig_unpatch_fn):
-            mp_cur = mp_ref()
             return orig_unpatch_fn(mp_cur, *args, **kwargs) if unpatch_is_method else orig_unpatch_fn(*args, **kwargs)
         return None
 
@@ -737,10 +800,16 @@ def _attach_h3_block_streamer(
         unpatch_all = bool(kwargs["unpatch_all"]) if "unpatch_all" in kwargs else (
             bool(args[0]) if len(args) > 0 else True
         )
-        if unpatch_all:
+        mp_cur = mp_ref()
+        if unpatch_all and _can_release_shared(mp_cur):
             _release_streamer_state(state)
+            state["active_owner_ref"] = None
+            patched_owner = state["patched_owner_ref"]() if state.get("patched_owner_ref") is not None else None
+            if patched_owner is None or patched_owner is mp_cur:
+                state["patched_uuid"] = None
+                state["patched_owner_ref"] = None
+                state["patched_unpatch"] = None
         if callable(orig_detach_fn):
-            mp_cur = mp_ref()
             return orig_detach_fn(mp_cur, *args, **kwargs) if detach_is_method else orig_detach_fn(*args, **kwargs)
         return None
 
@@ -893,15 +962,20 @@ class OrbitX2VLoadH3UNET:
         vram_gb = 16.0
         if rt.is_available() and rt.backend_name in ("cuda", "rocm"):
             try:
-                target_dev = load_dev if load_dev is not None else dev_idx
+                target_dev = rt.normalize_device(load_dev if load_dev is not None else dev_idx)
                 free_b, total_b = rt.mem_get_info(target_dev)
                 evictable_b = 0
                 try:
                     import comfy.model_management as mm  # type: ignore
 
                     for lm in getattr(mm, "current_loaded_models", ()):
-                        if getattr(lm, "device", None) == target_dev or getattr(getattr(lm, "model", None), "load_device", None) == target_dev:
-                            evictable_b += int(getattr(lm, "model_memory", lambda: 0)())
+                        lm_dev = getattr(lm, "device", None) or getattr(getattr(lm, "model", None), "load_device", None)
+                        if lm_dev == target_dev:
+                            loaded_fn = getattr(lm, "model_loaded_memory", None)
+                            if callable(loaded_fn):
+                                evictable_b += int(loaded_fn())
+                            else:
+                                evictable_b += int(getattr(lm, "model_memory", lambda: 0)())
                 except Exception:
                     evictable_b = 0
                 vram_gb = min(float(total_b), float(free_b + evictable_b) + 0.5 * (1024.0**3)) / (1024.0**3)

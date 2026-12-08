@@ -490,6 +490,7 @@ def test_round3_clone_preserves_streamer_and_uma_vram_accounting(monkeypatch) ->
             backend_name="cuda",
             is_available=lambda: True,
             current_device=lambda: 0,
+            normalize_device=lambda _d: dev0,
             mem_get_info=lambda _d: (4 * (1024**3), 128 * (1024**3)),
         ),
     )
@@ -506,7 +507,13 @@ def test_round3_clone_preserves_streamer_and_uma_vram_accounting(monkeypatch) ->
     monkeypatch.setattr(uma_mod, "install_uma_mem_info_patch", lambda dev_idx=0, headroom_gib=16.0: uma_patches.append((dev_idx, headroom_gib)) or True)
 
     fake_mm = types.ModuleType("comfy.model_management")
-    fake_mm.current_loaded_models = [types.SimpleNamespace(device=dev0, model_memory=lambda: 20 * (1024**3))]
+    fake_mm.current_loaded_models = [
+        types.SimpleNamespace(
+            device=dev0,
+            model_memory=lambda: 20 * (1024**3),
+            model_loaded_memory=lambda: 4 * (1024**3),
+        )
+    ]
     fake_comfy = types.ModuleType("comfy")
     fake_comfy.model_management = fake_mm
     monkeypatch.setitem(sys.modules, "comfy", fake_comfy)
@@ -518,7 +525,7 @@ def test_round3_clone_preserves_streamer_and_uma_vram_accounting(monkeypatch) ->
     monkeypatch.setitem(sys.modules, "folder_paths", fake_fp)
 
     uma_mp = _CloneableMP()
-    uma_mp.load_device = dev0
+    uma_mp.load_device = None
     monkeypatch.setattr(dense_loader, "load_pruned_diffusion_model", lambda *a, **kw: uma_mp)
     monkeypatch.setattr(
         dense_runner,
@@ -527,5 +534,74 @@ def test_round3_clone_preserves_streamer_and_uma_vram_accounting(monkeypatch) ->
     )
     OrbitX2VLoadH3UNET().load_unet("m.safetensors", runtime_paradigm="auto", keep_gpu_blocks=-1)
     assert uma_patches == [(0, 12.0)]
-    assert len(seen_vram_gb) == 1 and seen_vram_gb[0] >= 24.0
+    # Uses model_loaded_memory() (4 GiB) + free (4 GiB) + 0.5 GiB headroom = 8.5 GiB (NOT 24.5 GiB from model_memory())
+    assert len(seen_vram_gb) == 1 and 8.0 <= seen_vram_gb[0] <= 9.0
 
+
+def test_round4_clone_weight_patches_and_sibling_detach(monkeypatch) -> None:
+    import types
+    import torch
+    import orbit_x2v.dense.streaming as dense_streaming
+    from nodes import _attach_h3_block_streamer
+
+    events: list[tuple] = []
+
+    class _PatchStreamer:
+        def __init__(self, dm, keep_gpu_blocks=24, device=None):
+            self.dm = dm
+            self.device = torch.device("cpu")
+            dm._orbit_block_streamer = self
+            events.append(("streamer_init",))
+
+        def close(self):
+            if hasattr(self.dm, "_orbit_block_streamer"):
+                delattr(self.dm, "_orbit_block_streamer")
+            events.append(("streamer_close",))
+
+    monkeypatch.setattr(dense_streaming, "FixedSlotBlockStreamer", _PatchStreamer)
+
+    class _PatchedMP:
+        def __init__(self, dm=None, patches=None, patches_uuid="u0"):
+            self.model = types.SimpleNamespace(
+                diffusion_model=dm or types.SimpleNamespace(blocks=[object() for _ in range(4)])
+            )
+            self.offload_device = torch.device("cpu")
+            self.load_device = torch.device("cpu")
+            self.patches = dict(patches or {})
+            self.patches_uuid = patches_uuid
+
+        def model_size(self):
+            return 1000
+
+        def load(self, device_to=None, **kw):
+            events.append(("orig_load", self.patches_uuid, device_to, bool(kw.get("force_patch_weights"))))
+
+        def unpatch_model(self, device_to=None, unpatch_weights=True):
+            events.append(("orig_unpatch", self.patches_uuid, unpatch_weights))
+
+        def detach(self, unpatch_all=True):
+            events.append(("orig_detach", self.patches_uuid, unpatch_all))
+
+        def clone(self):
+            return _PatchedMP(dm=self.model.diffusion_model, patches=self.patches, patches_uuid=self.patches_uuid)
+
+    mp = _PatchedMP(patches={}, patches_uuid="u0")
+    _attach_h3_block_streamer(mp, mp.model.diffusion_model, keep_gpu_blocks=1)
+    mp2 = mp.clone()
+    mp2.patches = {"blocks.0.weight": ("lora", 1.0)}
+    mp2.patches_uuid = "u1"
+
+    mp.load()
+    # Cloned patcher with distinct patches_uuid must apply CPU weight patches before rebuilding streamer
+    mp2.load()
+    assert ("orig_load", "u1", torch.device("cpu"), True) in events
+    assert events.count(("streamer_init",)) == 2
+    assert events.count(("streamer_close",)) == 1
+
+    # Detaching idle sibling mp must NOT close mp2's active streamer
+    mp.unpatch_model(None, unpatch_weights=True)
+    assert events.count(("streamer_close",)) == 1
+
+    # Detaching active clone mp2 closes its streamer
+    mp2.detach(unpatch_all=True)
+    assert events.count(("streamer_close",)) == 2
