@@ -1,6 +1,6 @@
 # Publishing Guide for `ComfyUI-OrbitX2V` (GitHub + Comfy Registry + ComfyUI-Manager)
 
-## 1. Push Code & Tag Release on GitHub (`v0.4.0`)
+## 1. Push Code & Tag Release on GitHub (`v0.4.2`+)
 ```bash
 cd ComfyUI-OrbitX2V
 git status
@@ -12,7 +12,7 @@ git tag -a v0.4.0 -m "ComfyUI-OrbitX2V v0.4.0"
 git push origin v0.4.0
 ```
 
-> Note: Make sure `orbit-x2v>=0.4.0` is published on PyPI first (or temporarily replace `orbit-x2v>=0.4.0` in `requirements.txt` with `git+https://github.com/OrientLuna/OrbitX2V.git` before PyPI upload completes).
+> Note: Make sure `orbit-x2v>=0.4.2` is published on PyPI first (or temporarily replace `orbit-x2v>=0.4.2` in `requirements.txt` with `git+https://github.com/OrientLuna/OrbitX2V.git` before PyPI upload completes).
 
 ---
 

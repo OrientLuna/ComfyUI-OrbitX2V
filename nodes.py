@@ -213,6 +213,7 @@ class OrbitX2VLingBotLoader:
 
         try:
             from orbit_x2v.adapters.lingbot import LingBotMoEAdapter
+            from orbit_x2v.backends.runtime import get_device_runtime
             from orbit_x2v.scheduler import StageIsolatedPipeline
             from orbit_x2v.uma import resolve_runtime_policy
         except ImportError as exc:
@@ -223,7 +224,9 @@ class OrbitX2VLingBotLoader:
                 f"原始错误 / Underlying error: {exc}"
             ) from exc
 
-        policy = resolve_runtime_policy(0)
+        rt = get_device_runtime("auto")
+        dev_idx = rt.current_device() if rt.is_available() else 0
+        policy = resolve_runtime_policy(dev_idx)
         eff_vae_tiling = bool(policy.tiled_vae) if policy.is_unified_memory else bool(vae_tiling)
 
         resolved_root = _resolve_model_root(model_root, hf_mirror=hf_mirror)
@@ -550,7 +553,10 @@ class OrbitX2VHardwareProbe:
                 recommend_best_plan,
             )
 
-            snap = probe_hardware(measure_bandwidth=False)
+            try:
+                snap = probe_hardware(measure_bandwidth=False, device_indices=[int(gpu_index)])
+            except Exception:
+                snap = probe_hardware(measure_bandwidth=False)
             payload["hardware_snapshot"] = snap.to_dict()
             payload["registered_plugins"] = {
                 "accelerator_probes": list_accelerator_probes(),
@@ -567,11 +573,67 @@ class OrbitX2VHardwareProbe:
         return (json.dumps(payload, indent=2),)
 
 
+def _release_streamer_state(state: dict[str, Any]) -> None:
+    """Release streamer resources held in ``state`` without keeping strong references to ``model_patcher``."""
+    from orbit_x2v.dense.streaming import _move_module_to_device
+
+    streamer = state.get("streamer")
+    if streamer is not None:
+        state["streamer"] = None
+        was_cuda = bool(getattr(streamer, "is_cuda", False))
+        try:
+            streamer.close()
+        except Exception:
+            pass
+        del streamer
+        gc.collect()
+        if sys.platform.startswith("linux"):
+            try:
+                ctypes.CDLL("libc.so.6").malloc_trim(0)
+            except Exception:
+                pass
+        if was_cuda and torch.cuda.is_available():
+            try:
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
+        offload_dev = state.get("offload_device", torch.device("cpu"))
+        dm_ref = state.get("dm_ref")
+        dm_obj = dm_ref() if dm_ref is not None else None
+        if was_cuda and dm_obj is not None:
+            try:
+                _move_module_to_device(dm_obj, offload_dev)
+            except Exception:
+                pass
+        model_ref = state.get("model_ref")
+        model_obj = model_ref() if model_ref is not None else None
+        if model_obj is not None:
+            model_obj.device = offload_dev
+            model_obj.model_loaded_weight_memory = 0
+            model_obj.model_offload_buffer_memory = 0
+
+
 def _attach_h3_block_streamer(model_patcher: Any, dm: Any, *, keep_gpu_blocks: int) -> None:
     """Attach lazy 2-slot FixedSlotBlockStreamer that spins up on `.load()` and closes on unload/detach."""
-    from orbit_x2v.dense.streaming import FixedSlotBlockStreamer, _move_module_to_device
+    from orbit_x2v.dense.streaming import FixedSlotBlockStreamer
 
-    state: dict[str, Any] = {"streamer": None}
+    model_obj = getattr(model_patcher, "model", None)
+    try:
+        dm_ref = weakref.ref(dm) if dm is not None else None
+    except TypeError:
+        dm_ref = None
+    try:
+        model_ref = weakref.ref(model_obj) if model_obj is not None else None
+    except TypeError:
+        model_ref = None
+
+    state: dict[str, Any] = {
+        "streamer": None,
+        "dm_ref": dm_ref,
+        "model_ref": model_ref,
+        "offload_device": getattr(model_patcher, "offload_device", torch.device("cpu")),
+        "default_device": getattr(model_patcher, "load_device", None),
+    }
     orig_model_size = getattr(model_patcher, "model_size", None)
     orig_unpatch = getattr(model_patcher, "unpatch_model", None)
     orig_detach = getattr(model_patcher, "detach", None)
@@ -582,45 +644,14 @@ def _attach_h3_block_streamer(model_patcher: Any, dm: Any, *, keep_gpu_blocks: i
         if orig_size > 0
         else 0
     )
-
-    def _release_streamer() -> None:
-        streamer = state.get("streamer")
-        if streamer is not None:
-            state["streamer"] = None
-            was_cuda = bool(getattr(streamer, "is_cuda", False))
-            try:
-                streamer.close()
-            except Exception:
-                pass
-            del streamer
-            gc.collect()
-            if sys.platform.startswith("linux"):
-                try:
-                    ctypes.CDLL("libc.so.6").malloc_trim(0)
-                except Exception:
-                    pass
-            if was_cuda and torch.cuda.is_available():
-                try:
-                    torch.cuda.empty_cache()
-                except Exception:
-                    pass
-            offload_dev = getattr(model_patcher, "offload_device", torch.device("cpu"))
-            if was_cuda and dm is not None:
-                try:
-                    _move_module_to_device(dm, offload_dev)
-                except Exception:
-                    pass
-            model_obj = getattr(model_patcher, "model", None)
-            if model_obj is not None:
-                model_obj.device = offload_dev
-                model_obj.model_loaded_weight_memory = 0
-                model_obj.model_offload_buffer_memory = 0
+    mp_ref = weakref.ref(model_patcher)
 
     def _streamed_load(device_to=None, *args, **kwargs):
         if state["streamer"] is None:
-            dev = device_to
+            dev = device_to if device_to is not None else state.get("default_device")
             if dev is None and torch.cuda.is_available():
-                dev = torch.device("cuda:0")
+                dev = torch.device("cuda", torch.cuda.current_device())
+            mp_cur = mp_ref()
             if dev is not None and getattr(dev, "type", None) == "cuda":
                 try:
                     import comfy.model_management as mm  # type: ignore
@@ -628,18 +659,19 @@ def _attach_h3_block_streamer(model_patcher: Any, dm: Any, *, keep_gpu_blocks: i
                     keep_self = [
                         lm
                         for lm in getattr(mm, "current_loaded_models", ())
-                        if getattr(lm, "model", None) is model_patcher
+                        if getattr(lm, "model", None) is mp_cur
                     ]
                     mm.free_memory(mm.get_total_memory(dev), dev, keep_loaded=keep_self)
                     mm.soft_empty_cache()
                 except Exception:
                     pass
-            state["streamer"] = FixedSlotBlockStreamer(dm, keep_gpu_blocks=int(keep_gpu_blocks), device=dev)
-            model_obj = getattr(model_patcher, "model", None)
-            if model_obj is not None and dev is not None:
-                model_obj.device = dev
-                model_obj.model_loaded_weight_memory = streamed_vram_bytes
-                model_obj.model_offload_buffer_memory = 0
+            dm_cur = dm_ref() if dm_ref is not None else dm
+            state["streamer"] = FixedSlotBlockStreamer(dm_cur, keep_gpu_blocks=int(keep_gpu_blocks), device=dev)
+            m_cur = getattr(mp_cur, "model", None) if mp_cur is not None else None
+            if m_cur is not None and dev is not None:
+                m_cur.device = dev
+                m_cur.model_loaded_weight_memory = streamed_vram_bytes
+                m_cur.model_offload_buffer_memory = 0
         return None
 
     def _streamed_unpatch(*args, **kwargs):
@@ -647,7 +679,7 @@ def _attach_h3_block_streamer(model_patcher: Any, dm: Any, *, keep_gpu_blocks: i
             bool(args[1]) if len(args) > 1 else True
         )
         if unpatch_weights:
-            _release_streamer()
+            _release_streamer_state(state)
         if callable(orig_unpatch):
             return orig_unpatch(*args, **kwargs)
         return None
@@ -657,7 +689,7 @@ def _attach_h3_block_streamer(model_patcher: Any, dm: Any, *, keep_gpu_blocks: i
             bool(args[0]) if len(args) > 0 else True
         )
         if unpatch_all:
-            _release_streamer()
+            _release_streamer_state(state)
         if callable(orig_detach):
             return orig_detach(*args, **kwargs)
         return None
@@ -673,7 +705,7 @@ def _attach_h3_block_streamer(model_patcher: Any, dm: Any, *, keep_gpu_blocks: i
         model_patcher.unpatch_model = _streamed_unpatch
     if callable(orig_detach):
         model_patcher.detach = _streamed_detach
-    weakref.finalize(model_patcher, _release_streamer)
+    weakref.finalize(model_patcher, _release_streamer_state, state)
 
 
 class OrbitX2VLoadH3UNET:
@@ -732,9 +764,11 @@ class OrbitX2VLoadH3UNET:
         import folder_paths  # type: ignore
 
         try:
+            from orbit_x2v.backends.runtime import get_device_runtime
             from orbit_x2v.dense.loader import load_pruned_diffusion_model
             from orbit_x2v.dense.runner import resolve_keep_gpu_blocks
             from orbit_x2v.dense.streaming import install_sequence_chunked_mlp
+            from orbit_x2v.plugins.model_registry import detect_model_family, inspect_safetensors_signature
             from orbit_x2v.uma import resolve_runtime_policy
         except ImportError as exc:
             raise RuntimeError(
@@ -753,10 +787,25 @@ class OrbitX2VLoadH3UNET:
         elif weight_dtype == "fp8_e5m2":
             model_options["dtype"] = torch.float8_e5m2
 
+        rt = get_device_runtime("auto")
+        dev_idx = rt.current_device() if rt.is_available() else 0
         override = None if runtime_paradigm == "auto" else runtime_paradigm
-        policy = resolve_runtime_policy(0, override_paradigm=override)
+        policy = resolve_runtime_policy(dev_idx, override_paradigm=override)
 
         unet_path = folder_paths.get_full_path_or_raise("diffusion_models", unet_name)
+        try:
+            if str(unet_path).endswith(".safetensors") and os.path.isfile(unet_path):
+                sig = inspect_safetensors_signature(unet_path)
+                fam, _ = detect_model_family(sig)
+                if not fam.family_id.startswith("minimax_h3"):
+                    logging.warning(
+                        "OrbitX2VLoadH3UNET detected non-H3 family '%s' for %s; proceeding generically.",
+                        fam.family_id,
+                        unet_name,
+                    )
+        except Exception:
+            pass
+
         model_patcher = load_pruned_diffusion_model(
             unet_path,
             model_options=model_options,
@@ -768,16 +817,38 @@ class OrbitX2VLoadH3UNET:
         dm = getattr(getattr(model_patcher, "model", None), "diffusion_model", None)
         n_blocks = len(getattr(dm, "blocks", [])) if dm is not None else 0
         req_keep = "auto" if int(keep_gpu_blocks) < 0 else int(keep_gpu_blocks)
-        vram_gb = (
-            torch.cuda.get_device_properties(0).total_memory / (1024.0**3)
-            if torch.cuda.is_available()
-            else 16.0
-        )
+        load_dev = getattr(model_patcher, "load_device", None)
+        vram_gb = 16.0
+        if rt.is_available() and rt.backend_name in ("cuda", "rocm"):
+            try:
+                free_b, total_b = rt.mem_get_info(load_dev if load_dev is not None else dev_idx)
+                vram_gb = min(float(total_b), float(free_b) + 0.5 * (1024.0**3)) / (1024.0**3)
+            except Exception:
+                vram_gb = (
+                    torch.cuda.get_device_properties(dev_idx).total_memory / (1024.0**3)
+                    if torch.cuda.is_available()
+                    else 16.0
+                )
+        unet_size_gib: float | None = None
+        try:
+            if os.path.isfile(unet_path):
+                unet_size_gib = os.path.getsize(unet_path) / (1024.0**3)
+        except OSError:
+            unet_size_gib = None
+        if unet_size_gib is None and hasattr(model_patcher, "model_size"):
+            try:
+                sz_b = int(model_patcher.model_size())
+                if sz_b > 0:
+                    unet_size_gib = sz_b / (1024.0**3)
+            except Exception:
+                pass
         resolved_keep = resolve_keep_gpu_blocks(
             vram_gb,
             n_blocks,
             req_keep,
             runtime_paradigm=policy.paradigm,
+            unet_size_gib=unet_size_gib,
+            chunked_mlp=(int(mlp_chunk_size) > 0),
         )
         will_stream = bool(dm is not None and n_blocks > 0 and policy.offload and resolved_keep < n_blocks)
         if will_stream:
@@ -792,14 +863,9 @@ class OrbitX2VLoadH3UNET:
             install_dense_sage_fp8(model_patcher)
 
         if float(step_cache_thresh) > 0.0:
-            if will_stream:
-                logging.warning(
-                    "OrbitX2VLoadH3UNET skipped DenseStepCache because 2-slot FixedSlotBlockStreamer is active."
-                )
-            else:
-                from orbit_x2v.dense.step_cache import install_dense_step_cache
+            from orbit_x2v.dense.step_cache import install_dense_step_cache
 
-                install_dense_step_cache(model_patcher, thresh=float(step_cache_thresh))
+            install_dense_step_cache(model_patcher, thresh=float(step_cache_thresh))
 
         return (model_patcher,)
 

@@ -330,3 +330,76 @@ def test_load_h3_unet_node_mocked_cpu(monkeypatch) -> None:
     assert res_uma.is_dynamic() is True
     res_uma.load()
     assert streamer_events == [("orig_load",)]
+
+
+def test_streamer_finalize_no_strong_ref_leak_and_probe_gpu_index(monkeypatch) -> None:
+    import gc
+    import weakref
+    import types
+    import torch
+    import orbit_x2v.dense.streaming as dense_streaming
+    from nodes import OrbitX2VHardwareProbe, OrbitX2VLoadH3UNET, _attach_h3_block_streamer
+
+    closed_flags: list[bool] = []
+
+    class _LeakCheckStreamer:
+        is_cuda = False
+
+        def __init__(self, dm, keep_gpu_blocks=24, device=None):
+            self.dm = dm
+
+        def close(self):
+            closed_flags.append(True)
+
+    monkeypatch.setattr(dense_streaming, "FixedSlotBlockStreamer", _LeakCheckStreamer)
+
+    class _MP:
+        def __init__(self):
+            self.model = types.SimpleNamespace(diffusion_model=types.SimpleNamespace(blocks=[object() for _ in range(4)]))
+            self.offload_device = torch.device("cpu")
+            self.load_device = torch.device("cpu")
+
+        def model_size(self):
+            return 1000
+
+        def is_dynamic(self):
+            return True
+
+    mp = _MP()
+    mp_wref = weakref.ref(mp)
+    _attach_h3_block_streamer(mp, mp.model.diffusion_model, keep_gpu_blocks=1)
+    mp.load()
+    assert mp._orbit_streamer_state["streamer"] is not None
+    del mp
+    gc.collect()
+    assert mp_wref() is None, "weakref.finalize closure leaked strong reference to model_patcher!"
+    assert closed_flags == [True]
+
+    # Verify OrbitX2VHardwareProbe passes requested gpu_index to probe_hardware
+    seen_indices: list[object] = []
+    import orbit_x2v.plugins as plugins_mod
+
+    monkeypatch.setattr(
+        plugins_mod,
+        "probe_hardware",
+        lambda *, preferred_backend=None, measure_bandwidth=False, device_indices=None: (
+            seen_indices.append(device_indices)
+            or types.SimpleNamespace(to_dict=lambda: {"backend": "cpu"}, devices=(), topology_kind="cpu_only", heterogeneity_reason="")
+        ),
+    )
+    OrbitX2VHardwareProbe().probe(gpu_index=2)
+    assert seen_indices == [[2]]
+
+    # Verify OrbitX2VLoadH3UNET allows DenseStepCache stacking with FixedSlotBlockStreamer
+    import orbit_x2v.dense.loader as dense_loader
+    import orbit_x2v.dense.step_cache as dense_step_cache
+
+    fake_folder_paths = types.ModuleType("folder_paths")
+    fake_folder_paths.get_filename_list = lambda _kind: ["m.safetensors"]
+    fake_folder_paths.get_full_path_or_raise = lambda _kind, name: f"/mock/{name}"
+    monkeypatch.setitem(sys.modules, "folder_paths", fake_folder_paths)
+    monkeypatch.setattr(dense_loader, "load_pruned_diffusion_model", lambda *a, **kw: _MP())
+    step_cache_calls: list[float] = []
+    monkeypatch.setattr(dense_step_cache, "install_dense_step_cache", lambda mp_arg, thresh=0.08: step_cache_calls.append(thresh))
+    OrbitX2VLoadH3UNET().load_unet("m.safetensors", runtime_paradigm="discrete_offload", keep_gpu_blocks=1, step_cache_thresh=0.05)
+    assert step_cache_calls == [0.05]
