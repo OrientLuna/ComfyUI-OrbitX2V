@@ -791,6 +791,34 @@ def _attach_h3_block_streamer(
         state["patched_owner_ref"] = None
         state["patched_unpatch"] = None
 
+    def _reapply_object_patches(mp_obj: Any) -> None:
+        """Re-apply incoming object_patches after unpatching a sibling clone that shared object_patches_backup."""
+        if mp_obj is None:
+            return
+        obj_patches = getattr(mp_obj, "object_patches", None)
+        model_obj = getattr(mp_obj, "model", None)
+        if not obj_patches or model_obj is None:
+            return
+        try:
+            import comfy.utils  # type: ignore
+
+            set_attr_fn = comfy.utils.set_attr
+        except Exception:
+            def set_attr_fn(obj: Any, attr: str, new_value: Any) -> Any:
+                parts = attr.split(".")
+                cur = obj
+                for part in parts[:-1]:
+                    cur = getattr(cur, part)
+                prev = getattr(cur, parts[-1], None)
+                setattr(cur, parts[-1], new_value)
+                return prev
+
+        backup = getattr(mp_obj, "object_patches_backup", None)
+        for k, val in obj_patches.items():
+            old = set_attr_fn(model_obj, k, val)
+            if isinstance(backup, dict) and k not in backup:
+                backup[k] = old
+
     def _streamed_load(device_to=None, *args, **kwargs):
         mp_cur = mp_ref()
         m_cur = getattr(mp_cur, "model", None) if mp_cur is not None else None
@@ -803,6 +831,7 @@ def _attach_h3_block_streamer(
                 state["active_owner_ref"] = None
                 state["loaded_owner_refs"] = []
                 _unpatch_previous_cpu_patches(fallback_owner=mp_cur)
+                _reapply_object_patches(mp_cur)
 
         if state["streamer"] is None:
             dev = device_to if device_to is not None else state.get("default_device")
@@ -838,6 +867,7 @@ def _attach_h3_block_streamer(
                 if needs_patch:
                     if state.get("patched_uuid") is not None and state.get("patched_uuid") != cur_uuid:
                         _unpatch_previous_cpu_patches(fallback_owner=mp_cur)
+                        _reapply_object_patches(mp_cur)
                     cpu_dev = state.get("offload_device", torch.device("cpu"))
                     patch_dev = dev if use_gpu_patch else cpu_dev
                     oom_exc_cls = getattr(torch, "OutOfMemoryError", None)
@@ -900,7 +930,19 @@ def _attach_h3_block_streamer(
                 if did_apply_patches:
                     state["patched_uuid"] = cur_uuid
             except Exception:
-                if use_gpu_patch:
+                offload_dev = state.get("offload_device", torch.device("cpu"))
+                if dev is not None and getattr(dev, "type", None) == "cuda":
+                    if dm_cur is not None:
+                        try:
+                            from orbit_x2v.dense.streaming import _move_module_to_device
+
+                            _move_module_to_device(dm_cur, offload_dev)
+                        except Exception:
+                            pass
+                    if m_cur is not None:
+                        m_cur.device = offload_dev
+                        m_cur.model_loaded_weight_memory = 0
+                        m_cur.model_offload_buffer_memory = 0
                     try:
                         torch.cuda.empty_cache()
                     except Exception:

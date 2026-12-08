@@ -1042,3 +1042,148 @@ def test_streamer_init_failure_rolls_back_lora_and_retry_patches_once(monkeypatc
     assert mp._orbit_streamer_state["streamer"] is not None
     assert mp._orbit_streamer_state["patched_uuid"] == "flaky_u1"
     assert torch.allclose(mp.model.diffusion_model.blocks[0].weight.data, torch.ones((2, 2)))
+
+
+def test_lora_clone_handoff_preserves_incoming_object_patches(monkeypatch) -> None:
+    """Round-5 P1 regression: switching LoRA clones sharing object_patches_backup must keep incoming object_patches."""
+    import orbit_x2v.dense.streaming as dense_streaming
+    from nodes import _attach_h3_block_streamer
+
+    class _NoopStreamer:
+        def __init__(self, dm, keep_gpu_blocks=1, device=None):
+            self.device = device
+            self.is_cuda = False
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(dense_streaming, "FixedSlotBlockStreamer", _NoopStreamer)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+
+    b0 = torch.nn.Module()
+    b0.register_parameter("weight", torch.nn.Parameter(torch.zeros((2, 2)), requires_grad=False))
+    shared_model = types.SimpleNamespace(
+        diffusion_model=types.SimpleNamespace(blocks=torch.nn.ModuleList([b0])),
+        model_sampling="base_12_0",
+        device=torch.device("cpu"),
+        model_loaded_weight_memory=0,
+        model_offload_buffer_memory=0,
+    )
+    shared_backup: dict = {}
+    shared_obj_backup: dict = {}
+
+    class _CloneMP:
+        def __init__(self, uuid_val: str, object_patches: dict):
+            self.model = shared_model
+            self.offload_device = torch.device("cpu")
+            self.load_device = torch.device("cpu")
+            self.patches = {"blocks.0.weight": ("lora", 1.0)}
+            self.patches_uuid = uuid_val
+            self.backup = shared_backup
+            self.object_patches = object_patches
+            self.object_patches_backup = shared_obj_backup
+
+        def model_size(self):
+            return 1000
+
+        def patch_model_objects_only(self):
+            for k, v in self.object_patches.items():
+                old = getattr(self.model, k)
+                setattr(self.model, k, v)
+                if k not in self.object_patches_backup:
+                    self.object_patches_backup[k] = old
+
+        def patch_weight_to_device(self, key, device_to=None):
+            b = self.model.diffusion_model.blocks[0]
+            if key not in self.backup:
+                self.backup[key] = types.SimpleNamespace(weight=b.weight.data.clone())
+            b.register_parameter("weight", torch.nn.Parameter(b.weight.data + 1.0, requires_grad=False))
+
+        def restore_loaded_backups(self):
+            for k in list(self.backup.keys()):
+                bk = self.backup.pop(k)
+                self.model.diffusion_model.blocks[0].register_parameter(
+                    "weight", torch.nn.Parameter(bk.weight, requires_grad=False)
+                )
+
+        def unpatch_model(self, device_to=None, unpatch_weights=True):
+            for k in list(self.object_patches_backup.keys()):
+                setattr(self.model, k, self.object_patches_backup[k])
+            self.object_patches_backup.clear()
+
+        def clone(self, uuid_val: str, object_patches: dict):
+            return _CloneMP(uuid_val, object_patches)
+
+    c1 = _CloneMP("lora_u1", {"model_sampling": "video_12_0"})
+    _attach_h3_block_streamer(c1, shared_model.diffusion_model, keep_gpu_blocks=1)
+    c1.patch_model_objects_only()
+    c1.load()
+    assert shared_model.model_sampling == "video_12_0"
+
+    c2 = c1.clone("lora_u2", {"model_sampling": "ph3_1_0"})
+    # Simulate ModelPatcherDynamic.partially_load order: installs incoming object_patches BEFORE load()!
+    c2.patch_model_objects_only()
+    c2.load()
+    assert shared_model.model_sampling == "ph3_1_0"
+    assert shared_obj_backup.get("model_sampling") == "base_12_0"
+
+
+def test_streamer_init_oom_moves_partial_cuda_modules_back_to_cpu(monkeypatch) -> None:
+    """Round-5 P2 regression: OOM after partial CUDA moves in FixedSlotBlockStreamer.__init__ must move modules back to CPU."""
+    import pytest
+    import orbit_x2v.dense.streaming as dense_streaming
+    from nodes import _attach_h3_block_streamer
+
+    class _FakeCudaTensor(torch.Tensor):
+        @staticmethod
+        def __new__(cls, data: torch.Tensor):
+            return torch.Tensor._make_subclass(cls, data)
+
+        @property
+        def device(self):
+            return torch.device("cuda", 0)
+
+        def to(self, *args, **kwargs):
+            target = kwargs.get("device", args[0] if args else None)
+            if target is not None and torch.device(target).type == "cpu":
+                return self.as_subclass(torch.Tensor).clone()
+            return self
+
+    class _PartialMoveOOMStreamer:
+        def __init__(self, dm, keep_gpu_blocks=1, device=None):
+            b0 = dm.blocks[0]
+            b0.register_parameter("weight", torch.nn.Parameter(_FakeCudaTensor(b0.weight.data.clone()), requires_grad=False))
+            raise RuntimeError("CUDA out of memory allocating 2 slots")
+
+    monkeypatch.setattr(dense_streaming, "FixedSlotBlockStreamer", _PartialMoveOOMStreamer)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+
+    b0 = torch.nn.Module()
+    b0.register_parameter("weight", torch.nn.Parameter(torch.zeros((2, 2)), requires_grad=False))
+    dm = torch.nn.Module()
+    dm.blocks = torch.nn.ModuleList([b0])
+
+    class _MP:
+        def __init__(self):
+            self.model = types.SimpleNamespace(
+                diffusion_model=dm,
+                device=torch.device("cpu"),
+                model_loaded_weight_memory=999,
+                model_offload_buffer_memory=111,
+            )
+            self.offload_device = torch.device("cpu")
+            self.load_device = torch.device("cuda", 0)
+            self.patches = {}
+            self.patches_uuid = None
+
+        def model_size(self):
+            return 1000
+
+    mp = _MP()
+    _attach_h3_block_streamer(mp, dm, keep_gpu_blocks=1)
+    with pytest.raises(RuntimeError, match="2 slots"):
+        mp.load(device_to=torch.device("cuda", 0))
+    assert b0.weight.device == torch.device("cpu")
+    assert mp.model.model_loaded_weight_memory == 0
