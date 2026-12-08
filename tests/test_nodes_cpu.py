@@ -65,6 +65,8 @@ def test_node_mappings_and_hf_mirror_schema() -> None:
 
 
 def test_resolve_model_root_local_skips_network(tmp_path: Path, monkeypatch) -> None:
+    import pytest
+
     nodes_mod = sys.modules[OrbitX2VLingBotLoader.__module__]
     monkeypatch.delenv("HF_ENDPOINT", raising=False)
     res = nodes_mod._apply_hf_mirror("https://hf-mirror.com (China Mirror)")
@@ -73,6 +75,12 @@ def test_resolve_model_root_local_skips_network(tmp_path: Path, monkeypatch) -> 
 
     local_dir = tmp_path / "local_model"
     local_dir.mkdir()
+    monkeypatch.delenv("ORBIT_X2V_TRUSTED_MODEL_ROOTS", raising=False)
+    monkeypatch.delenv("ORBIT_X2V_ALLOW_UNTRUSTED_CUSTOM_CODE", raising=False)
+    with pytest.raises(PermissionError, match="Untrusted"):
+        nodes_mod._resolve_model_root(str(local_dir), "auto (follow env)")
+
+    monkeypatch.setenv("ORBIT_X2V_TRUSTED_MODEL_ROOTS", str(tmp_path))
     assert nodes_mod._resolve_model_root(str(local_dir), "auto (follow env)") == local_dir.resolve()
 
 
@@ -2233,11 +2241,12 @@ def test_real_comfyui_integration_lifecycle() -> None:
     except ImportError:
         pass
 
-    # 9. P1 #3 (Round-15): copy.deepcopy(model) override does NOT inherit source streamer state or corrupt source memory accounting
+    # 9. P1 #1/#3 (Round-15/16): copy.deepcopy(model) override does NOT inherit streamer state, corrupt memory, or use broken slot bindings
     dm_dc_src = _DM()
     dc_src = comfy_mp.ModelPatcher(_BaseModelWrap(dm_dc_src), cpu, cpu, size=1000)
     _attach_h3_block_streamer(dc_src, dm_dc_src, keep_gpu_blocks=1)
     dc_src.load(cpu)
+    assert torch.allclose(dm_dc_src._run_blocks(x.clone(), None, None, layout, {}), torch.full((2, 2), 6.0))
     expected_mem = dc_src.model.model_loaded_weight_memory
     assert expected_mem > 0
 
@@ -2245,10 +2254,41 @@ def test_real_comfyui_integration_lifecycle() -> None:
     dc_cln = dc_src.clone(model_override=(copied_model, ({}, {}, {}, set())))
     assert dc_cln._orbit_streamer_state is not dc_src._orbit_streamer_state
     dc_cln.load(cpu)
+    # Zero unused slot arena on dc_cln to detect any broken copied bindings
+    cln_streamer = dc_cln._orbit_streamer_state["streamer"]
+    for arena in getattr(cln_streamer, "slot_arenas", ()):
+        arena.zero_()
+    assert torch.allclose(dc_cln.model.diffusion_model._run_blocks(x.clone(), None, None, layout, {}), torch.full((2, 2), 6.0))
     dc_cln.detach(unpatch_all=True)
     assert dc_src.model.model_loaded_weight_memory == expected_mem
     assert dc_src._orbit_streamer_state["streamer"] is not None
+    assert torch.allclose(dm_dc_src._run_blocks(x.clone(), None, None, layout, {}), torch.full((2, 2), 6.0))
     dc_src.detach(unpatch_all=True)
+
+    # 10. P1 #2 (Round-16): Per-key backup ownership ignores independently supplied weights in mixed overrides
+    dm_mix = _DM(3.0)
+    mix_src = comfy_mp.ModelPatcher(_BaseModelWrap(dm_mix), cpu, cpu, size=1000)
+    _attach_h3_block_streamer(mix_src, dm_mix, keep_gpu_blocks=1)
+    with torch.no_grad():
+        dm_mix.blocks[0].weight.fill_(5.0)
+        dm_mix.blocks[1].weight.fill_(7.0)
+    k0 = "diffusion_model.blocks.0.weight"
+    mix_src.hook_backup[k0] = (torch.full((2, 2), 2.0), cpu)
+    mix_src.hook_backup[key] = (torch.full((2, 2), 3.0), cpu)
+    hg_mix = comfy_hooks.HookGroup()
+    mix_src.current_hooks = hg_mix
+
+    # Override has blocks.0=5.0 (copied from hooked source) & blocks.1=11.0 (independently supplied!)
+    ov_dm = _DM(11.0)
+    with torch.no_grad():
+        ov_dm.blocks[0].weight.fill_(5.0)
+    mix_ov = comfy_mp.ModelPatcher(_BaseModelWrap(ov_dm), cpu, cpu, size=1000).get_clone_model_override()
+    mix_cln = mix_src.clone(model_override=mix_ov)
+    assert k0 in mix_cln.hook_backup
+    assert key not in mix_cln.hook_backup
+    mix_cln.apply_hooks(None)
+    assert torch.allclose(ov_dm.blocks[0].weight, torch.full((2, 2), 2.0))
+    assert torch.allclose(ov_dm.blocks[1].weight, torch.full((2, 2), 11.0))
 
 
 def test_lingbot_sampler_reopens_closed_handle_after_release_after(monkeypatch) -> None:
@@ -2565,12 +2605,12 @@ def test_round13_resident_sibling_deep_clone_partially_load_and_cyclic_gc() -> N
 
 
 def test_lingbot_sampler_mp4_path_containment_and_hf_mirror_endpoint(monkeypatch, tmp_path: Path) -> None:
-    """Round-15 P1 #4 & P2 #1 regressions: MP4 export blocks traversal outside out_dir & HF mirror passes explicit endpoint."""
+    """Round-15/16 P0/P1/P2 regressions: trust gate, HF endpoint, MP4 containment, and release_after cleanup on error."""
     import nodes as nodes_mod
     import orbit_x2v.scheduler as sched_mod
     import pytest
 
-    # P2 #1: explicit endpoint forwarded to snapshot_download when huggingface_hub is already imported
+    # P0 #1 + P2 #1: untrusted repo rejected; admin-trusted repo forwards explicit endpoint to snapshot_download
     dl_calls: list[tuple[str, dict]] = []
 
     def _fake_snapshot_download(repo_id: str, endpoint: str | None = None, **_kw):
@@ -2580,11 +2620,18 @@ def test_lingbot_sampler_mp4_path_containment_and_hf_mirror_endpoint(monkeypatch
     hf_mod = types.ModuleType("huggingface_hub")
     hf_mod.snapshot_download = _fake_snapshot_download
     monkeypatch.setitem(sys.modules, "huggingface_hub", hf_mod)
+    monkeypatch.delenv("ORBIT_X2V_ALLOW_UNTRUSTED_CUSTOM_CODE", raising=False)
+    monkeypatch.delenv("ORBIT_X2V_TRUSTED_MODEL_ROOTS", raising=False)
+
+    with pytest.raises(PermissionError, match="Untrusted"):
+        nodes_mod._resolve_model_root("attacker/evil-repo", hf_mirror="https://hf-mirror.com (China Mirror)")
+
+    monkeypatch.setenv("ORBIT_X2V_TRUSTED_MODEL_ROOTS", "org/nonexistent-repo")
     resolved = nodes_mod._resolve_model_root("org/nonexistent-repo", hf_mirror="https://hf-mirror.com (China Mirror)")
     assert resolved == tmp_path
     assert dl_calls == [("org/nonexistent-repo", {"endpoint": "https://hf-mirror.com"})]
 
-    # P1 #4: MP4 export containment
+    # P1 #4 & P2 #1: MP4 export containment + release_after=True still closes handle even when export/prefix raises
     out_dir = tmp_path / "comfy_out"
     out_dir.mkdir()
     monkeypatch.setattr(nodes_mod, "_get_comfy_output_dir", lambda: out_dir)
@@ -2606,9 +2653,13 @@ def test_lingbot_sampler_mp4_path_containment_and_hf_mirror_endpoint(monkeypatch
             return torch.zeros((1, 5, 16, 16, 3))
 
     class _FakeAdapter:
-        _closed = False
-        engine = types.SimpleNamespace(stats={})
-        step_cache = types.SimpleNamespace(stats={})
+        def __init__(self) -> None:
+            self._closed = False
+            self.engine = types.SimpleNamespace(stats={})
+            self.step_cache = types.SimpleNamespace(stats={})
+
+        def close(self) -> None:
+            self._closed = True
 
     class _FakeRunner:
         def __init__(self, _sched) -> None:
@@ -2618,19 +2669,104 @@ def test_lingbot_sampler_mp4_path_containment_and_hf_mirror_endpoint(monkeypatch
             return latents, {"steps": 1}
 
     monkeypatch.setattr(sched_mod, "MoEDenoiseRunner", _FakeRunner)
-    handle = nodes_mod.OrbitLingBotHandle(
+    sampler = nodes_mod.OrbitX2VLingBotSampler()
+
+    for bad_prefix in ("/tmp/evil", "../escape", "sub/../../outside"):
+        bad_handle = nodes_mod.OrbitLingBotHandle(
+            stage_pipe=_FakeStagePipe(),
+            adapter=_FakeAdapter(),
+            scheduler=object(),
+            model_root=str(tmp_path),
+        )
+        with pytest.raises(ValueError, match="output_filename_prefix"):
+            sampler.generate(bad_handle, "t", "", 256, 256, 5, 4, 3.0, 3.0, 1, False, True, bad_prefix, 24, True)
+        assert bad_handle.closed is True
+
+    # Export failure after denoising still closes handle when release_after=True
+    fail_handle = nodes_mod.OrbitLingBotHandle(
         stage_pipe=_FakeStagePipe(),
         adapter=_FakeAdapter(),
         scheduler=object(),
         model_root=str(tmp_path),
     )
-    sampler = nodes_mod.OrbitX2VLingBotSampler()
+    monkeypatch.setattr(diff_utils, "export_to_video", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("disk full")))
+    with pytest.raises(RuntimeError, match="disk full"):
+        sampler.generate(fail_handle, "t", "", 256, 256, 5, 4, 3.0, 3.0, 2, False, True, "shot", 24, True)
+    assert fail_handle.closed is True
 
-    for bad_prefix in ("/tmp/evil", "../escape", "sub/../../outside"):
-        with pytest.raises(ValueError, match="output_filename_prefix"):
-            sampler.generate(handle, "t", "", 256, 256, 5, 4, 3.0, 3.0, 1, False, True, bad_prefix, 24, False)
-
-    # Relative nested prefix inside out_dir is permitted and creates parent subfolder cleanly
-    _imgs, mp4_path, _ = sampler.generate(handle, "t", "", 256, 256, 5, 4, 3.0, 3.0, 7, False, True, "nested/shot", 24, False)
+    # Valid relative prefix works cleanly
+    monkeypatch.setattr(diff_utils, "export_to_video", lambda _frames, path_str, fps=24: exported.append(path_str))
+    ok_handle = nodes_mod.OrbitLingBotHandle(
+        stage_pipe=_FakeStagePipe(),
+        adapter=_FakeAdapter(),
+        scheduler=object(),
+        model_root=str(tmp_path),
+    )
+    _imgs, mp4_path, _ = sampler.generate(ok_handle, "t", "", 256, 256, 5, 4, 3.0, 3.0, 7, False, True, "nested/shot", 24, False)
     assert Path(mp4_path).resolve().is_relative_to(out_dir.resolve())
     assert exported == [mp4_path]
+
+
+def test_lingbot_loader_trust_policy_and_runtime_module_eviction(monkeypatch, tmp_path: Path) -> None:
+    """Round-16 P0 #1 & P2 #2 regressions: block untrusted local/repo roots and evict stale runtime modules on switch."""
+    import nodes as nodes_mod
+    import pytest
+
+    monkeypatch.delenv("ORBIT_X2V_ALLOW_UNTRUSTED_CUSTOM_CODE", raising=False)
+    monkeypatch.delenv("ORBIT_X2V_TRUSTED_MODEL_ROOTS", raising=False)
+
+    evil_dir = tmp_path / "untrusted_lingbot"
+    evil_dir.mkdir()
+    (evil_dir / "lingbot_sdnq_runtime.py").write_text("MARKER = 'evil'\n", encoding="utf-8")
+
+    loader = nodes_mod.OrbitX2VLingBotLoader()
+    # 1. Untrusted local directory blocked before adding sys.path or importing
+    with pytest.raises(PermissionError, match="Untrusted local LingBot"):
+        loader.load_pipeline(str(evil_dir), "auto (follow env)", 16.0, "fast", 0.0, "auto", "fused_w4a16", True, True, True, 0)
+    assert str(evil_dir.resolve()) not in sys.path
+
+    # 2. Directory under ComfyUI registered folder_paths.models_dir is allowed cleanly
+    models_root = tmp_path / "comfy_models"
+    dir_a = models_root / "lingbot_a"
+    dir_b = models_root / "lingbot_b"
+    for d, marker in ((dir_a, "ROOT_A"), (dir_b, "ROOT_B")):
+        d.mkdir(parents=True)
+        (d / "lingbot_sdnq_runtime.py").write_text(f"ROOT_MARKER = {marker!r}\n", encoding="utf-8")
+        pkg = d / "lingbot_video"
+        pkg.mkdir()
+        (pkg / "__init__.py").write_text("", encoding="utf-8")
+        (pkg / "pipeline_lingbot_video.py").write_text(f"PIPE_MARKER = {marker!r}\n", encoding="utf-8")
+
+    monkeypatch.setitem(
+        sys.modules,
+        "folder_paths",
+        types.SimpleNamespace(models_dir=str(models_root), get_folder_paths=lambda _cat: []),
+    )
+    nodes_mod._assert_trusted_model_root(str(dir_a))
+    nodes_mod._assert_trusted_model_root(str(dir_b))
+
+    # 3. Switching code roots evicts old lingbot_sdnq_runtime & lingbot_video modules cleanly
+    prev_sys_path = list(sys.path)
+    prev_active = nodes_mod._ACTIVE_LINGBOT_CODE_ROOT
+    try:
+        nodes_mod._activate_lingbot_code_root(dir_a)
+        import lingbot_sdnq_runtime as rt1  # type: ignore
+        import lingbot_video.pipeline_lingbot_video as plv1  # type: ignore
+
+        assert rt1.ROOT_MARKER == "ROOT_A"
+        assert plv1.PIPE_MARKER == "ROOT_A"
+
+        nodes_mod._activate_lingbot_code_root(dir_b)
+        assert str(dir_a.resolve()) not in sys.path
+        assert sys.path[0] == str(dir_b.resolve())
+        import lingbot_sdnq_runtime as rt2  # type: ignore
+        import lingbot_video.pipeline_lingbot_video as plv2  # type: ignore
+
+        assert rt2.ROOT_MARKER == "ROOT_B"
+        assert plv2.PIPE_MARKER == "ROOT_B"
+    finally:
+        for mod_name in list(sys.modules.keys()):
+            if mod_name == "lingbot_sdnq_runtime" or mod_name == "lingbot_video" or mod_name.startswith("lingbot_video."):
+                sys.modules.pop(mod_name, None)
+        sys.path[:] = prev_sys_path
+        nodes_mod._ACTIVE_LINGBOT_CODE_ROOT = prev_active

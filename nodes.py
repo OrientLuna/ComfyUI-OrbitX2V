@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import gc
+import importlib
 import inspect
 import json
 import logging
@@ -38,13 +39,103 @@ def _apply_hf_mirror(hf_mirror: str) -> str | None:
     return os.environ.get("HF_ENDPOINT")
 
 
-def _resolve_model_root(model_ref: str, hf_mirror: str = "auto (follow env)") -> Path:
+_DEFAULT_TRUSTED_LINGBOT_REPOS = frozenset(
+    {
+        "WaveCut/LingBot-Video-MoE-30B-A3B-SDNQ-uint4-static",
+    }
+)
+_ACTIVE_LINGBOT_CODE_ROOT: str | None = None
+
+
+def _get_admin_trusted_roots() -> tuple[list[Path], set[str], bool]:
+    """Return administrator-trusted local model directories, HuggingFace repo allowlist, and override flag."""
+    allow_untrusted = os.environ.get("ORBIT_X2V_ALLOW_UNTRUSTED_CUSTOM_CODE", "").strip() == "1"
+    trusted_dirs: list[Path] = []
+    trusted_repos: set[str] = set(_DEFAULT_TRUSTED_LINGBOT_REPOS)
+
+    try:
+        import folder_paths  # type: ignore
+
+        models_dir = getattr(folder_paths, "models_dir", None)
+        if models_dir:
+            trusted_dirs.append(Path(models_dir).expanduser().resolve())
+        get_fp = getattr(folder_paths, "get_folder_paths", None)
+        if callable(get_fp):
+            for cat in ("diffusion_models", "checkpoints", "unet"):
+                try:
+                    for folder in get_fp(cat) or ():
+                        if folder:
+                            trusted_dirs.append(Path(folder).expanduser().resolve())
+                except Exception:
+                    pass
+    except ImportError:
+        pass
+
+    env_roots = os.environ.get("ORBIT_X2V_TRUSTED_MODEL_ROOTS", "")
+    for raw_item in env_roots.split(os.pathsep):
+        token = raw_item.strip()
+        if not token:
+            continue
+        tok_path = Path(token).expanduser()
+        if tok_path.exists() or token.startswith(("/", "./", "../", "~")):
+            trusted_dirs.append(tok_path.resolve())
+        else:
+            trusted_repos.add(token)
+
+    return trusted_dirs, trusted_repos, allow_untrusted
+
+
+def _assert_trusted_model_root(model_ref: str) -> None:
+    """Block workflow-controlled untrusted code execution unless admin-trusted."""
     ref = (model_ref or "").strip()
     if not ref:
         raise ValueError(
             "model_root is empty / 模型路径为空。请填写本地模型目录路径，或填写 HuggingFace 仓库 ID "
             "(WaveCut/LingBot-Video-MoE-30B-A3B-SDNQ-uint4-static)。"
         )
+    trusted_dirs, trusted_repos, allow_untrusted = _get_admin_trusted_roots()
+    if allow_untrusted:
+        return
+
+    p = Path(ref).expanduser()
+    if p.exists():
+        resolved = p.resolve()
+        if any(resolved == td or resolved.is_relative_to(td) for td in trusted_dirs):
+            return
+        raise PermissionError(
+            f"Untrusted local LingBot model_root blocked (executes model Python code): {resolved}\n"
+            "请将模型置于管理员配置的 ComfyUI models/ 目录下，或在服务端环境变量 ORBIT_X2V_TRUSTED_MODEL_ROOTS 中显式授权。"
+        )
+
+    if ref in trusted_repos and ".." not in ref and not ref.startswith(("/", "~", "./", "../")):
+        return
+    raise PermissionError(
+        f"Untrusted LingBot model_root blocked (remote/custom code): {ref!r}\n"
+        "仅允许官方白名单仓库、ComfyUI models/ 目录，或服务端 ORBIT_X2V_TRUSTED_MODEL_ROOTS 显式授权路径。"
+    )
+
+
+def _activate_lingbot_code_root(resolved_root: Path) -> None:
+    """Switch active LingBot Python runtime cleanly and evict cached modules from any prior root."""
+    global _ACTIVE_LINGBOT_CODE_ROOT
+    root_str = str(resolved_root.resolve())
+    prev_root = _ACTIVE_LINGBOT_CODE_ROOT
+    if prev_root is not None and prev_root != root_str:
+        while prev_root in sys.path:
+            sys.path.remove(prev_root)
+        for mod_name in list(sys.modules.keys()):
+            if mod_name == "lingbot_sdnq_runtime" or mod_name == "lingbot_video" or mod_name.startswith("lingbot_video."):
+                sys.modules.pop(mod_name, None)
+        importlib.invalidate_caches()
+    while root_str in sys.path:
+        sys.path.remove(root_str)
+    sys.path.insert(0, root_str)
+    _ACTIVE_LINGBOT_CODE_ROOT = root_str
+
+
+def _resolve_model_root(model_ref: str, hf_mirror: str = "auto (follow env)") -> Path:
+    ref = (model_ref or "").strip()
+    _assert_trusted_model_root(ref)
     p = Path(ref).expanduser()
     if p.exists():
         # Local path found on disk: bypass network completely (best for offline/pre-downloaded weights).
@@ -248,8 +339,7 @@ class OrbitX2VLingBotLoader:
         eff_vae_tiling = bool(policy.tiled_vae) if policy.is_unified_memory else bool(vae_tiling)
 
         resolved_root = _resolve_model_root(model_root, hf_mirror=hf_mirror)
-        if str(resolved_root) not in sys.path:
-            sys.path.insert(0, str(resolved_root))
+        _activate_lingbot_code_root(resolved_root)
 
         try:
             import lingbot_sdnq_runtime
@@ -418,84 +508,93 @@ class OrbitX2VLingBotSampler:
             except Exception:
                 neg = ""
 
-        orbit_pipe = _ensure_open_lingbot_handle(orbit_pipe)
-        dev = orbit_pipe.stage_pipe.device
-        t0 = time.perf_counter()
-        if torch.cuda.is_available() and dev.type == "cuda":
-            torch.cuda.reset_peak_memory_stats(dev)
-
-        p_emb, p_mask, n_emb, n_mask = orbit_pipe.stage_pipe.encode_prompts(
-            prompt, neg, keep_text_encoder_on_cpu=True
-        )
-        latent_t = (int(num_frames) - 1) // 4 + 1
-        gen = torch.Generator(device=dev.type).manual_seed(int(seed))
-        latents = torch.randn(
-            (1, 16, latent_t, int(height) // 8, int(width) // 8),
-            generator=gen,
-            device=dev,
-            dtype=torch.float32,
-        )
-
-        runner = MoEDenoiseRunner(orbit_pipe.scheduler)
-        latents, step_counts = runner.run(
-            moe_adapter=orbit_pipe.adapter,
-            latents=latents,
-            prompt_embeds=p_emb,
-            prompt_mask=p_mask,
-            neg_embeds=n_emb,
-            neg_mask=n_mask,
-            num_inference_steps=int(steps),
-            guidance_scale=float(guidance_scale),
-            shift=float(shift),
-            generator=gen,
-            batch_cfg=bool(batch_cfg),
-            device=dev,
-        )
-        frames = orbit_pipe.stage_pipe.decode_latents(latents, offload_vae_after=True)
-        if torch.cuda.is_available() and dev.type == "cuda":
-            torch.cuda.synchronize(dev)
-        gen_s = time.perf_counter() - t0
-
-        images = _frames_to_comfy_image(frames)
-
-        mp4_path_str = ""
+        mp4_file: Path | None = None
         if save_mp4:
-            from diffusers.utils import export_to_video
-
             out_dir = _get_comfy_output_dir().resolve()
             raw_prefix = str(output_filename_prefix or "").strip() or "orbit_x2v"
             if Path(raw_prefix).is_absolute():
+                if release_after:
+                    _clear_cached_handles()
+                    orbit_pipe.close()
                 raise ValueError(f"output_filename_prefix must be relative to output dir, got: {raw_prefix!r}")
             mp4_file = (out_dir / f"{raw_prefix}_{int(seed)}_{int(num_frames)}f.mp4").resolve()
             if not mp4_file.is_relative_to(out_dir):
+                if release_after:
+                    _clear_cached_handles()
+                    orbit_pipe.close()
                 raise ValueError(f"output_filename_prefix escapes output dir: {raw_prefix!r}")
-            mp4_file.parent.mkdir(parents=True, exist_ok=True)
-            np_frames = (images.numpy() * 255.0).round().clip(0, 255).astype(np.uint8)
-            export_to_video(list(np_frames), str(mp4_file), fps=int(fps))
-            mp4_path_str = str(mp4_file)
 
-        adapter = orbit_pipe.adapter
-        metrics = {
-            "generation_seconds": round(gen_s, 3),
-            "num_frames": int(images.shape[0]),
-            "width": int(images.shape[2]),
-            "height": int(images.shape[1]),
-            "step_counts": step_counts,
-            "engine_stats": getattr(getattr(adapter, "engine", None), "stats", {}),
-            "step_cache_stats": getattr(getattr(adapter, "step_cache", None), "stats", {}),
-            "torch_peak_allocated_mb": (
-                round(torch.cuda.max_memory_allocated(dev) / (1024.0**2), 2)
-                if (torch.cuda.is_available() and dev.type == "cuda")
-                else 0.0
-            ),
-            "mp4_path": mp4_path_str,
-        }
+        try:
+            orbit_pipe = _ensure_open_lingbot_handle(orbit_pipe)
+            dev = orbit_pipe.stage_pipe.device
+            t0 = time.perf_counter()
+            if torch.cuda.is_available() and dev.type == "cuda":
+                torch.cuda.reset_peak_memory_stats(dev)
 
-        if release_after:
-            _clear_cached_handles()
-            orbit_pipe.close()
+            p_emb, p_mask, n_emb, n_mask = orbit_pipe.stage_pipe.encode_prompts(
+                prompt, neg, keep_text_encoder_on_cpu=True
+            )
+            latent_t = (int(num_frames) - 1) // 4 + 1
+            gen = torch.Generator(device=dev.type).manual_seed(int(seed))
+            latents = torch.randn(
+                (1, 16, latent_t, int(height) // 8, int(width) // 8),
+                generator=gen,
+                device=dev,
+                dtype=torch.float32,
+            )
 
-        return (images, mp4_path_str, json.dumps(metrics, indent=2, ensure_ascii=False))
+            runner = MoEDenoiseRunner(orbit_pipe.scheduler)
+            latents, step_counts = runner.run(
+                moe_adapter=orbit_pipe.adapter,
+                latents=latents,
+                prompt_embeds=p_emb,
+                prompt_mask=p_mask,
+                neg_embeds=n_emb,
+                neg_mask=n_mask,
+                num_inference_steps=int(steps),
+                guidance_scale=float(guidance_scale),
+                shift=float(shift),
+                generator=gen,
+                batch_cfg=bool(batch_cfg),
+                device=dev,
+            )
+            frames = orbit_pipe.stage_pipe.decode_latents(latents, offload_vae_after=True)
+            if torch.cuda.is_available() and dev.type == "cuda":
+                torch.cuda.synchronize(dev)
+            gen_s = time.perf_counter() - t0
+
+            images = _frames_to_comfy_image(frames)
+
+            mp4_path_str = ""
+            if save_mp4 and mp4_file is not None:
+                from diffusers.utils import export_to_video
+
+                mp4_file.parent.mkdir(parents=True, exist_ok=True)
+                np_frames = (images.numpy() * 255.0).round().clip(0, 255).astype(np.uint8)
+                export_to_video(list(np_frames), str(mp4_file), fps=int(fps))
+                mp4_path_str = str(mp4_file)
+
+            adapter = orbit_pipe.adapter
+            metrics = {
+                "generation_seconds": round(gen_s, 3),
+                "num_frames": int(images.shape[0]),
+                "width": int(images.shape[2]),
+                "height": int(images.shape[1]),
+                "step_counts": step_counts,
+                "engine_stats": getattr(getattr(adapter, "engine", None), "stats", {}),
+                "step_cache_stats": getattr(getattr(adapter, "step_cache", None), "stats", {}),
+                "torch_peak_allocated_mb": (
+                    round(torch.cuda.max_memory_allocated(dev) / (1024.0**2), 2)
+                    if (torch.cuda.is_available() and dev.type == "cuda")
+                    else 0.0
+                ),
+                "mp4_path": mp4_path_str,
+            }
+            return (images, mp4_path_str, json.dumps(metrics, indent=2, ensure_ascii=False))
+        finally:
+            if release_after:
+                _clear_cached_handles()
+                orbit_pipe.close()
 
 
 class OrbitX2VMagi2Planner:
@@ -814,7 +913,7 @@ def _tensor_snapshots_equal(a: Any, b: Any) -> bool:
 
 
 def _get_canonical_dm_state(dm_obj: Any) -> dict[str, Any] | None:
-    """Return dm_obj._orbit_streamer_state only if owned by dm_obj (ignoring copy.deepcopy-cloned dicts)."""
+    """Return dm_obj._orbit_streamer_state only if owned by dm_obj; unwrap stale deep-copied streamers."""
     if dm_obj is None:
         return None
     st = getattr(dm_obj, "_orbit_streamer_state", None)
@@ -824,13 +923,27 @@ def _get_canonical_dm_state(dm_obj: Any) -> dict[str, Any] | None:
             return st
         dm_obj._orbit_streamer_state = None
     existing_blk_st = getattr(dm_obj, "_orbit_block_streamer", None)
-    if existing_blk_st is not None and getattr(existing_blk_st, "dm", None) is not dm_obj:
-        dm_obj._orbit_block_streamer = None
+    if existing_blk_st is not None:
+        try:
+            existing_blk_st.restore_host_refs()
+        except Exception:
+            pass
+        orig_rb = getattr(existing_blk_st, "_orig_run_blocks", None)
+        streamed_rb = getattr(existing_blk_st, "_run_blocks_streamed", None)
+        if orig_rb is not None and streamed_rb is not None:
+            if getattr(dm_obj, "_orbit_step_cache_orig_run_blocks", None) == streamed_rb:
+                dm_obj._orbit_step_cache_orig_run_blocks = orig_rb
+            elif getattr(dm_obj, "_run_blocks", None) == streamed_rb:
+                dm_obj._run_blocks = orig_rb
+        try:
+            delattr(dm_obj, "_orbit_block_streamer")
+        except Exception:
+            dm_obj._orbit_block_streamer = None
     return None
 
 
 def _isolate_fresh_clone_hook_state(source_mp: Any, cloned_mp: Any) -> None:
-    """Isolate fresh vs copied clone hook state so unpatching it cannot mutate source or orphan copied hooks."""
+    """Resolve hook_backup ownership per key so unpatching cloned_mp never mutates source or independent override weights."""
     if source_mp is None or cloned_mp is None:
         return
     src_hb = getattr(source_mp, "hook_backup", None)
@@ -843,8 +956,15 @@ def _isolate_fresh_clone_hook_state(source_mp: Any, cloned_mp: Any) -> None:
 
     src_model = getattr(source_mp, "model", None)
     cln_model = getattr(cloned_mp, "model", None)
-    copied_hooked_weights = False
-    resolved_any = False
+    new_hb: dict[Any, Any] = {}
+
+    def _clone_hb_entry(val: Any) -> Any:
+        if isinstance(val, tuple) and len(val) >= 1:
+            first = val[0].clone() if isinstance(val[0], torch.Tensor) else val[0]
+            return (first, *val[1:])
+        if isinstance(val, torch.Tensor):
+            return val.clone()
+        return val
 
     for key, bk_entry in src_hb.items():
         parts = [p for p in str(key).split(".") if p]
@@ -866,28 +986,16 @@ def _isolate_fresh_clone_hook_state(source_mp: Any, cloned_mp: Any) -> None:
             and isinstance(cln_tensor, torch.Tensor)
             and isinstance(src_tensor, torch.Tensor)
         ):
-            resolved_any = True
             if (not _tensor_snapshots_equal(cln_tensor, bk_tensor)) and _tensor_snapshots_equal(
                 cln_tensor, src_tensor
             ):
-                copied_hooked_weights = True
-                break
+                new_hb[key] = _clone_hb_entry(bk_entry)
+        else:
+            new_hb[key] = _clone_hb_entry(bk_entry)
 
-    if copied_hooked_weights or not resolved_any:
-        new_hb: dict[Any, Any] = {}
-        for k, v in src_hb.items():
-            if isinstance(v, tuple) and len(v) >= 1:
-                first = v[0].clone() if isinstance(v[0], torch.Tensor) else v[0]
-                new_hb[k] = (first, *v[1:])
-            elif isinstance(v, torch.Tensor):
-                new_hb[k] = v.clone()
-            else:
-                new_hb[k] = v
-        cloned_mp.hook_backup = new_hb
-    else:
-        cloned_mp.hook_backup = {}
-        if hasattr(cloned_mp, "current_hooks"):
-            cloned_mp.current_hooks = None
+    cloned_mp.hook_backup = new_hb
+    if not new_hb and hasattr(cloned_mp, "current_hooks"):
+        cloned_mp.current_hooks = None
 
 
 def _make_weak_method_delegate(base_fn: Any, target_ref: Any) -> Any:
@@ -1021,6 +1129,8 @@ def _wrap_h3_nonstreamed_clone(
             cloned_dm = getattr(getattr(cloned, "model", None), "diffusion_model", None)
             same_dm = cloned_dm is not None and cloned_dm is cur_dm
             if not same_dm:
+                if cloned_dm is not None:
+                    _get_canonical_dm_state(cloned_dm)
                 _isolate_fresh_clone_hook_state(mp_cur, cloned)
                 if opts_copy:
                     _apply_h3_exec_options(cloned, opts_copy)
