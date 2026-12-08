@@ -1173,7 +1173,7 @@ def test_streamer_init_oom_moves_partial_cuda_modules_back_to_cpu(monkeypatch) -
                 model_loaded_weight_memory=999,
                 model_offload_buffer_memory=111,
             )
-            self.offload_device = torch.device("cpu")
+            self.offload_device = torch.device("cuda", 0)  # HIGH_VRAM mode sets offload_device to CUDA
             self.load_device = torch.device("cuda", 0)
             self.patches = {}
             self.patches_uuid = None
@@ -1187,3 +1187,62 @@ def test_streamer_init_oom_moves_partial_cuda_modules_back_to_cpu(monkeypatch) -
         mp.load(device_to=torch.device("cuda", 0))
     assert b0.weight.device == torch.device("cpu")
     assert mp.model.model_loaded_weight_memory == 0
+
+    # If the CPU offload transfer itself raises, loaded_weight_memory must NOT be falsely zeroed
+    monkeypatch.setattr(dense_streaming, "_move_module_to_device", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("move failed")))
+    mp_fail = _MP()
+    _attach_h3_block_streamer(mp_fail, dm, keep_gpu_blocks=1)
+    with pytest.raises(RuntimeError, match="2 slots"):
+        mp_fail.load(device_to=torch.device("cuda", 0))
+    assert mp_fail.model.model_loaded_weight_memory == 999
+
+
+def test_chunked_mlp_preserves_comfy_h3_lora_keys() -> None:
+    """Round-6 P1 regression: install_sequence_chunked_mlp must preserve blocks.0.mlp.fc1.weight keys for LoRA matching."""
+    from orbit_x2v.dense.streaming import install_sequence_chunked_mlp
+
+    class _MLP(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fc1 = torch.nn.Linear(4, 4, bias=False)
+            self.fc2 = torch.nn.Linear(4, 4, bias=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.fc2(torch.relu(self.fc1(x)))
+
+    class _Blk(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.mlp = _MLP()
+
+    dm = torch.nn.Module()
+    dm.blocks = torch.nn.ModuleList([_Blk()])
+    root_model = torch.nn.Module()
+    root_model.diffusion_model = dm
+    mp = types.SimpleNamespace(model=root_model)
+
+    assert install_sequence_chunked_mlp(mp, chunk_size=2) == 1
+    sd_keys = set(root_model.state_dict().keys())
+    assert "diffusion_model.blocks.0.mlp.fc1.weight" in sd_keys
+    assert "diffusion_model.blocks.0.mlp.fc2.weight" in sd_keys
+    assert not any(".mlp.mlp." in k for k in sd_keys)
+
+    # Exercise ComfyUI's real key mapper if comfy.lora is on PYTHONPATH (CUDA+ComfyUI test suite)
+    try:
+        import comfy.lora as comfy_lora  # type: ignore
+        import comfy.model_base as comfy_mb  # type: ignore
+
+        fake_h3 = object.__new__(comfy_mb.MiniMaxH3)
+        torch.nn.Module.__init__(fake_h3)
+        fake_h3.diffusion_model = dm
+        fake_h3.model_config = types.SimpleNamespace(unet_config={"pdd_steps": 1})
+        kmap = comfy_lora.model_lora_keys_unet(fake_h3)
+        assert kmap.get("blocks.0.mlp.fc1") == "diffusion_model.blocks.0.mlp.fc1.weight"
+        assert kmap.get("blocks.0.mlp.fc2") == "diffusion_model.blocks.0.mlp.fc2.weight"
+    except ImportError:
+        pass
+
+    # Chunked forward remains functional
+    x = torch.randn(5, 4)
+    y = dm.blocks[0].mlp(x)
+    assert y.shape == (5, 4)

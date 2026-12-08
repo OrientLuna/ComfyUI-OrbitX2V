@@ -930,17 +930,19 @@ def _attach_h3_block_streamer(
                 if did_apply_patches:
                     state["patched_uuid"] = cur_uuid
             except Exception:
-                offload_dev = state.get("offload_device", torch.device("cpu"))
+                cpu_rollback = torch.device("cpu")
                 if dev is not None and getattr(dev, "type", None) == "cuda":
+                    moved_to_cpu = dm_cur is None
                     if dm_cur is not None:
                         try:
                             from orbit_x2v.dense.streaming import _move_module_to_device
 
-                            _move_module_to_device(dm_cur, offload_dev)
+                            _move_module_to_device(dm_cur, cpu_rollback)
+                            moved_to_cpu = True
                         except Exception:
-                            pass
-                    if m_cur is not None:
-                        m_cur.device = offload_dev
+                            moved_to_cpu = False
+                    if m_cur is not None and moved_to_cpu:
+                        m_cur.device = cpu_rollback
                         m_cur.model_loaded_weight_memory = 0
                         m_cur.model_offload_buffer_memory = 0
                     try:
