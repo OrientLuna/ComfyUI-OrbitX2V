@@ -2016,9 +2016,12 @@ def test_streamed_dynamic_detach_step_cache_and_subclass_guards(monkeypatch) -> 
     assert static_mp.unpatch_hooks() == "custom_unpatch_hooks"
     assert static_mp.patch_hook_weight_to_device() == "custom_patch_hook_weight"
 
-    # P1 #3 + P2 #3 on real ModelPatcherDynamic: detach(unpatch_all=True) unpatches hooks & partially_load(force_patch_weights=True) works
+    # P1 #3 + P2 #3 on real ModelPatcherDynamic: CUDA load_device avoids CPU reroute, detach(unpatch_all=True) unpatches, forced partial load works
     dm_dyn = _DM()
-    dyn_real = comfy_mp.ModelPatcherDynamic(_BaseModelWrap(dm_dyn), torch.device("cpu"), torch.device("cpu"), size=1000)
+    dyn_real = comfy_mp.ModelPatcherDynamic(
+        _BaseModelWrap(dm_dyn), torch.device("cuda", 0), torch.device("cpu"), size=1000
+    )
+    assert type(dyn_real) is comfy_mp.ModelPatcherDynamic
     _attach_h3_block_streamer(dyn_real, dm_dyn, keep_gpu_blocks=1)
     assert dyn_real.is_dynamic() is False
     assert dyn_real.partially_load.__func__ is comfy_mp.ModelPatcher.partially_load
@@ -2034,3 +2037,210 @@ def test_streamed_dynamic_detach_step_cache_and_subclass_guards(monkeypatch) -> 
     dyn_real.detach(unpatch_all=True)
     assert dyn_real.hook_backup == {}
     assert torch.allclose(dm_dyn.blocks[1].weight, torch.full((2, 2), 3.0))
+
+    # P1 #2 standalone DenseStepCache + real ComfyUI hook invalidation
+    dm_standalone = _DM()
+    mp_standalone = comfy_mp.ModelPatcher(
+        _BaseModelWrap(dm_standalone), torch.device("cpu"), torch.device("cpu"), size=1000
+    )
+    sc_standalone = install_dense_step_cache(
+        mp_standalone, thresh=0.1, warmup_steps=1, tail_steps=0, max_consecutive_skips=4, total_steps=10
+    )
+    try:
+        import comfy.hooks as comfy_hooks  # type: ignore
+
+        layout = types.SimpleNamespace(position_ids=torch.zeros((1, 1)))
+        x = torch.ones((2, 2), dtype=torch.float32)
+        assert torch.allclose(dm_standalone._run_blocks(x.clone(), None, None, layout, {}), torch.full((2, 2), 6.0))
+        assert torch.allclose(dm_standalone._run_blocks(x.clone(), None, None, layout, {}), torch.full((2, 2), 6.0))
+        assert sc_standalone.stats.steps_cached == 1
+
+        hg = comfy_hooks.HookGroup()
+        mp_standalone.cached_hook_patches[hg] = {
+            "diffusion_model.blocks.1.weight": (torch.full((2, 2), 5.0), torch.device("cpu"))
+        }
+        mp_standalone.hook_mode = comfy_hooks.EnumHookMode.MinVram
+        mp_standalone.apply_hooks(hg)
+        assert torch.allclose(dm_standalone._run_blocks(x.clone(), None, None, layout, {}), torch.full((2, 2), 10.0))
+        mp_standalone.apply_hooks(None)
+        assert torch.allclose(dm_standalone._run_blocks(x.clone(), None, None, layout, {}), torch.full((2, 2), 6.0))
+    finally:
+        sc_standalone.uninstall()
+
+
+def test_round13_resident_sibling_deep_clone_partially_load_and_cyclic_gc() -> None:
+    """Round-13 P1 #1/#3/#4 & P2 #2 regressions: resident sibling None-hooks, deep clone isolation, partially_load owner tracking, cyclic GC detach."""
+    import copy
+    import gc
+    from nodes import _attach_h3_block_streamer, _wrap_h3_nonstreamed_clone
+
+    class _Blk(torch.nn.Module):
+        def __init__(self, val: float) -> None:
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.full((2, 2), val, dtype=torch.float32), requires_grad=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x * self.weight.mean()
+
+    class _DM(torch.nn.Module):
+        def __init__(self, val: float = 3.0) -> None:
+            super().__init__()
+            self.blocks = torch.nn.ModuleList([_Blk(1.0), _Blk(val)])
+
+    class _FullLifecycleMP:
+        def __init__(self, dm_mod, model_obj=None, hook_backup=None, current_hooks=None) -> None:
+            self.model = (
+                model_obj
+                if model_obj is not None
+                else types.SimpleNamespace(
+                    diffusion_model=dm_mod,
+                    current_weight_patches_uuid=None,
+                    model_lowvram=False,
+                    model_loaded_weight_memory=0,
+                )
+            )
+            self.load_device = torch.device("cpu")
+            self.offload_device = torch.device("cpu")
+            self.patches = {}
+            self.patches_uuid = None
+            self.is_clip = False
+            self.forced_hooks = None
+            self.current_hooks = current_hooks
+            self.hook_backup = hook_backup if hook_backup is not None else {}
+
+        def model_size(self) -> int:
+            return 1000
+
+        def patch_hooks(self, hooks) -> None:
+            dm_local = self.model.diffusion_model
+            if hooks is not None:
+                if "b1" not in self.hook_backup:
+                    self.hook_backup["b1"] = dm_local.blocks[1].weight.data.clone()
+                with torch.no_grad():
+                    dm_local.blocks[1].weight.fill_(float(hooks))
+            else:
+                self.unpatch_hooks()
+            self.current_hooks = hooks
+
+        def unpatch_hooks(self, whitelist_keys_set=None) -> None:
+            dm_local = self.model.diffusion_model
+            if "b1" in self.hook_backup:
+                with torch.no_grad():
+                    dm_local.blocks[1].weight.copy_(self.hook_backup.pop("b1"))
+            self.current_hooks = None
+
+        def apply_hooks(self, hooks, transformer_options=None, force_apply: bool = False):
+            if self.current_hooks == hooks and (not force_apply or (not self.is_clip and hooks is None)):
+                return {}
+            self.patch_hooks(hooks)
+            return {}
+
+        def load(self, device_to=None, **_kw):
+            self.model.model_loaded_weight_memory = self.model_size()
+            self.apply_hooks(self.forced_hooks, force_apply=True)
+
+        def partially_load(self, device_to, extra_memory: int = 0, force_patch_weights: bool = False):
+            # ComfyUI ModelPatcher.partially_load already-loaded early-return path
+            if not self.model.model_lowvram and self.model.model_loaded_weight_memory > 0:
+                self.apply_hooks(self.forced_hooks, force_apply=True)
+                return 0
+            self.load(device_to=device_to)
+            return self.model.model_loaded_weight_memory
+
+        def unpatch_model(self, device_to=None, unpatch_weights: bool = True) -> None:
+            if unpatch_weights:
+                self.unpatch_hooks()
+                self.model.model_loaded_weight_memory = 0
+
+        def detach(self, unpatch_all: bool = True):
+            if unpatch_all:
+                self.unpatch_model(self.offload_device, unpatch_weights=True)
+            return self.model
+
+        def clone(self, model_override=None):
+            # Emulate ModelPatcher.clone(): shares hook_backup dict even on fresh model_override!
+            new_model = (
+                types.SimpleNamespace(
+                    diffusion_model=copy.deepcopy(self.model.diffusion_model),
+                    current_weight_patches_uuid=None,
+                    model_lowvram=False,
+                    model_loaded_weight_memory=0,
+                )
+                if model_override == "fresh"
+                else self.model
+            )
+            return _FullLifecycleMP(
+                new_model.diffusion_model,
+                model_obj=new_model,
+                hook_backup=self.hook_backup,
+                current_hooks=self.current_hooks,
+            )
+
+    # 1. P1 #1 on resident non-streamed sibling clones: B.apply_hooks(None) must restore shared weight
+    dm_res = _DM(3.0)
+    res_a = _FullLifecycleMP(dm_res)
+    _wrap_h3_nonstreamed_clone(res_a)
+    res_b = res_a.clone()
+    res_a.apply_hooks(5.0)
+    assert torch.allclose(dm_res.blocks[1].weight, torch.full((2, 2), 5.0))
+    res_b.apply_hooks(None)
+    assert res_a.hook_backup == {}
+    assert res_a.current_hooks is None
+    assert torch.allclose(dm_res.blocks[1].weight, torch.full((2, 2), 3.0))
+
+    # 2. P1 #3: Deep clone (fresh model_override) must isolate hook_backup from source
+    res_a.apply_hooks(5.0)
+    res_deep = res_a.clone(model_override="fresh")
+    assert res_deep.hook_backup is not res_a.hook_backup
+    res_deep.load()
+    assert "b1" in res_a.hook_backup
+    res_a.apply_hooks(None)
+    assert torch.allclose(dm_res.blocks[1].weight, torch.full((2, 2), 3.0))
+
+    # Streamed deep clone isolation as well
+    dm_src = _DM(3.0)
+    str_a = _FullLifecycleMP(dm_src)
+    _attach_h3_block_streamer(str_a, dm_src, keep_gpu_blocks=1)
+    str_a.load(device_to=torch.device("cpu"))
+    str_a.apply_hooks(5.0)
+    str_deep = str_a.clone(model_override="fresh")
+    assert str_deep.hook_backup is not str_a.hook_backup
+    str_deep.load(device_to=torch.device("cpu"))
+    assert "b1" in str_a.hook_backup
+    str_a.apply_hooks(None)
+    assert torch.allclose(dm_src.blocks[1].weight, torch.full((2, 2), 3.0))
+    str_deep.detach(unpatch_all=True)
+
+    # 3. P1 #4: B.partially_load() early return registers B so A.detach(unpatch_all=True) keeps B's streamer alive
+    str_b = str_a.clone()
+    str_a.partially_load(torch.device("cpu"))
+    assert str_a._orbit_streamer_state["streamer"] is not None
+    str_a.detach(unpatch_all=False)
+    str_b.partially_load(torch.device("cpu"))
+    str_a.detach(unpatch_all=True)
+    assert str_b._orbit_streamer_state["streamer"] is not None
+    str_b.detach(unpatch_all=True)
+    assert str_b._orbit_streamer_state["streamer"] is None
+
+    # 4. P2 #2: Cyclic GC detach with cleared weakref must NOT raise unraisable TypeError
+    class _CyclicMP(_FullLifecycleMP):
+        def __del__(self):
+            self.detach(unpatch_all=False)
+
+    dm_gc = _DM(3.0)
+    cyc_mp = _CyclicMP(dm_gc)
+    _attach_h3_block_streamer(cyc_mp, dm_gc, keep_gpu_blocks=1)
+    cyc_mp.load(device_to=torch.device("cpu"))
+    cyc_state = cyc_mp._orbit_streamer_state
+    cyc_mp._self_cycle = cyc_mp
+
+    unraisable_errors = []
+    orig_unraisable = sys.unraisablehook
+    sys.unraisablehook = lambda args: unraisable_errors.append(args)
+    try:
+        del cyc_mp
+        gc.collect()
+    finally:
+        sys.unraisablehook = orig_unraisable
+    assert unraisable_errors == []
+    assert cyc_state["streamer"] is None
