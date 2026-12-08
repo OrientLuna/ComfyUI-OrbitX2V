@@ -633,8 +633,15 @@ def test_round4_clone_weight_patches_and_sibling_detach(monkeypatch) -> None:
     assert events.count(("streamer_close",)) == 1
     assert ("orig_detach", "evict_uuid", True) in events
 
-    # ComfyUI ModelPatcherDynamic compatibility: load() asserts not force_patch_weights & device_to == load_device
+    # ComfyUI ModelPatcherDynamic compatibility: load() asserts not force_patch_weights,
+    # unpatch_model() calls partially_unload(), and restore_loaded_backups() restores weights when sibling switches.
     class _DynamicPatchedMP(_PatchedMP):
+        def __init__(self, dm=None, patches=None, patches_uuid="dyn0"):
+            super().__init__(dm=dm, patches=patches, patches_uuid=patches_uuid)
+            if not hasattr(self.model.diffusion_model, "w_test"):
+                self.model.diffusion_model.w_test = torch.nn.Parameter(torch.ones((2, 2)), requires_grad=False)
+            self.backup = {}
+
         def load(self, device_to=None, lowvram_model_memory=0, force_patch_weights=False, full_load=False, dirty=False):
             assert not force_patch_weights, "ModelPatcherDynamic rejects force_patch_weights=True"
             assert not full_load
@@ -642,7 +649,27 @@ def test_round4_clone_weight_patches_and_sibling_detach(monkeypatch) -> None:
             events.append(("dyn_load", self.patches_uuid, device_to))
 
         def patch_weight_to_device(self, key, device_to=None, **_kw):
+            if key == "w_test":
+                w = self.model.diffusion_model.w_test.data
+                self.backup[key] = types.SimpleNamespace(weight=w.clone())
+                self.model.diffusion_model.w_test.data = w * 2.0
             events.append(("patch_weight_to_device", key, device_to))
+
+        def partially_unload(self, device_to, memory_to_free=0, force_patch_weights=False):
+            return 0
+
+        def restore_loaded_backups(self):
+            for k in list(self.backup.keys()):
+                bk = self.backup.pop(k)
+                if k == "w_test":
+                    self.model.diffusion_model.w_test.data = bk.weight
+            events.append(("restore_loaded_backups", self.patches_uuid))
+            return 16
+
+        def unpatch_model(self, device_to=None, unpatch_weights=True):
+            if unpatch_weights:
+                self.partially_unload(None, 1e32)
+            events.append(("orig_unpatch", self.patches_uuid, unpatch_weights))
 
         def clone(self):
             return _DynamicPatchedMP(dm=self.model.diffusion_model, patches=self.patches, patches_uuid=self.patches_uuid)
@@ -651,10 +678,18 @@ def test_round4_clone_weight_patches_and_sibling_detach(monkeypatch) -> None:
     dyn_mp.load_device = torch.device("cuda", 0)
     _attach_h3_block_streamer(dyn_mp, dyn_mp.model.diffusion_model, keep_gpu_blocks=1)
     dyn_clone = dyn_mp.clone()
-    dyn_clone.patches = {"blocks.0.weight": ("lora", 1.0)}
+    dyn_clone.patches = {"w_test": ("lora", 1.0)}
     dyn_clone.patches_uuid = "dyn1"
     events.clear()
+    dyn_mp.load()
+    assert torch.allclose(dyn_mp.model.diffusion_model.w_test, torch.ones((2, 2)))
+    events.clear()
     dyn_clone.load()
-    assert ("patch_weight_to_device", "blocks.0.weight", torch.device("cpu")) in events
-    assert events.index(("patch_weight_to_device", "blocks.0.weight", torch.device("cpu"))) < events.index(("streamer_init",))
-    dyn_clone.detach(unpatch_all=True)
+    assert ("patch_weight_to_device", "w_test", torch.device("cpu")) in events
+    assert events.index(("patch_weight_to_device", "w_test", torch.device("cpu"))) < events.index(("streamer_init",))
+    assert torch.allclose(dyn_mp.model.diffusion_model.w_test, torch.full((2, 2), 2.0))
+    # Switching back to unpatched sibling dyn_mp MUST restore original tensor (1.0) before rebuilding streamer
+    dyn_mp.load()
+    assert ("restore_loaded_backups", "dyn1") in events
+    assert torch.allclose(dyn_mp.model.diffusion_model.w_test, torch.ones((2, 2)))
+    dyn_mp.detach(unpatch_all=True)
