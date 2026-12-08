@@ -118,6 +118,13 @@ def _assert_trusted_model_root(model_ref: str) -> None:
 def _activate_lingbot_code_root(resolved_root: Path) -> None:
     """Switch active LingBot Python runtime cleanly and evict cached modules from any prior root."""
     global _ACTIVE_LINGBOT_CODE_ROOT
+    try:
+        from orbit_x2v.adapters.lingbot import activate_lingbot_runtime_root
+
+        _ACTIVE_LINGBOT_CODE_ROOT = str(activate_lingbot_runtime_root(resolved_root))
+        return
+    except ImportError:
+        pass
     root_str = str(resolved_root.resolve())
     prev_root = _ACTIVE_LINGBOT_CODE_ROOT
     if prev_root is not None and prev_root != root_str:
@@ -499,33 +506,35 @@ class OrbitX2VLingBotSampler:
     ) -> tuple[torch.Tensor, str, str]:
         from orbit_x2v.scheduler import MoEDenoiseRunner
 
-        neg = negative_prompt.strip()
-        if not neg:
-            try:
-                from lingbot_video.pipeline_lingbot_video import DEFAULT_NEGATIVE_PROMPT
-
-                neg = DEFAULT_NEGATIVE_PROMPT
-            except Exception:
-                neg = ""
-
-        mp4_file: Path | None = None
-        if save_mp4:
-            out_dir = _get_comfy_output_dir().resolve()
-            raw_prefix = str(output_filename_prefix or "").strip() or "orbit_x2v"
-            if Path(raw_prefix).is_absolute():
-                if release_after:
-                    _clear_cached_handles()
-                    orbit_pipe.close()
-                raise ValueError(f"output_filename_prefix must be relative to output dir, got: {raw_prefix!r}")
-            mp4_file = (out_dir / f"{raw_prefix}_{int(seed)}_{int(num_frames)}f.mp4").resolve()
-            if not mp4_file.is_relative_to(out_dir):
-                if release_after:
-                    _clear_cached_handles()
-                    orbit_pipe.close()
-                raise ValueError(f"output_filename_prefix escapes output dir: {raw_prefix!r}")
-
         try:
+            mp4_file: Path | None = None
+            if save_mp4:
+                out_dir = _get_comfy_output_dir().resolve()
+                raw_prefix = str(output_filename_prefix or "").strip() or "orbit_x2v"
+                if "\x00" in raw_prefix:
+                    raise ValueError(f"output_filename_prefix contains NUL byte: {raw_prefix!r}")
+                if Path(raw_prefix).is_absolute():
+                    raise ValueError(f"output_filename_prefix must be relative to output dir, got: {raw_prefix!r}")
+                mp4_file = (out_dir / f"{raw_prefix}_{int(seed)}_{int(num_frames)}f.mp4").resolve()
+                if not mp4_file.is_relative_to(out_dir):
+                    raise ValueError(f"output_filename_prefix escapes output dir: {raw_prefix!r}")
+
             orbit_pipe = _ensure_open_lingbot_handle(orbit_pipe)
+            model_root_raw = getattr(orbit_pipe, "model_root", "")
+            if model_root_raw:
+                root_p = Path(str(model_root_raw)).expanduser()
+                if root_p.exists():
+                    _activate_lingbot_code_root(root_p)
+
+            neg = negative_prompt.strip()
+            if not neg:
+                try:
+                    from lingbot_video.pipeline_lingbot_video import DEFAULT_NEGATIVE_PROMPT
+
+                    neg = DEFAULT_NEGATIVE_PROMPT
+                except Exception:
+                    neg = ""
+
             dev = orbit_pipe.stage_pipe.device
             t0 = time.perf_counter()
             if torch.cuda.is_available() and dev.type == "cuda":
@@ -946,6 +955,8 @@ def _isolate_fresh_clone_hook_state(source_mp: Any, cloned_mp: Any) -> None:
     """Resolve hook_backup ownership per key so unpatching cloned_mp never mutates source or independent override weights."""
     if source_mp is None or cloned_mp is None:
         return
+    if isinstance(getattr(cloned_mp, "cached_hook_patches", None), dict):
+        cloned_mp.cached_hook_patches = {}
     src_hb = getattr(source_mp, "hook_backup", None)
     cln_hb = getattr(cloned_mp, "hook_backup", None)
     if not (isinstance(cln_hb, dict) and cln_hb is src_hb):
@@ -990,7 +1001,7 @@ def _isolate_fresh_clone_hook_state(source_mp: Any, cloned_mp: Any) -> None:
                 cln_tensor, src_tensor
             ):
                 new_hb[key] = _clone_hb_entry(bk_entry)
-        else:
+        elif src_res is None and cln_res is None:
             new_hb[key] = _clone_hb_entry(bk_entry)
 
     cloned_mp.hook_backup = new_hb

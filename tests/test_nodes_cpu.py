@@ -2135,6 +2135,60 @@ def test_real_comfyui_integration_lifecycle() -> None:
     src_mp.apply_hooks(None)
     assert torch.allclose(dm_ov.blocks[1].weight, torch.full((2, 2), 3.0))
 
+    # Case C (Round-17 P1): Mixed-key override missing a hooked key must NOT crash on apply_hooks(None)
+    class _TwoBlkDM(_DM):
+        def __init__(self, val: float = 3.0) -> None:
+            super().__init__(val)
+            self.extra = torch.nn.Parameter(torch.ones((1,), dtype=torch.float32), requires_grad=False)
+
+    class _SingleBlkDM(torch.nn.Module):
+        def __init__(self, val: float = 3.0) -> None:
+            super().__init__()
+            self.blocks = torch.nn.ModuleList([_ScaleBlk(val)])
+            self.extra = torch.nn.Parameter(torch.ones((1,), dtype=torch.float32), requires_grad=False)
+
+    dm_two = _TwoBlkDM(3.0)
+    src_two = comfy_mp.ModelPatcher(_BaseModelWrap(dm_two), cpu, cpu, size=1000)
+    _attach_h3_block_streamer(src_two, dm_two, keep_gpu_blocks=1)
+    k0 = "diffusion_model.blocks.0.weight"
+    hg_two = comfy_hooks.HookGroup()
+    src_two.hook_mode = comfy_hooks.EnumHookMode.MinVram
+    src_two.cached_hook_patches[hg_two] = {
+        k0: (torch.full((2, 2), 5.0), cpu),
+        key: (torch.full((2, 2), 5.0), cpu),
+    }
+    src_two.apply_hooks(hg_two)
+    assert k0 in src_two.hook_backup and key in src_two.hook_backup
+    partial_override = comfy_mp.ModelPatcher(_BaseModelWrap(_SingleBlkDM(5.0)), cpu, cpu, size=1000).get_clone_model_override()
+    cln_partial = src_two.clone(model_override=partial_override)
+    assert key not in cln_partial.hook_backup
+    assert k0 in cln_partial.hook_backup
+    cln_partial.apply_hooks(None)
+    assert torch.allclose(cln_partial.model.diffusion_model.blocks[0].weight, torch.full((2, 2), 2.0))
+    src_two.apply_hooks(None)
+
+    # Case D (Round-17 P1): EnumHookMode.MaxSpeed cached_hook_patches cleared on !same_dm clone
+    dm_ms = _DM(3.0)
+    src_ms = comfy_mp.ModelPatcher(_BaseModelWrap(dm_ms), cpu, cpu, size=1000)
+    _attach_h3_block_streamer(src_ms, dm_ms, keep_gpu_blocks=1)
+    src_ms.hook_mode = comfy_hooks.EnumHookMode.MaxSpeed
+    wh_ms = comfy_hooks.WeightHook(strength_model=1.0)
+    wh_ms.need_weight_init = False
+    wh_ms.weights = {key: ("diff", (torch.full((2, 2), 2.0),))}
+    hg_ms = comfy_hooks.HookGroup()
+    src_ms.add_hook_patches(hook=wh_ms, patches=wh_ms.weights, strength_patch=1.0)
+    hg_ms.add(wh_ms)
+    src_ms.apply_hooks(hg_ms)
+    assert torch.allclose(dm_ms.blocks[1].weight, torch.full((2, 2), 5.0))
+    override_11 = comfy_mp.ModelPatcher(_BaseModelWrap(_DM(11.0)), cpu, cpu, size=1000).get_clone_model_override()
+    cln_ms = src_ms.clone(model_override=override_11)
+    assert cln_ms.cached_hook_patches == {}
+    cln_ms.apply_hooks(hg_ms)
+    assert torch.allclose(cln_ms.model.diffusion_model.blocks[1].weight, torch.full((2, 2), 13.0))
+    assert torch.allclose(src_ms.cached_hook_patches[hg_ms][key][0], torch.full((2, 2), 5.0))
+    src_ms.apply_hooks(None)
+    cln_ms.apply_hooks(None)
+
     # 5. P1 #3: match_multigpu_clones shares one canonical streamer state between m and n
     dm_mgpu = _DM()
     base_mgpu = comfy_mp.ModelPatcher(_BaseModelWrap(dm_mgpu), cpu, cpu, size=1000)
@@ -2671,7 +2725,7 @@ def test_lingbot_sampler_mp4_path_containment_and_hf_mirror_endpoint(monkeypatch
     monkeypatch.setattr(sched_mod, "MoEDenoiseRunner", _FakeRunner)
     sampler = nodes_mod.OrbitX2VLingBotSampler()
 
-    for bad_prefix in ("/tmp/evil", "../escape", "sub/../../outside"):
+    for bad_prefix in ("/tmp/evil", "../escape", "sub/../../outside", "bad\x00name"):
         bad_handle = nodes_mod.OrbitLingBotHandle(
             stage_pipe=_FakeStagePipe(),
             adapter=_FakeAdapter(),
@@ -2735,7 +2789,10 @@ def test_lingbot_loader_trust_policy_and_runtime_module_eviction(monkeypatch, tm
         pkg = d / "lingbot_video"
         pkg.mkdir()
         (pkg / "__init__.py").write_text("", encoding="utf-8")
-        (pkg / "pipeline_lingbot_video.py").write_text(f"PIPE_MARKER = {marker!r}\n", encoding="utf-8")
+        (pkg / "pipeline_lingbot_video.py").write_text(
+            f"PIPE_MARKER = {marker!r}\nDEFAULT_NEGATIVE_PROMPT = 'NEG_' + {marker!r}\n",
+            encoding="utf-8",
+        )
 
     monkeypatch.setitem(
         sys.modules,
@@ -2748,6 +2805,9 @@ def test_lingbot_loader_trust_policy_and_runtime_module_eviction(monkeypatch, tm
     # 3. Switching code roots evicts old lingbot_sdnq_runtime & lingbot_video modules cleanly
     prev_sys_path = list(sys.path)
     prev_active = nodes_mod._ACTIVE_LINGBOT_CODE_ROOT
+    import orbit_x2v.adapters.lingbot as lingbot_mod
+
+    prev_core_active = lingbot_mod._ACTIVE_LINGBOT_RUNTIME_ROOT
     try:
         nodes_mod._activate_lingbot_code_root(dir_a)
         import lingbot_sdnq_runtime as rt1  # type: ignore
@@ -2764,9 +2824,69 @@ def test_lingbot_loader_trust_policy_and_runtime_module_eviction(monkeypatch, tm
 
         assert rt2.ROOT_MARKER == "ROOT_B"
         assert plv2.PIPE_MARKER == "ROOT_B"
+
+        # 4. Round-17 P2: Closed handle A re-sampled while root B active reactivates A BEFORE DEFAULT_NEGATIVE_PROMPT
+        import orbit_x2v.scheduler as sched_mod
+
+        encoded_negs: list[str] = []
+
+        class _PipeA:
+            device = torch.device("cpu")
+
+            def encode_prompts(self, _p, neg, **_kw):
+                encoded_negs.append(neg)
+                return torch.zeros((1, 1)), torch.ones((1, 1)), torch.zeros((1, 1)), torch.ones((1, 1))
+
+            def decode_latents(self, *_a, **_kw):
+                return torch.zeros((1, 5, 16, 16, 3))
+
+        class _AdaptA:
+            def __init__(self) -> None:
+                self._closed = False
+                self.engine = types.SimpleNamespace(stats={})
+                self.step_cache = types.SimpleNamespace(stats={})
+
+            def close(self) -> None:
+                self._closed = True
+
+        class _RunA:
+            def __init__(self, _s) -> None:
+                pass
+
+            def run(self, moe_adapter, latents, **_kw):
+                return latents, {"steps": 1}
+
+        monkeypatch.setattr(sched_mod, "MoEDenoiseRunner", _RunA)
+        monkeypatch.setattr(
+            nodes_mod,
+            "OrbitX2VLingBotLoader",
+            lambda: types.SimpleNamespace(
+                load_pipeline=lambda **kw: (
+                    nodes_mod.OrbitLingBotHandle(
+                        stage_pipe=_PipeA(),
+                        adapter=_AdaptA(),
+                        scheduler=object(),
+                        model_root=kw["model_root"],
+                    ),
+                )
+            ),
+        )
+        handle_a = nodes_mod.OrbitLingBotHandle(
+            stage_pipe=_PipeA(),
+            adapter=_AdaptA(),
+            scheduler=object(),
+            model_root=str(dir_a),
+            loader_kwargs={"model_root": str(dir_a), "precision_mode": "fast"},
+        )
+        handle_a.close()
+        nodes_mod.OrbitX2VLingBotSampler().generate(
+            handle_a, "p", "", 256, 256, 5, 4, 3.0, 3.0, 1, False, False, "out", 24, False
+        )
+        assert encoded_negs == ["NEG_ROOT_A"]
     finally:
         for mod_name in list(sys.modules.keys()):
             if mod_name == "lingbot_sdnq_runtime" or mod_name == "lingbot_video" or mod_name.startswith("lingbot_video."):
                 sys.modules.pop(mod_name, None)
         sys.path[:] = prev_sys_path
         nodes_mod._ACTIVE_LINGBOT_CODE_ROOT = prev_active
+        lingbot_mod._ACTIVE_LINGBOT_RUNTIME_ROOT = prev_core_active
