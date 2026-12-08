@@ -632,3 +632,29 @@ def test_round4_clone_weight_patches_and_sibling_detach(monkeypatch) -> None:
     mp_d.detach(unpatch_all=True)
     assert events.count(("streamer_close",)) == 1
     assert ("orig_detach", "evict_uuid", True) in events
+
+    # ComfyUI ModelPatcherDynamic compatibility: load() asserts not force_patch_weights & device_to == load_device
+    class _DynamicPatchedMP(_PatchedMP):
+        def load(self, device_to=None, lowvram_model_memory=0, force_patch_weights=False, full_load=False, dirty=False):
+            assert not force_patch_weights, "ModelPatcherDynamic rejects force_patch_weights=True"
+            assert not full_load
+            assert device_to == self.load_device
+            events.append(("dyn_load", self.patches_uuid, device_to))
+
+        def patch_weight_to_device(self, key, device_to=None, **_kw):
+            events.append(("patch_weight_to_device", key, device_to))
+
+        def clone(self):
+            return _DynamicPatchedMP(dm=self.model.diffusion_model, patches=self.patches, patches_uuid=self.patches_uuid)
+
+    dyn_mp = _DynamicPatchedMP(patches={}, patches_uuid="dyn0")
+    dyn_mp.load_device = torch.device("cuda", 0)
+    _attach_h3_block_streamer(dyn_mp, dyn_mp.model.diffusion_model, keep_gpu_blocks=1)
+    dyn_clone = dyn_mp.clone()
+    dyn_clone.patches = {"blocks.0.weight": ("lora", 1.0)}
+    dyn_clone.patches_uuid = "dyn1"
+    events.clear()
+    dyn_clone.load()
+    assert ("patch_weight_to_device", "blocks.0.weight", torch.device("cpu")) in events
+    assert events.index(("patch_weight_to_device", "blocks.0.weight", torch.device("cpu"))) < events.index(("streamer_init",))
+    dyn_clone.detach(unpatch_all=True)

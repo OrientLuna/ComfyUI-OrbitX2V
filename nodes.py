@@ -737,22 +737,27 @@ def _attach_h3_block_streamer(
             dm_cur = dm_ref() if dm_ref is not None else None
             if dm_cur is None and mp_cur is not None:
                 dm_cur = getattr(getattr(mp_cur, "model", None), "diffusion_model", None)
-            if bool(mp_patches) and callable(orig_load_fn) and dm_cur is not None:
+            if bool(mp_patches) and dm_cur is not None:
                 if state.get("patched_uuid") is not None and state.get("patched_uuid") != cur_uuid:
                     _unpatch_previous_cpu_patches()
                 cpu_dev = state.get("offload_device", torch.device("cpu"))
-                try:
-                    _call_unwrapped(
-                        orig_load_fn,
-                        load_is_method,
-                        mp_cur,
-                        cpu_dev,
-                        lowvram_model_memory=0,
-                        force_patch_weights=True,
-                        full_load=False,
-                    )
-                except TypeError:
-                    _call_unwrapped(orig_load_fn, load_is_method, mp_cur, cpu_dev)
+                patch_key_fn = getattr(mp_cur, "patch_weight_to_device", None)
+                if callable(patch_key_fn):
+                    for patch_key in list(mp_patches.keys()):
+                        patch_key_fn(patch_key, device_to=cpu_dev)
+                elif callable(orig_load_fn):
+                    try:
+                        _call_unwrapped(
+                            orig_load_fn,
+                            load_is_method,
+                            mp_cur,
+                            cpu_dev,
+                            lowvram_model_memory=0,
+                            force_patch_weights=True,
+                            full_load=False,
+                        )
+                    except TypeError:
+                        _call_unwrapped(orig_load_fn, load_is_method, mp_cur, cpu_dev)
                 state["patched_uuid"] = cur_uuid
                 state["patched_owner_ref"] = mp_ref
                 state["patched_unpatch"] = (orig_unpatch_fn, unpatch_is_method) if callable(orig_unpatch_fn) else None
