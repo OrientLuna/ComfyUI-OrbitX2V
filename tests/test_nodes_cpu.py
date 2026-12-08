@@ -672,7 +672,10 @@ def test_round4_clone_weight_patches_and_sibling_detach(monkeypatch) -> None:
             events.append(("orig_unpatch", self.patches_uuid, unpatch_weights))
 
         def clone(self):
-            return _DynamicPatchedMP(dm=self.model.diffusion_model, patches=self.patches, patches_uuid=self.patches_uuid)
+            c = _DynamicPatchedMP(dm=self.model.diffusion_model, patches=self.patches, patches_uuid=self.patches_uuid)
+            c.backup = self.backup  # ComfyUI ModelPatcher.clone shares the backup dict across clones
+            c.load_device = self.load_device
+            return c
 
     dyn_mp = _DynamicPatchedMP(patches={}, patches_uuid="dyn0")
     dyn_mp.load_device = torch.device("cuda", 0)
@@ -688,8 +691,17 @@ def test_round4_clone_weight_patches_and_sibling_detach(monkeypatch) -> None:
     assert ("patch_weight_to_device", "w_test", torch.device("cpu")) in events
     assert events.index(("patch_weight_to_device", "w_test", torch.device("cpu"))) < events.index(("streamer_init",))
     assert torch.allclose(dyn_mp.model.diffusion_model.w_test, torch.full((2, 2), 2.0))
-    # Switching back to unpatched sibling dyn_mp MUST restore original tensor (1.0) before rebuilding streamer
+    # Switching back AFTER patched clone is evicted with detach(False) and garbage-collected
+    # MUST still restore the original unpatched weight (1.0) using the surviving sibling's shared backup!
+    import gc as _gc
+    import weakref as _weakref
+
+    clone_wref = _weakref.ref(dyn_clone)
+    dyn_clone.detach(unpatch_all=False)
+    del dyn_clone
+    _gc.collect()
+    assert clone_wref() is None
     dyn_mp.load()
-    assert ("restore_loaded_backups", "dyn1") in events
     assert torch.allclose(dyn_mp.model.diffusion_model.w_test, torch.ones((2, 2)))
+    assert dyn_mp.backup == {}
     dyn_mp.detach(unpatch_all=True)

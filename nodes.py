@@ -695,16 +695,35 @@ def _attach_h3_block_streamer(
         if callable(restore_fn) and getattr(owner, "backup", None):
             restore_fn()
 
-    def _unpatch_previous_cpu_patches() -> None:
+    def _unpatch_previous_cpu_patches(fallback_owner: Any = None) -> None:
         prev_ref = state.get("patched_owner_ref")
         prev_unpatch = state.get("patched_unpatch")
         prev_owner = prev_ref() if prev_ref is not None else None
-        _restore_owner_backups(prev_owner)
-        if prev_owner is not None and prev_unpatch is not None and callable(prev_unpatch[0]):
-            try:
-                _call_unwrapped(prev_unpatch[0], prev_unpatch[1], prev_owner, torch.device("cpu"), unpatch_weights=True)
-            except TypeError:
-                _call_unwrapped(prev_unpatch[0], prev_unpatch[1], prev_owner, unpatch_weights=True)
+        restore_target = prev_owner
+        if restore_target is None:
+            for r in state.get("owner_refs", ()):
+                cand = r()
+                if cand is not None and getattr(cand, "backup", None):
+                    restore_target = cand
+                    break
+        if restore_target is None:
+            restore_target = fallback_owner
+        _restore_owner_backups(restore_target)
+        if restore_target is not None:
+            if prev_owner is restore_target and prev_unpatch is not None and callable(prev_unpatch[0]):
+                unpatch_fn, unpatch_is_meth = prev_unpatch
+            else:
+                # Re-resolve original/unbound unpatch if patched_owner was GC'd and fallback sibling shares backup.
+                cur_up = getattr(restore_target, "_orbit_orig_unpatch", None)
+                if cur_up is not None:
+                    unpatch_fn, unpatch_is_meth = cur_up
+                else:
+                    unpatch_fn, unpatch_is_meth = _unwrap_method(restore_target, "unpatch_model")
+            if callable(unpatch_fn):
+                try:
+                    _call_unwrapped(unpatch_fn, unpatch_is_meth, restore_target, torch.device("cpu"), unpatch_weights=True)
+                except TypeError:
+                    _call_unwrapped(unpatch_fn, unpatch_is_meth, restore_target, unpatch_weights=True)
         state["patched_uuid"] = None
         state["patched_owner_ref"] = None
         state["patched_unpatch"] = None
@@ -720,7 +739,7 @@ def _attach_h3_block_streamer(
                 _release_streamer_state(state)
                 state["active_owner_ref"] = None
                 state["loaded_owner_refs"] = []
-                _unpatch_previous_cpu_patches()
+                _unpatch_previous_cpu_patches(fallback_owner=mp_cur)
 
         if state["streamer"] is None:
             dev = device_to if device_to is not None else state.get("default_device")
@@ -747,7 +766,7 @@ def _attach_h3_block_streamer(
                 dm_cur = getattr(getattr(mp_cur, "model", None), "diffusion_model", None)
             if bool(mp_patches) and dm_cur is not None:
                 if state.get("patched_uuid") is not None and state.get("patched_uuid") != cur_uuid:
-                    _unpatch_previous_cpu_patches()
+                    _unpatch_previous_cpu_patches(fallback_owner=mp_cur)
                 cpu_dev = state.get("offload_device", torch.device("cpu"))
                 patch_key_fn = getattr(mp_cur, "patch_weight_to_device", None)
                 if callable(patch_key_fn):
@@ -806,15 +825,17 @@ def _attach_h3_block_streamer(
             _release_streamer_state(state)
             state["active_owner_ref"] = None
             patched_owner = state["patched_owner_ref"]() if state.get("patched_owner_ref") is not None else None
-            if patched_owner is not None and patched_owner is not mp_cur:
-                _unpatch_previous_cpu_patches()
+            if (patched_owner is not None and patched_owner is not mp_cur) or (
+                patched_owner is None and state.get("patched_uuid") is not None
+            ):
+                _unpatch_previous_cpu_patches(fallback_owner=mp_cur)
             else:
                 _restore_owner_backups(mp_cur)
                 if patched_owner is None or patched_owner is mp_cur:
                     state["patched_uuid"] = None
                     state["patched_owner_ref"] = None
                     state["patched_unpatch"] = None
-        if callable(orig_fn):
+        if callable(orig_fn) and (mp_cur is not None or not is_method):
             return orig_fn(mp_cur, *args, **kwargs) if is_method else orig_fn(*args, **kwargs)
         return None
 
@@ -855,6 +876,7 @@ def _attach_h3_block_streamer(
     if hasattr(model_patcher, "partially_unload"):
         model_patcher.partially_unload = lambda *args, **kwargs: 0
     if callable(orig_unpatch_fn):
+        model_patcher._orbit_orig_unpatch = (orig_unpatch_fn, unpatch_is_method)
         model_patcher.unpatch_model = _streamed_unpatch
     if callable(orig_detach_fn):
         model_patcher.detach = _streamed_detach
