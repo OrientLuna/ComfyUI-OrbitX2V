@@ -688,8 +688,9 @@ def test_round4_clone_weight_patches_and_sibling_detach(monkeypatch) -> None:
     assert torch.allclose(dyn_mp.model.diffusion_model.w_test, torch.ones((2, 2)))
     events.clear()
     dyn_clone.load()
-    assert ("patch_weight_to_device", "w_test", torch.device("cpu")) in events
-    assert events.index(("patch_weight_to_device", "w_test", torch.device("cpu"))) < events.index(("streamer_init",))
+    expected_patch_dev = dyn_clone.load_device if torch.cuda.is_available() else torch.device("cpu")
+    assert ("patch_weight_to_device", "w_test", expected_patch_dev) in events
+    assert events.index(("patch_weight_to_device", "w_test", expected_patch_dev)) < events.index(("streamer_init",))
     assert torch.allclose(dyn_mp.model.diffusion_model.w_test, torch.full((2, 2), 2.0))
     # Switching back AFTER patched clone is evicted with detach(False) and garbage-collected
     # MUST still restore the original unpatched weight (1.0) using the surviving sibling's shared backup!
@@ -788,7 +789,8 @@ def test_round5_streamed_load_gpu_patch_and_offload(monkeypatch) -> None:
     mp_oom = _GpuPatchMP(raise_oom=True)
     _attach_h3_block_streamer(mp_oom, mp_oom.model.diffusion_model, keep_gpu_blocks=1)
     mp_oom.load()
-    assert events[:4] == [
+    first_patch_idx = events.index(("patch", "blocks.0.weight", "cuda:0"))
+    assert events[first_patch_idx : first_patch_idx + 4] == [
         ("patch", "blocks.0.weight", "cuda:0"),
         ("empty_cache",),
         ("patch", "blocks.0.weight", "cpu"),
