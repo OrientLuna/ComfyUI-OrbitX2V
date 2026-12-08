@@ -694,6 +694,11 @@ def _offload_patched_key_to_device(
         setattr(parent, leaf, moved)
 
 
+def _bump_dm_weight_epoch(dm_obj: Any) -> None:
+    if dm_obj is not None:
+        dm_obj._orbit_weight_epoch = int(getattr(dm_obj, "_orbit_weight_epoch", 0)) + 1
+
+
 def _apply_h3_exec_options(
     model_patcher: Any,
     exec_opts: dict[str, Any] | None,
@@ -722,6 +727,41 @@ def _wrap_h3_nonstreamed_clone(model_patcher: Any, exec_opts: dict[str, Any] | N
     """Re-apply H3 execution options cleanly when force_deepcopy/disable_dynamic clones a non-streamed model."""
     if not exec_opts or model_patcher is None:
         return
+    if float(exec_opts.get("step_cache_thresh", 0.0) or 0.0) > 0.0 and not getattr(
+        model_patcher, "_orbit_nonstreamed_hook_epoch_wrapped", False
+    ):
+        mp_epoch_ref = weakref.ref(model_patcher)
+
+        def _wrap_nonstreamed_hook_epoch(attr_name: str) -> None:
+            orig_hk, hk_is_meth = _unwrap_method(model_patcher, attr_name)
+            if not callable(orig_hk):
+                return
+
+            def _wrapped_epoch_hook(*hargs, **hkwargs):
+                mp_cur = mp_epoch_ref()
+                if attr_name == "unpatch_hooks":
+                    noop = bool(mp_cur is not None and hasattr(mp_cur, "hook_backup") and not mp_cur.hook_backup)
+                else:
+                    hooks_arg = hkwargs.get("hooks", hargs[0] if len(hargs) > 0 else None)
+                    noop = bool(
+                        hooks_arg is None
+                        and mp_cur is not None
+                        and hasattr(mp_cur, "hook_backup")
+                        and not mp_cur.hook_backup
+                    )
+                if noop:
+                    return orig_hk(mp_cur, *hargs, **hkwargs) if hk_is_meth else orig_hk(*hargs, **hkwargs)
+                try:
+                    return orig_hk(mp_cur, *hargs, **hkwargs) if hk_is_meth else orig_hk(*hargs, **hkwargs)
+                finally:
+                    dm_cur = getattr(getattr(mp_cur, "model", None), "diffusion_model", None) if mp_cur is not None else None
+                    _bump_dm_weight_epoch(dm_cur)
+
+            setattr(model_patcher, attr_name, _wrapped_epoch_hook)
+
+        for _ns_hk in ("patch_hooks", "unpatch_hooks"):
+            _wrap_nonstreamed_hook_epoch(_ns_hk)
+        model_patcher._orbit_nonstreamed_hook_epoch_wrapped = True
     orig_clone_fn, clone_is_method = _unwrap_method(model_patcher, "clone")
     if not callable(orig_clone_fn):
         return
@@ -810,12 +850,39 @@ def _attach_h3_block_streamer(
     def _call_unwrapped(fn: Any, is_method: bool, target: Any, *args: Any, **kwargs: Any) -> Any:
         return fn(target, *args, **kwargs) if is_method else fn(*args, **kwargs)
 
+    def _resolve_dm_cur(mp_cur: Any = None) -> Any:
+        dm_cur = dm_ref() if dm_ref is not None else None
+        if dm_cur is None and mp_cur is not None:
+            dm_cur = getattr(getattr(mp_cur, "model", None), "diffusion_model", None)
+        return dm_cur
+
+    def _clear_sibling_current_hooks(exclude_mp: Any = None) -> None:
+        for r in state.get("owner_refs", ()):
+            sib = r()
+            if sib is not None and sib is not exclude_mp and hasattr(sib, "current_hooks"):
+                sib.current_hooks = None
+
+    def _unpatch_owner_hooks(owner: Any = None) -> None:
+        target = owner
+        if target is None or not getattr(target, "hook_backup", None):
+            for r in state.get("owner_refs", ()):
+                cand = r()
+                if cand is not None and getattr(cand, "hook_backup", None):
+                    target = cand
+                    break
+        if target is not None and getattr(target, "hook_backup", None):
+            unpatch_hooks_fn = getattr(target, "unpatch_hooks", None)
+            if callable(unpatch_hooks_fn):
+                unpatch_hooks_fn()
+            _clear_sibling_current_hooks(target)
+
     def _restore_owner_backups(owner: Any) -> None:
         if owner is None:
             return
         restore_fn = getattr(owner, "restore_loaded_backups", None)
         if callable(restore_fn) and getattr(owner, "backup", None):
             restore_fn()
+            _bump_dm_weight_epoch(_resolve_dm_cur(owner))
 
     def _unpatch_previous_cpu_patches(fallback_owner: Any = None) -> None:
         prev_ref = state.get("patched_owner_ref")
@@ -830,6 +897,7 @@ def _attach_h3_block_streamer(
                     break
         if restore_target is None:
             restore_target = fallback_owner
+        _unpatch_owner_hooks(restore_target)
         _restore_owner_backups(restore_target)
         if restore_target is not None:
             if prev_owner is restore_target and prev_unpatch is not None and callable(prev_unpatch[0]):
@@ -846,6 +914,7 @@ def _attach_h3_block_streamer(
                     _call_unwrapped(unpatch_fn, unpatch_is_meth, restore_target, torch.device("cpu"), unpatch_weights=True)
                 except TypeError:
                     _call_unwrapped(unpatch_fn, unpatch_is_meth, restore_target, unpatch_weights=True)
+        _bump_dm_weight_epoch(_resolve_dm_cur(restore_target))
         state["patched_uuid"] = None
         state["patched_owner_ref"] = None
         state["patched_unpatch"] = None
@@ -990,6 +1059,7 @@ def _attach_h3_block_streamer(
                     )
                 if did_apply_patches:
                     state["patched_uuid"] = cur_uuid
+                    _bump_dm_weight_epoch(dm_cur)
             except Exception:
                 cpu_rollback = torch.device("cpu")
                 if dev is not None and getattr(dev, "type", None) == "cuda":
@@ -1069,6 +1139,7 @@ def _attach_h3_block_streamer(
                 released_cleanly = _release_streamer_state(state)
                 had_failed_offload = had_failed_offload or (not released_cleanly)
                 state["active_owner_ref"] = None
+                _unpatch_owner_hooks(mp_cur)
                 patched_owner = state["patched_owner_ref"]() if state.get("patched_owner_ref") is not None else None
                 if (patched_owner is not None and patched_owner is not mp_cur) or (
                     patched_owner is None and state.get("patched_uuid") is not None
@@ -1080,6 +1151,8 @@ def _attach_h3_block_streamer(
                         state["patched_uuid"] = None
                         state["patched_owner_ref"] = None
                         state["patched_unpatch"] = None
+                if m_cur is not None and not had_failed_offload:
+                    m_cur.current_weight_patches_uuid = None
             return (
                 orig_fn(mp_cur, *args, **kwargs)
                 if (callable(orig_fn) and (mp_cur is not None or not is_method))
@@ -1136,16 +1209,25 @@ def _attach_h3_block_streamer(
             )
         return cloned
 
-    # Delegate ModelPatcherDynamic hook stubs to standard ModelPatcher hook methods when overriding is_dynamic=False
+    # Delegate ModelPatcherDynamic hook/load overrides to standard ModelPatcher methods when overriding is_dynamic=False
     try:
         import types as _types
-        from comfy.model_patcher import ModelPatcher as _ComfyMP  # type: ignore
+        import comfy.model_patcher as _comfy_mp_mod  # type: ignore
 
-        if isinstance(model_patcher, _ComfyMP) and type(model_patcher) is not _ComfyMP:
-            for _hook_attr in ("patch_hook_weight_to_device", "patch_cached_hook_weights", "unpatch_hooks"):
-                _base_fn = getattr(_ComfyMP, _hook_attr, None)
-                if callable(_base_fn):
-                    setattr(model_patcher, _hook_attr, _types.MethodType(_base_fn, model_patcher))
+        _ComfyMP = getattr(_comfy_mp_mod, "ModelPatcher", None)
+        _ComfyDynMP = getattr(_comfy_mp_mod, "ModelPatcherDynamic", None)
+        if _ComfyMP is not None and _ComfyDynMP is not None and isinstance(model_patcher, _ComfyDynMP):
+            mp_cls = type(model_patcher)
+            for _dyn_attr in (
+                "patch_hook_weight_to_device",
+                "patch_cached_hook_weights",
+                "unpatch_hooks",
+                "partially_load",
+            ):
+                if getattr(mp_cls, _dyn_attr, None) is getattr(_ComfyDynMP, _dyn_attr, None):
+                    _base_fn = getattr(_ComfyMP, _dyn_attr, None)
+                    if callable(_base_fn):
+                        setattr(model_patcher, _dyn_attr, _types.MethodType(_base_fn, model_patcher))
     except ImportError:
         pass
 
@@ -1156,26 +1238,67 @@ def _attach_h3_block_streamer(
 
         def _synced_hook(*hargs, **hkwargs):
             mp_cur = mp_ref()
+            if attr_name == "unpatch_hooks":
+                noop_unhook = bool(mp_cur is not None and hasattr(mp_cur, "hook_backup") and not mp_cur.hook_backup)
+            elif attr_name == "patch_hooks":
+                hooks_arg = hkwargs.get("hooks", hargs[0] if len(hargs) > 0 else None)
+                noop_unhook = bool(
+                    hooks_arg is None
+                    and mp_cur is not None
+                    and hasattr(mp_cur, "hook_backup")
+                    and not mp_cur.hook_backup
+                )
+            else:
+                noop_unhook = False
+            if noop_unhook:
+                return _call_unwrapped(orig_hook_fn, hook_is_meth, mp_cur, *hargs, **hkwargs)
+
             streamer = state.get("streamer")
-            is_outer = (not state.get("in_hook_sync")) and (streamer is not None)
+            is_outer = not state.get("in_hook_sync")
             if is_outer:
                 state["in_hook_sync"] = True
-                streamer.restore_host_refs()
+                if streamer is not None:
+                    streamer.restore_host_refs()
             try:
-                return _call_unwrapped(orig_hook_fn, hook_is_meth, mp_cur, *hargs, **hkwargs)
+                res = _call_unwrapped(orig_hook_fn, hook_is_meth, mp_cur, *hargs, **hkwargs)
+                if is_outer and (
+                    attr_name == "patch_hooks"
+                    or (attr_name == "unpatch_hooks" and not getattr(mp_cur, "hook_backup", None))
+                ):
+                    _clear_sibling_current_hooks(mp_cur)
+                return res
             finally:
                 if is_outer:
                     try:
                         cur_streamer = state.get("streamer")
                         if cur_streamer is not None:
                             cur_streamer.refresh_offloaded_blocks()
+                        else:
+                            _bump_dm_weight_epoch(_resolve_dm_cur(mp_cur))
                     finally:
                         state["in_hook_sync"] = False
 
         setattr(model_patcher, attr_name, _synced_hook)
 
-    for _hk_attr in ("patch_hooks", "unpatch_hooks", "apply_hooks"):
-        _wrap_hook_sync(_hk_attr)
+    if callable(getattr(model_patcher, "patch_hooks", None)):
+        for _hk_attr in ("patch_hooks", "unpatch_hooks"):
+            _wrap_hook_sync(_hk_attr)
+        orig_apply_fn, apply_is_meth = _unwrap_method(model_patcher, "apply_hooks")
+        if callable(orig_apply_fn):
+            def _guarded_apply_hooks(*hargs, **hkwargs):
+                mp_cur = mp_ref()
+                hooks_arg = hkwargs.get("hooks", hargs[0] if len(hargs) > 0 else None)
+                res = _call_unwrapped(orig_apply_fn, apply_is_meth, mp_cur, *hargs, **hkwargs)
+                if hooks_arg is None and mp_cur is not None and getattr(mp_cur, "hook_backup", None):
+                    unpatch_hooks_fn = getattr(mp_cur, "unpatch_hooks", None)
+                    if callable(unpatch_hooks_fn):
+                        unpatch_hooks_fn()
+                return res
+
+            model_patcher.apply_hooks = _guarded_apply_hooks
+    else:
+        for _hk_attr in ("unpatch_hooks", "apply_hooks"):
+            _wrap_hook_sync(_hk_attr)
 
     model_patcher._orbit_streamer_state = state
     if hasattr(model_patcher, "offload_device"):

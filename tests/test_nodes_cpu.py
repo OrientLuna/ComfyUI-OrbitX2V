@@ -1727,3 +1727,310 @@ def test_streamed_dynamic_patcher_hooks_and_deep_clone_size_and_opts(monkeypatch
         assert dyn_mp.patch_cached_hook_weights.__func__ is comfy_mp.ModelPatcher.patch_cached_hook_weights
     except ImportError:
         pass
+
+
+def test_streamed_sibling_clone_none_hook_handoff_and_zero_repack_fast_path() -> None:
+    """Round-12 P1 #1 & P2 #1 regressions: sibling clone None-hook handoff unpatches + sampler fast-path causes 0 repacks."""
+    from nodes import _attach_h3_block_streamer
+
+    class _ScaleBlk(torch.nn.Module):
+        def __init__(self, val: float) -> None:
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.full((2, 2), val, dtype=torch.float32), requires_grad=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x * self.weight.mean()
+
+    class _DM(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocks = torch.nn.ModuleList([_ScaleBlk(1.0), _ScaleBlk(2.0)])
+
+    dm = _DM()
+    shared_hook_backup: dict[str, torch.Tensor] = {}
+    shared_model = types.SimpleNamespace(diffusion_model=dm, current_weight_patches_uuid=None)
+
+    class _SharedHookMP:
+        def __init__(self, current_hooks=None) -> None:
+            self.model = shared_model
+            self.load_device = torch.device("cpu")
+            self.offload_device = torch.device("cpu")
+            self.patches = {}
+            self.patches_uuid = None
+            self.is_clip = False
+            self.forced_hooks = None
+            self.current_hooks = current_hooks
+            self.hook_backup = shared_hook_backup
+
+        def model_size(self) -> int:
+            return 1000
+
+        def detach(self, unpatch_all: bool = True):
+            if unpatch_all:
+                self.unpatch_model(self.offload_device, unpatch_weights=True)
+            return self.model
+
+        def unpatch_model(self, *a, **kw) -> None:
+            pass
+
+        def patch_hooks(self, hooks) -> None:
+            if hooks is not None:
+                if "b1" not in self.hook_backup:
+                    self.hook_backup["b1"] = dm.blocks[1].weight.data.clone()
+                with torch.no_grad():
+                    dm.blocks[1].weight.fill_(float(hooks))
+            else:
+                self.unpatch_hooks()
+            self.current_hooks = hooks
+
+        def unpatch_hooks(self, whitelist_keys_set=None) -> None:
+            if "b1" in self.hook_backup:
+                with torch.no_grad():
+                    dm.blocks[1].weight.copy_(self.hook_backup.pop("b1"))
+            self.current_hooks = None
+
+        def apply_hooks(self, hooks, transformer_options=None, force_apply: bool = False):
+            # Exact ComfyUI ModelPatcher.apply_hooks early-return semantics (P1 #1 repro)
+            if self.current_hooks == hooks and (not force_apply or (not self.is_clip and hooks is None)):
+                return {}
+            self.patch_hooks(hooks)
+            return {}
+
+        def clone(self):
+            return _SharedHookMP(current_hooks=self.current_hooks)
+
+    mp_a = _SharedHookMP()
+    _attach_h3_block_streamer(mp_a, dm, keep_gpu_blocks=1)
+    # Create shallow sibling B BEFORE applying hook on A (B has current_hooks=None)
+    mp_b = mp_a.clone()
+
+    mp_a.load(device_to=torch.device("cpu"))
+    streamer = mp_a._orbit_streamer_state["streamer"]
+    refresh_calls = 0
+    restore_calls = 0
+    orig_refresh = streamer.refresh_offloaded_blocks
+    orig_restore = streamer.restore_host_refs
+
+    def _tracked_refresh(*a, **kw):
+        nonlocal refresh_calls
+        refresh_calls += 1
+        return orig_refresh(*a, **kw)
+
+    def _tracked_restore(*a, **kw):
+        nonlocal restore_calls
+        restore_calls += 1
+        return orig_restore(*a, **kw)
+
+    streamer.refresh_offloaded_blocks = _tracked_refresh
+    streamer.restore_host_refs = _tracked_restore
+
+    # P2 #1: sampler calls apply_hooks(None) on every batch -> 0 repacks & 0 restores
+    for _ in range(3):
+        mp_a.apply_hooks(None)
+    assert refresh_calls == 0
+    assert restore_calls == 0
+    assert getattr(dm, "_orbit_weight_epoch", 0) == 0
+
+    def _step_all():
+        holder = [torch.ones((2, 2))]
+        streamer.step_blocks(lambda _i, blk: holder.__setitem__(0, blk(holder[0])))
+        return holder[0]
+
+    # Apply hook on A -> active weight = 4.0
+    mp_a.apply_hooks(4.0)
+    assert refresh_calls == 1
+    assert torch.allclose(_step_all(), torch.full((2, 2), 4.0))
+
+    # P1 #1a: Detach A with unpatch_all=False, then load sibling B (forced_hooks=None)
+    mp_a.detach(unpatch_all=False)
+    mp_b.load(device_to=torch.device("cpu"))
+    assert mp_b.hook_backup == {}
+    assert mp_a.current_hooks is None
+    assert mp_b.current_hooks is None
+    assert torch.allclose(_step_all(), torch.full((2, 2), 2.0))
+
+    # P1 #1b: Direct B.apply_hooks(None) fast-path guard while A still holds active hook
+    mp_a.apply_hooks(5.0)
+    assert torch.allclose(_step_all(), torch.full((2, 2), 5.0))
+    mp_b.apply_hooks(None)
+    assert mp_b.hook_backup == {}
+    assert mp_a.current_hooks is None
+    assert torch.allclose(_step_all(), torch.full((2, 2), 2.0))
+
+    mp_b.detach(unpatch_all=True)
+
+
+def test_streamed_dynamic_detach_step_cache_and_subclass_guards(monkeypatch) -> None:
+    """Round-12 P1 #2, P1 #3, P2 #2, P2 #3 regressions across StepCache + real ComfyUI ModelPatcher classes."""
+    from nodes import _attach_h3_block_streamer
+    from orbit_x2v.dense.step_cache import install_dense_step_cache
+
+    if "comfy.ldm.minimax.model" not in sys.modules:
+        comfy_pkg = sys.modules.get("comfy") or types.ModuleType("comfy")
+        comfy_ldm = types.ModuleType("comfy.ldm")
+        comfy_mm_pkg = types.ModuleType("comfy.ldm.minimax")
+        comfy_mm_model = types.ModuleType("comfy.ldm.minimax.model")
+        comfy_mm_model.rope_rotation_table = lambda rf, _dt: rf
+        comfy_prefetch = types.ModuleType("comfy.model_prefetch")
+        comfy_prefetch.make_prefetch_queue = lambda *_a, **_kw: None
+        comfy_prefetch.prefetch_queue_pop = lambda *_a, **_kw: None
+        for nm, md in (
+            ("comfy", comfy_pkg),
+            ("comfy.ldm", comfy_ldm),
+            ("comfy.ldm.minimax", comfy_mm_pkg),
+            ("comfy.ldm.minimax.model", comfy_mm_model),
+            ("comfy.model_prefetch", comfy_prefetch),
+        ):
+            monkeypatch.setitem(sys.modules, nm, md)
+
+    class _ScaleBlk(torch.nn.Module):
+        def __init__(self, val: float) -> None:
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.full((2, 2), val, dtype=torch.float32), requires_grad=False)
+
+        def forward(self, h, *_a, **_kw):
+            return h * self.weight.mean()
+
+    class _DM(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocks = torch.nn.ModuleList([_ScaleBlk(2.0), _ScaleBlk(3.0)])
+
+        def rope_freqs(self, pos_ids, _dev):
+            return pos_ids
+
+        def _run_blocks(self, h, t_emb, mod_segments, layout, transformer_options):
+            for blk in self.blocks:
+                h = blk(h, t_emb, mod_segments, None, transformer_options=transformer_options)
+            return h
+
+    dm = _DM()
+
+    class _DynHookMP:
+        def __init__(self) -> None:
+            self.model = types.SimpleNamespace(diffusion_model=dm, current_weight_patches_uuid="u0")
+            self.load_device = torch.device("cpu")
+            self.offload_device = torch.device("cpu")
+            self.patches = {}
+            self.patches_uuid = "u0"
+            self.forced_hooks = None
+            self.current_hooks = None
+            self.hook_backup = {}
+
+        def model_size(self) -> int:
+            return 1000
+
+        def is_dynamic(self) -> bool:
+            return True
+
+        def partially_unload(self, *_a, **_kw):
+            return 0
+
+        def unpatch_model(self, device_to=None, unpatch_weights=True):
+            # Emulate ModelPatcherDynamic.unpatch_model delegating weights to partially_unload & skipping unpatch_hooks
+            if unpatch_weights:
+                self.partially_unload(None, 1e32)
+
+        def detach(self, unpatch_all=True):
+            if unpatch_all:
+                self.unpatch_model(self.offload_device, unpatch_weights=unpatch_all)
+            return self.model
+
+        def patch_hooks(self, hooks):
+            if hooks is not None:
+                if "b1" not in self.hook_backup:
+                    self.hook_backup["b1"] = dm.blocks[1].weight.data.clone()
+                with torch.no_grad():
+                    dm.blocks[1].weight.fill_(float(hooks))
+            else:
+                self.unpatch_hooks()
+            self.current_hooks = hooks
+
+        def unpatch_hooks(self, whitelist_keys_set=None):
+            if "b1" in self.hook_backup:
+                with torch.no_grad():
+                    dm.blocks[1].weight.copy_(self.hook_backup.pop("b1"))
+            self.current_hooks = None
+
+        def apply_hooks(self, hooks, transformer_options=None, force_apply=False):
+            if self.current_hooks == hooks and (not force_apply or hooks is None):
+                return {}
+            self.patch_hooks(hooks)
+            return {}
+
+    dyn_double = _DynHookMP()
+    _attach_h3_block_streamer(dyn_double, dm, keep_gpu_blocks=1)
+    cache = install_dense_step_cache(
+        dyn_double, thresh=0.1, warmup_steps=1, tail_steps=0, max_consecutive_skips=4, total_steps=10
+    )
+    try:
+        dyn_double.load(device_to=torch.device("cpu"))
+        layout = types.SimpleNamespace(position_ids=torch.zeros((1, 1)))
+        x = torch.ones((2, 2), dtype=torch.float32)
+
+        # Warm StepCache to 1 cached skip on weight=3.0 (total *6.0)
+        assert torch.allclose(dm._run_blocks(x.clone(), None, None, layout, {}), torch.full((2, 2), 6.0))
+        assert torch.allclose(dm._run_blocks(x.clone(), None, None, layout, {}), torch.full((2, 2), 6.0))
+        assert cache.stats.steps_cached == 1
+
+        # P1 #2: patch_hooks mutates only block 1 -> first forward MUST invalidate stale residual -> 10.0
+        dyn_double.apply_hooks(5.0)
+        assert torch.allclose(dm._run_blocks(x.clone(), None, None, layout, {}), torch.full((2, 2), 10.0))
+        assert cache.stats.steps_cached == 1
+
+        # P1 #3: full detach on wrapped dynamic patcher unpatches hooks & clears weight_patches_uuid despite no-op partially_unload
+        dyn_double.detach(unpatch_all=True)
+        assert dyn_double.hook_backup == {}
+        assert dyn_double.current_hooks is None
+        assert torch.allclose(dm.blocks[1].weight, torch.full((2, 2), 3.0))
+        assert dyn_double.model.current_weight_patches_uuid is None
+    finally:
+        cache.uninstall()
+
+    # Real ComfyUI ModelPatcher / ModelPatcherDynamic verification (CUDA+ComfyUI mode)
+    try:
+        import comfy.model_patcher as comfy_mp  # type: ignore
+    except ImportError:
+        return
+
+    class _BaseModelWrap(torch.nn.Module):
+        def __init__(self, dm_mod) -> None:
+            super().__init__()
+            self.diffusion_model = dm_mod
+            self.device = torch.device("cpu")
+
+        def model_dtype(self):
+            return torch.float32
+
+    # P2 #2: Static ModelPatcher subclass keeps its own custom hook methods
+    class _CustomStaticMP(comfy_mp.ModelPatcher):
+        def unpatch_hooks(self, whitelist_keys_set=None):
+            return "custom_unpatch_hooks"
+
+        def patch_hook_weight_to_device(self, *a, **kw):
+            return "custom_patch_hook_weight"
+
+    dm_static = _DM()
+    static_mp = _CustomStaticMP(_BaseModelWrap(dm_static), torch.device("cpu"), torch.device("cpu"), size=1000)
+    _attach_h3_block_streamer(static_mp, dm_static, keep_gpu_blocks=1)
+    assert static_mp.unpatch_hooks() == "custom_unpatch_hooks"
+    assert static_mp.patch_hook_weight_to_device() == "custom_patch_hook_weight"
+
+    # P1 #3 + P2 #3 on real ModelPatcherDynamic: detach(unpatch_all=True) unpatches hooks & partially_load(force_patch_weights=True) works
+    dm_dyn = _DM()
+    dyn_real = comfy_mp.ModelPatcherDynamic(_BaseModelWrap(dm_dyn), torch.device("cpu"), torch.device("cpu"), size=1000)
+    _attach_h3_block_streamer(dyn_real, dm_dyn, keep_gpu_blocks=1)
+    assert dyn_real.is_dynamic() is False
+    assert dyn_real.partially_load.__func__ is comfy_mp.ModelPatcher.partially_load
+
+    dyn_real.partially_load(torch.device("cpu"), extra_memory=0, force_patch_weights=True)
+    assert dyn_real._orbit_streamer_state["streamer"] is not None
+
+    key = "diffusion_model.blocks.1.weight"
+    orig_w = dm_dyn.blocks[1].weight.data.clone()
+    dyn_real.hook_backup[key] = (orig_w, torch.device("cpu"))
+    with torch.no_grad():
+        dm_dyn.blocks[1].weight.fill_(7.0)
+    dyn_real.detach(unpatch_all=True)
+    assert dyn_real.hook_backup == {}
+    assert torch.allclose(dm_dyn.blocks[1].weight, torch.full((2, 2), 3.0))
