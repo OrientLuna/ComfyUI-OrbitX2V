@@ -220,7 +220,7 @@ class OrbitX2VLingBotLoader:
             raise RuntimeError(
                 "Missing 'orbit-x2v' package or LingBot runtime dependency / 未检测到 orbit-x2v 引擎包或 LingBot 依赖。\n"
                 "请在当前 ComfyUI Python 环境中安装：\n"
-                "  pip install \"orbit-x2v>=0.4.2\"  （或运行 pip install -r requirements.txt）\n"
+                "  pip install \"orbit-x2v>=0.4.3\"  （或运行 pip install -r requirements.txt）\n"
                 f"原始错误 / Underlying error: {exc}"
             ) from exc
 
@@ -662,13 +662,24 @@ def _offload_patched_key_to_device(
         return
     parent, leaf = resolved
     val = getattr(parent, leaf, None)
-    if not isinstance(val, torch.Tensor) or val.device == target_dev:
-        return
-    moved = val.to(device=target_dev)
+    moved = None
+    try:
+        from orbit_x2v.dense.streaming import _move_tensor_obj
+
+        if val.device != target_dev or getattr(val, "_qdata", None) is not None:
+            moved = _move_tensor_obj(val, target_dev)
+        else:
+            return
+    except Exception:
+        if val.device == target_dev:
+            return
+        moved = val.to(device=target_dev)
     if (not torch.is_inference_mode_enabled()) and moved.is_inference():
         moved = moved.clone()
     if isinstance(val, torch.nn.Parameter):
         param = torch.nn.Parameter(moved, requires_grad=False)
+        if hasattr(moved, "_params") and not hasattr(param, "_params"):
+            param._params = moved._params  # type: ignore[attr-defined]
         if isinstance(parent, torch.nn.Module):
             parent.register_parameter(leaf, param)
         else:
@@ -821,41 +832,50 @@ def _attach_h3_block_streamer(
                 patch_dev = dev if use_gpu_patch else cpu_dev
                 oom_exc_cls = getattr(torch, "OutOfMemoryError", None)
                 patch_key_fn = getattr(mp_cur, "patch_weight_to_device", None)
-                if callable(patch_key_fn):
-                    for patch_key in list(mp_patches.keys()):
-                        if use_gpu_patch:
-                            try:
-                                patch_key_fn(patch_key, device_to=patch_dev)
-                                _offload_patched_key_to_device(m_cur, patch_key, cpu_dev, fallback_obj=dm_cur)
-                            except RuntimeError as exc:
-                                is_oom = (oom_exc_cls is not None and isinstance(exc, oom_exc_cls)) or (
-                                    "out of memory" in str(exc).lower()
-                                )
-                                if is_oom:
-                                    torch.cuda.empty_cache()
-                                    patch_key_fn(patch_key, device_to=cpu_dev)
-                                else:
-                                    raise
-                        else:
-                            patch_key_fn(patch_key, device_to=cpu_dev)
-                    if use_gpu_patch:
-                        torch.cuda.empty_cache()
-                elif callable(orig_load_fn):
-                    try:
-                        _call_unwrapped(
-                            orig_load_fn,
-                            load_is_method,
-                            mp_cur,
-                            cpu_dev,
-                            lowvram_model_memory=0,
-                            force_patch_weights=True,
-                            full_load=False,
-                        )
-                    except TypeError:
-                        _call_unwrapped(orig_load_fn, load_is_method, mp_cur, cpu_dev)
-                state["patched_uuid"] = cur_uuid
                 state["patched_owner_ref"] = mp_ref
                 state["patched_unpatch"] = (orig_unpatch_fn, unpatch_is_method) if callable(orig_unpatch_fn) else None
+                try:
+                    if callable(patch_key_fn):
+                        for patch_key in list(mp_patches.keys()):
+                            if use_gpu_patch:
+                                try:
+                                    patch_key_fn(patch_key, device_to=patch_dev)
+                                    _offload_patched_key_to_device(m_cur, patch_key, cpu_dev, fallback_obj=dm_cur)
+                                except RuntimeError as exc:
+                                    is_oom = (oom_exc_cls is not None and isinstance(exc, oom_exc_cls)) or (
+                                        "out of memory" in str(exc).lower()
+                                    )
+                                    if is_oom:
+                                        torch.cuda.empty_cache()
+                                        patch_key_fn(patch_key, device_to=cpu_dev)
+                                    else:
+                                        raise
+                            else:
+                                patch_key_fn(patch_key, device_to=cpu_dev)
+                        if use_gpu_patch:
+                            torch.cuda.empty_cache()
+                    elif callable(orig_load_fn):
+                        try:
+                            _call_unwrapped(
+                                orig_load_fn,
+                                load_is_method,
+                                mp_cur,
+                                cpu_dev,
+                                lowvram_model_memory=0,
+                                force_patch_weights=True,
+                                full_load=False,
+                            )
+                        except TypeError:
+                            _call_unwrapped(orig_load_fn, load_is_method, mp_cur, cpu_dev)
+                except Exception:
+                    if use_gpu_patch:
+                        try:
+                            torch.cuda.empty_cache()
+                        except Exception:
+                            pass
+                    _unpatch_previous_cpu_patches(fallback_owner=mp_cur)
+                    raise
+                state["patched_uuid"] = cur_uuid
             if dm_cur is not None:
                 existing = getattr(dm_cur, "_orbit_block_streamer", None)
                 state["streamer"] = (
@@ -979,7 +999,7 @@ class OrbitX2VLoadH3UNET:
             "optional": {
                 "parallel_workers": ("INT", {"default": 8, "min": 1, "max": 16, "step": 1}),
                 "mlp_chunk_size": ("INT", {"default": 0, "min": 0, "max": 65536, "step": 1024}),
-                "runtime_paradigm": (["auto", "discrete_offload", "uma_resident"], {"default": "auto"}),
+                "runtime_paradigm": (["auto", "discrete_offload", "uma_resident", "uma_staged_resident"], {"default": "auto"}),
                 "keep_gpu_blocks": (
                     "INT",
                     {
@@ -987,7 +1007,7 @@ class OrbitX2VLoadH3UNET:
                         "min": -1,
                         "max": 64,
                         "step": 1,
-                        "tooltip": "-1 = auto by VRAM budget; 0..49 streams remaining DiT blocks via 2-slot FixedSlotBlockStreamer (for 8G/12G cards or 16G 2K Regen2K).",
+                        "tooltip": "-1 = auto by VRAM budget; 0..N (up to 64, e.g. 0..50 for 50-block H3) keeps N blocks on GPU and streams remaining blocks via 2-slot FixedSlotBlockStreamer.",
                     },
                 ),
                 "sage_fp8_attention": ("BOOLEAN", {"default": False}),
@@ -1017,7 +1037,7 @@ class OrbitX2VLoadH3UNET:
             from orbit_x2v.uma import install_uma_mem_info_patch, resolve_runtime_policy
         except ImportError as exc:
             raise RuntimeError(
-                "Missing 'orbit-x2v>=0.4.2' dense loader runtime / 缺少 orbit-x2v>=0.4.2 引擎包。\n"
+                "Missing 'orbit-x2v>=0.4.3' dense loader runtime / 缺少 orbit-x2v>=0.4.3 引擎包。\n"
                 "请在当前 ComfyUI Python 环境中执行：\n"
                 "  pip install -r custom_nodes/ComfyUI-OrbitX2V/requirements.txt\n"
                 f"原始错误 / Underlying error: {exc}"

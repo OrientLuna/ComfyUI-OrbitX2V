@@ -1,4 +1,6 @@
-# ComfyUI-OrbitX2V（中文安装与使用指南 · `v0.4.2`）
+# ComfyUI-OrbitX2V（中文安装与使用指南 · `v0.4.3`）
+
+[English](README.md) | **简体中文**
 
 这是 **[OrbitX2V](https://github.com/OrientLuna/OrbitX2V)** 的官方 ComfyUI 原生节点仓库，支持在 ComfyUI 画布上用消费级显卡、工作站或统一内存设备直接运行 **与引擎联合定制的 `MiniMini-H3`（`FL2VA` / `Ref2VA` / `Regen2K`）**、同架构兼容的 **`MiniMax-H3` 系列** 与 **`LingBot-Video-MoE`**，并在画布内规划 **`MAGI-2`** 多卡/单卡显存槽位。
 
@@ -37,6 +39,10 @@
 ## 三、标准安装与内置工作流
 
 ```bash
+# 方式 A：通过 ComfyUI-Manager / Comfy CLI 安装
+comfy node install comfyui-orbitx2v
+
+# 方式 B：手动克隆安装
 cd ComfyUI/custom_nodes
 git clone https://github.com/OrientLuna/ComfyUI-OrbitX2V.git
 cd ComfyUI-OrbitX2V
@@ -60,15 +66,16 @@ pip install git+https://github.com/Disty0/sdnq.git
 
 ### 运行环境要求（必读）
 
-- 加载 `MiniMini-H3-Ref2VA v1.0`（含 128 层 8 项 codebook `w3a8_int8`）要求：**ComfyUI 已更新至支持 `w3a8_int8` 的版本** 且 **`comfy-kitchen >= 0.2.42`**（运行 `pip install -U "comfy-kitchen>=0.2.42"`）；
+- 加载 `MiniMini-H3-Ref2VA v1.0`（含 128 层 8 项 codebook `w3a8_int8`）要求：**ComfyUI 已更新至支持 `w3a8_int8` 的版本**、**`comfy-kitchen >= 0.2.42`**（`pip install -U "comfy-kitchen>=0.2.42"`）及 **`orbit-x2v >= 0.4.3`**；
 - 物理 `16 GB` 显卡若未启用 DynamicVRAM（`comfy_aimdo`）运行多图参考 Ref2VA，建议启动 ComfyUI 时加 `--reserve-vram 3.0`–`3.5` 为 32B Qwen3-VL 视觉塔预留足够编码显存；
-- 一站式双 UNET 的 `minimini_h3_regen2k_1080p_balanced.json` 单图工作流在单进程内同时承载编码器与双阶段模型，建议 **`>32 GB` 宿主内存**（或开启 swap）；`≤32 GB` 或内存受限环境推荐拆分为「Stage 1 保存潜空间 + Stage 2 Regen2K」两段工作流，或改用分段隔离的 `orbit-x2v dense` CLI。
+- 一站式双 UNET 的 `minimini_h3_regen2k_1080p_balanced.json` 单图工作流在单进程内同时承载编码器与双阶段模型，建议 **`>32 GB` 宿主内存**（或开启 swap）；`≤32 GB` 或内存受限环境请先运行 Stage 1 保存潜空间，清理模型后再单独运行 Stage 2 `Regen2K` 工作流（或用 `orbit-x2v dense --preset configs/minimini_h3_regen2k_svdq_16g.json` 对已有底图做精修）。
+- **LingBot 宿主机内存差异**：`OrbitX2VLingBotLoader` / `Sampler` 为支持画布连续出片会在 CPU 暂留编码器与 VAE（建议 `~30 GB` 内存）；`20–32 GB` 紧内存请改用三阶段完全隔离的 `orbit-x2v run` CLI。
 
 ---
 
 ## 四、包含节点（`OrbitX2V` 分类）
 
-- **`OrbitX2VLoadH3UNET`**：基于权重张量结构动态识别加载异构剪枝、混合量化与 SVDQuant 旁路权重（`MiniMini-H3` 及任意命名的同架构 `MiniMax-H3` 衍生权重，零文件名/SHA256 绑定），支持 `aimdo` 兼容加载、激活分块 `mlp_chunk_size`、惰性 2-slot `keep_gpu_blocks` 流式卸载（`-1` 自动，或显式 `0..50` 适配 `8G/12G` 与 `16G` 跑 `1080p/2K Regen2K`，流式模式覆写 `is_dynamic=False` 确保进入 `VAEDecode` 前彻底释放 VBAR/显存），以及 `sage_fp8_attention` / `step_cache_thresh` 加速开关。
+- **`OrbitX2VLoadH3UNET`**：基于权重张量结构动态识别加载异构剪枝、混合量化与 SVDQuant 旁路权重（`MiniMini-H3` 及社区 `MiniMax-H3` 衍生权重，零文件名/SHA256 绑定），支持机械硬盘自动顺序加载保护、流式模式下单键 GPU 打 LoRA（OOM 自动回退 CPU）与 `ModelPatcherDynamic` 克隆/sibling 共享权重备份还原、激活分块 `mlp_chunk_size`、惰性 2-slot `keep_gpu_blocks`（`-1` 自动或 `0..N` 最大 `64`；流式模式覆写 `is_dynamic=False` 确保 `VAEDecode` 前彻底释放 VBAR），以及 `sage_fp8_attention` / `step_cache_thresh` 与流式器叠加加速（支持 `uma_staged_resident`）。
 - **`OrbitX2VLingBotLoader` / `OrbitX2VLingBotSampler`**：加载与推理 `LingBot-Video-MoE`（内置 `hf_mirror` 国内镜像切换、统一内存策略适配与单槽位显存清理缓存）。
 - **`OrbitX2VMagi2Planner`**：纯 CPU 规划 `MAGI-2` 单卡 / 双卡 `PP=2` 显存与内存槽位。
 - **`OrbitX2VHardwareProbe`**：输出跨生态插件探测 `hardware_snapshot`（单卡/同构多卡/异构多卡/UMA 拓扑与 `cgroup v2` 余量）、`registered_plugins`、解析公式给出的 OOM 安全 `recommended_plans`，以及既有兼容性字段与当前 `HF_ENDPOINT`。
@@ -84,6 +91,6 @@ pip install git+https://github.com/Disty0/sdnq.git
 | `≤32G` 内存单进程跑一站式 `minimini_h3_regen2k_1080p_balanced.json` 被杀进程 | 单进程同时滞留 Qwen3-VL、VAE 与双阶段 UNET 超过 `20–32 GB` 物理内存阈值 | 拆分为 Stage 1 保存潜空间与 Stage 2 Regen2K 两段执行、开启适量 swap，或改用 `orbit-x2v dense` CLI |
 | 拖入 `minimini_h3_*.json` 到画布没反应或报错 | 导入了 `api/` 目录的 API 格式 | 请拖拽 **`example_workflows/ui/`** 目录下的文件；若用 `api/` 请在 ComfyUI 开启 Dev Mode 后点 `Load (API Format)` |
 | 下载模型卡死或 `ConnectTimeout` | 无法直连 `huggingface.co` | 节点中将 `hf_mirror` 选为 `https://hf-mirror.com (China Mirror)`，或填本地文件夹路径 |
-| `Missing 'orbit-x2v'` | 未安装核心加速库 | 确认在 **ComfyUI 同一个 Python** 下运行 `pip install orbit-x2v` |
+| `Missing 'orbit-x2v>=0.4.3'` | 未安装核心加速库或版本低于 `0.4.3` | 确认在 **ComfyUI 同一个 Python** 下运行 `pip install -U "orbit-x2v>=0.4.3"` |
 | 缺 `lingbot_video` 或 `sdnq` | 未安装 SDNQ 量化支持 | 运行 `pip install git+https://github.com/Disty0/sdnq.git` |
 | 32G 电脑切分辨率后显存报错 | 上一个工作流未释放模型 | 在 `Sampler` 勾选 `release_after = True` 或点击 ComfyUI 的 **Free** 释放显存 |

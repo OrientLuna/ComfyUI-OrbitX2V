@@ -10,7 +10,8 @@
     "class_type": "OrbitX2VLoadH3UNET",
     "inputs": {
       "unet_name": "minimini-h3-regen2k-svdq-v1.0.safetensors",
-      "weight_dtype": "default"
+      "weight_dtype": "default",
+      "mlp_chunk_size": 16384
     }
   },
   "3": {

@@ -188,6 +188,9 @@ def test_example_workflow_json_valid() -> None:
     assert {"OrbitX2VLingBotLoader", "OrbitX2VLingBotSampler", "OrbitX2VHardwareProbe"} <= types_in_wf
     loader_node = next(n for n in lingbot_wf["nodes"] if n["type"] == "OrbitX2VLingBotLoader")
     assert len(loader_node["widgets_values"]) == 11
+    sampler_node = next(n for n in lingbot_wf["nodes"] if n["type"] == "OrbitX2VLingBotSampler")
+    assert len(sampler_node["widgets_values"]) == 15
+    assert sampler_node["widgets_values"][9] == "fixed"
 
     for wf_name in (
         "minimini_h3_fl2va_16g.json",
@@ -225,6 +228,7 @@ def test_example_workflow_json_valid() -> None:
         if wf_name == "minimini_h3_regen2k_1080p_balanced_api.json":
             cond_src_id = wf["19"]["inputs"]["conditioning"][0]
             assert wf[cond_src_id]["class_type"] == "CLIPTextEncode"
+            assert wf["2"]["inputs"].get("mlp_chunk_size") == 16384
 
 
 def test_load_h3_unet_node_mocked_cpu(monkeypatch) -> None:
@@ -797,3 +801,50 @@ def test_round5_streamed_load_gpu_patch_and_offload(monkeypatch) -> None:
         ("empty_cache",),
     ]
     assert mp_oom.model.diffusion_model.blocks[0].weight.device == torch.device("cpu")
+
+    # Verify non-OOM failure mid-patch rolls back already-patched backups and keeps patched_uuid clean
+    import pytest
+
+    rollback_events: list[str] = []
+
+    class _RollbackMP:
+        def __init__(self):
+            b0 = torch.nn.Module()
+            b0.register_parameter("weight", torch.nn.Parameter(torch.ones((2, 2)), requires_grad=False))
+            self.model = types.SimpleNamespace(diffusion_model=types.SimpleNamespace(blocks=torch.nn.ModuleList([b0])))
+            self.offload_device = torch.device("cpu")
+            self.load_device = torch.device("cpu")
+            self.patches = {"blocks.0.weight": ("lora", 1.0), "blocks.1.weight": ("lora", 1.0)}
+            self.patches_uuid = "bad_u1"
+            self.backup = {}
+
+        def model_size(self):
+            return 1000
+
+        def patch_weight_to_device(self, key, device_to=None):
+            if key == "blocks.0.weight":
+                b0 = self.model.diffusion_model.blocks[0]
+                self.backup[key] = types.SimpleNamespace(weight=b0.weight.data.clone())
+                b0.register_parameter("weight", torch.nn.Parameter(torch.full((2, 2), 9.0), requires_grad=False))
+                return
+            raise ValueError("Simulated corrupt LoRA key")
+
+        def restore_loaded_backups(self):
+            for k in list(self.backup.keys()):
+                bk = self.backup.pop(k)
+                self.model.diffusion_model.blocks[0].register_parameter(
+                    "weight", torch.nn.Parameter(bk.weight, requires_grad=False)
+                )
+            rollback_events.append("restored")
+
+        def unpatch_model(self, device_to=None, unpatch_weights=True):
+            rollback_events.append("unpatched")
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    mp_rb = _RollbackMP()
+    _attach_h3_block_streamer(mp_rb, mp_rb.model.diffusion_model, keep_gpu_blocks=1)
+    with pytest.raises(ValueError, match="corrupt LoRA"):
+        mp_rb.load()
+    assert "restored" in rollback_events
+    assert mp_rb._orbit_streamer_state["patched_uuid"] is None
+    assert torch.allclose(mp_rb.model.diffusion_model.blocks[0].weight.data, torch.ones((2, 2)))

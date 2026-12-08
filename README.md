@@ -1,17 +1,18 @@
-# ComfyUI-OrbitX2V (`v0.4.2`)
+# ComfyUI-OrbitX2V (`v0.4.3`)
 
 > **[中文安装与使用指南 / Chinese Guide](README_zh.md)**
 
-Native ComfyUI custom nodes for **[OrbitX2V](https://github.com/OrientLuna/OrbitX2V)** — run engine co-designed **`MiniMini-H3` (`FL2VA` / `Ref2VA` / `Regen2K`)**, compatible **`MiniMax-H3`** family checkpoints, and **`LingBot-Video-MoE`** directly inside ComfyUI across consumer GPUs, workstations, and unified-memory systems, or plan **`MAGI-2`** deployments on your canvas.
+Native ComfyUI custom nodes for **[OrbitX2V](https://github.com/OrientLuna/OrbitX2V)** — run engine co-designed **`MiniMini-H3` (`FL2VA` / `Ref2VA` / `Regen2K`)**, compatible **`MiniMax-H3`** family/community derivatives (including `H3-Image` / `P-H3` structural probing and LoRA workflows), and **`LingBot-Video-MoE`** directly inside ComfyUI across consumer GPUs, workstations, and unified-memory systems, or plan **`MAGI-2`** deployments on your canvas.
 
-## China Mainland Creators Quick Tips (国内使用要点)
+## Offline / China Mainland Quick Tips (国内与离线使用要点)
 
-1. **Dual-hosted `MiniMini-H3` downloads (HuggingFace + ModelScope)**: Grab `MiniMini-H3-FL2VA / Ref2VA / Regen2K` directly without proxies on **ModelScope** (`https://modelscope.cn/models/OrientLuna/MiniMini-H3-*`) or **HuggingFace** (`https://huggingface.co/OrientLuna/MiniMini-H3-*`):
+1. **Offline Local Model Placement (`MiniMini-H3` / `MiniMax-H3`)**: Place downloaded `.safetensors` checkpoints directly under `ComfyUI/models/diffusion_models/` (and clips under `ComfyUI/models/text_encoders/`, VAEs under `ComfyUI/models/vae/`) and select them in `OrbitX2VLoadH3UNET`.
+2. **Dual-hosted `MiniMini-H3` downloads (HuggingFace + ModelScope)**: Grab `MiniMini-H3-FL2VA / Ref2VA / Regen2K` directly without proxies on **ModelScope** (`https://modelscope.cn/models/OrientLuna/MiniMini-H3-*`) or **HuggingFace** (`https://huggingface.co/OrientLuna/MiniMini-H3-*`):
    - **FL2VA**: [HuggingFace](https://huggingface.co/OrientLuna/MiniMini-H3-FL2VA) · [ModelScope](https://modelscope.cn/models/OrientLuna/MiniMini-H3-FL2VA)
    - **Ref2VA**: [HuggingFace](https://huggingface.co/OrientLuna/MiniMini-H3-Ref2VA) · [ModelScope](https://modelscope.cn/models/OrientLuna/MiniMini-H3-Ref2VA)
    - **Regen2K**: [HuggingFace](https://huggingface.co/OrientLuna/MiniMini-H3-Regen2K) · [ModelScope](https://modelscope.cn/models/OrientLuna/MiniMini-H3-Regen2K)
-2. **Zero-proxy `LingBot-30B` HuggingFace mirror**: Switch `hf_mirror` right inside **`OrbitX2VLingBotLoader`** to **`https://hf-mirror.com (China Mirror)`** (or paste a pre-downloaded local folder path into `model_root` for 100% offline loading).
-3. **Windows Portable ComfyUI (秋葉 / 绘世)**: Install dependencies with `.\python_embeded\python.exe -m pip install -r ComfyUI\custom_nodes\ComfyUI-OrbitX2V\requirements.txt`.
+3. **Zero-proxy `LingBot-30B` HuggingFace mirror**: Switch `hf_mirror` right inside **`OrbitX2VLingBotLoader`** to **`https://hf-mirror.com (China Mirror)`** (or paste a pre-downloaded local folder path into `model_root` for 100% offline loading).
+4. **Windows Portable ComfyUI (秋葉 / 绘世)**: Install dependencies with `.\python_embeded\python.exe -m pip install -r ComfyUI\custom_nodes\ComfyUI-OrbitX2V\requirements.txt`.
 
 ## Hardware Tiers
 
@@ -40,9 +41,10 @@ pip install git+https://github.com/Disty0/sdnq.git
 
 ### Runtime Requirements (Required for `MiniMini-H3`)
 
-- Running `MiniMini-H3-Ref2VA v1.0` (which contains 128 `w3a8_int8` 8-entry codebook layers) requires **a ComfyUI release supporting `w3a8_int8`** AND **`comfy-kitchen >= 0.2.42`** (`pip install -U "comfy-kitchen>=0.2.42"`).
+- Running `MiniMini-H3-Ref2VA v1.0` (which contains 128 `w3a8_int8` 8-entry codebook layers) requires **a ComfyUI release supporting `w3a8_int8`** AND **`comfy-kitchen >= 0.2.42`** (`pip install -U "comfy-kitchen>=0.2.42"`), plus **`orbit-x2v >= 0.4.3`**.
 - On physical `16 GB` GPUs without `comfy_aimdo` DynamicVRAM enabled, launch ComfyUI with **`--reserve-vram 3.0`**–**`3.5`** (or `--lowvram`) when running multi-image `MiniMaxH3ReferenceToVideo` so 32B Qwen3-VL has enough headroom in Stage 1.
-- The single-graph two-UNET `Regen2K` UI workflow (`minimini_h3_regen2k_1080p_balanced.json`) requires **`>32 GB` host RAM** (or active swap) when executed end-to-end inside one process; on `≤32 GB` / tight-memory setups, run Stage 1 and Stage 2 separately (saving the latent) or use the stage-isolated `orbit-x2v dense` CLI.
+- The single-graph two-UNET `Regen2K` UI workflow (`minimini_h3_regen2k_1080p_balanced.json`) requires **`>32 GB` host RAM** (or active swap) when executed end-to-end inside one process; on `≤32 GB` / tight-memory setups, run Stage 1 and Stage 2 in separate ComfyUI runs (save the Stage-1 latent, clear models, then run Stage-2 `Regen2K` standalone or via `orbit-x2v dense --preset configs/minimini_h3_regen2k_svdq_16g.json`).
+- **LingBot Host Memory Note**: `OrbitX2VLingBotLoader` / `OrbitX2VLingBotSampler` caches the VAE + CPU text encoder for interactive canvas re-runs (`~30 GB` host RAM recommended for `LingBot-30B`); on tighter `20–32 GB` host memory, use the 3-stage isolated `orbit-x2v run` CLI instead.
 
 ## Example Workflows (`example_workflows/`)
 
@@ -61,7 +63,7 @@ pip install git+https://github.com/Disty0/sdnq.git
 
 | Node | Purpose |
 | :--- | :--- |
-| **`OrbitX2VLoadH3UNET`** | Structurally loads heterogeneous pruned, mixed-precision, and SVDQuant checkpoints across **`MiniMini-H3`** and same-architecture **`MiniMax-H3`** fine-tunes (zero filename or SHA256 coupling via `ModelFamilyPlugin`), with `aimdo`-safe mmap loading, optional `mlp_chunk_size`, lazy 2-slot `keep_gpu_blocks` block streaming (`-1` auto or `0..50` for `8G/12G` GPUs & `16G` `1080p/2K` Regen2K; overrides `is_dynamic=False` so `VAEDecode` evicts the streamed UNET cleanly), plus `sage_fp8_attention` and `step_cache_thresh` |
+| **`OrbitX2VLoadH3UNET`** | Structurally loads heterogeneous pruned, mixed-precision, and SVDQuant checkpoints across **`MiniMini-H3`** and same-architecture **`MiniMax-H3`** derivatives (zero filename/SHA256 coupling via `ModelFamilyPlugin`), with rotational HDD sequential guard, GPU-assisted single-key LoRA patching with CPU OOM fallback & `ModelPatcherDynamic` clone/sibling backup restoration, `mlp_chunk_size`, lazy 2-slot `keep_gpu_blocks` block streaming (`-1` auto or `0..N` up to `64`, overriding `is_dynamic=False` so `VAEDecode` evicts cleanly), plus `sage_fp8_attention` and `step_cache_thresh` stacking with streamer |
 | **`OrbitX2VLingBotLoader`** | Loads LingBot-Video-MoE with built-in `hf_mirror` selector, UMA-aware tiling policy, and single-slot eviction cache |
 | **`OrbitX2VLingBotSampler`** | Runs isolated Text Encode → MoE Denoise → VAE Decode; outputs `[T, H, W, 3]` `float32` `IMAGE` batch + optional MP4 + JSON telemetry |
 | **`OrbitX2VMagi2Planner`** | Pure-CPU capacity planner for MAGI-2 (`single` / `dual_pp`) |
@@ -75,6 +77,10 @@ pip install git+https://github.com/Disty0/sdnq.git
 | Physical `16 GB` GPU OOMs inside `CLIPLoader` / multi-image `MiniMaxH3ReferenceToVideo` | Without `comfy_aimdo` DynamicVRAM, Stage-1 32B Qwen3-VL vision encoding needs extra reserved headroom | Start ComfyUI with `--reserve-vram 3.0`–`3.5` (or `--lowvram`); the `orbit-x2v` CLI sets this headroom automatically on 16G cards |
 | Single-graph `minimini_h3_regen2k_1080p_balanced.json` gets OOM-killed on `≤32 GB` RAM | Holding both 32B Qwen3-VL, VAEs, and two UNETs simultaneously in one ComfyUI process exceeds `20–32 GB` host RAM without swap | Split Stage 1 (save latent) and Stage 2 `Regen2K` into separate graphs, enable host swap, or run via `orbit-x2v dense` CLI |
 | Dragging `example_workflows/api/*.json` into browser fails | API prompt JSONs require Dev Mode | Use files in `example_workflows/ui/` for browser drag-and-drop |
+| Download stalls or `ConnectTimeout` | Cannot reach `huggingface.co` directly | Select `https://hf-mirror.com (China Mirror)` in `hf_mirror` or enter a local folder path |
+| `Missing 'orbit-x2v>=0.4.3'` | Core engine not installed or outdated in ComfyUI's Python | Run `pip install -U "orbit-x2v>=0.4.3"` in the **exact Python environment** running ComfyUI |
+| Missing `lingbot_video` or `sdnq` | `sdnq` quantization package not installed | Run `pip install git+https://github.com/Disty0/sdnq.git` |
+| VRAM error after switching resolution on `32 GB` PC | Previous workflow model remained resident | Enable `release_after = True` on `OrbitX2VLingBotSampler` or click ComfyUI **Free** |
 
 ## License
 
