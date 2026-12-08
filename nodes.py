@@ -123,8 +123,11 @@ class OrbitLingBotHandle:
     scheduler: Any
     model_root: str
     config: dict[str, Any] = field(default_factory=dict)
+    loader_kwargs: dict[str, Any] = field(default_factory=dict)
+    closed: bool = False
 
     def close(self) -> None:
+        self.closed = True
         if self.adapter is not None and hasattr(self.adapter, "close"):
             try:
                 self.adapter.close()
@@ -202,7 +205,11 @@ class OrbitX2VLingBotLoader:
             int(moe_top_k),
         )
         cached = _ACTIVE_HANDLE_CACHE.get(cache_key)
-        if cached is not None:
+        if (
+            cached is not None
+            and not getattr(cached, "closed", False)
+            and not getattr(getattr(cached, "adapter", None), "_closed", False)
+        ):
             return (cached,)
 
         _clear_cached_handles(keep_key=cache_key)
@@ -276,6 +283,19 @@ class OrbitX2VLingBotLoader:
             precision_mode=precision_mode,
             device="cuda",
         )
+        loader_kwargs = {
+            "model_root": model_root,
+            "hf_mirror": hf_mirror,
+            "vram_budget_gb": float(vram_budget_gb),
+            "precision_mode": precision_mode,
+            "step_cache_thresh": float(step_cache_thresh),
+            "attn_backend": attn_backend,
+            "kernel_mode": kernel_mode,
+            "fuse_adaln": bool(fuse_adaln),
+            "fuse_qk_rope": bool(fuse_qk_rope),
+            "vae_tiling": bool(vae_tiling),
+            "moe_top_k": int(moe_top_k),
+        }
         handle = OrbitLingBotHandle(
             stage_pipe=stage_pipe,
             adapter=adapter,
@@ -290,9 +310,36 @@ class OrbitX2VLingBotLoader:
                 "hf_mirror": hf_mirror,
                 "runtime_paradigm": policy.paradigm,
             },
+            loader_kwargs=loader_kwargs,
+            closed=False,
         )
         _ACTIVE_HANDLE_CACHE[cache_key] = handle
         return (handle,)
+
+
+def _ensure_open_lingbot_handle(handle: OrbitLingBotHandle) -> OrbitLingBotHandle:
+    """Reopen a handle in-place if release_after=True previously closed it while ComfyUI kept the node output cached."""
+    if not (
+        getattr(handle, "closed", False)
+        or getattr(getattr(handle, "adapter", None), "_closed", False)
+    ):
+        return handle
+    kwargs = getattr(handle, "loader_kwargs", None)
+    if not kwargs:
+        raise RuntimeError(
+            "OrbitLingBotHandle is closed after release_after=True; re-run OrbitX2VLingBotLoader to reload."
+        )
+    (reopened,) = OrbitX2VLingBotLoader().load_pipeline(**kwargs)
+    handle.stage_pipe = reopened.stage_pipe
+    handle.adapter = reopened.adapter
+    handle.scheduler = reopened.scheduler
+    handle.model_root = reopened.model_root
+    handle.config = reopened.config
+    handle.closed = False
+    for k, v in list(_ACTIVE_HANDLE_CACHE.items()):
+        if v is reopened:
+            _ACTIVE_HANDLE_CACHE[k] = handle
+    return handle
 
 
 class OrbitX2VLingBotSampler:
@@ -360,6 +407,7 @@ class OrbitX2VLingBotSampler:
             except Exception:
                 neg = ""
 
+        orbit_pipe = _ensure_open_lingbot_handle(orbit_pipe)
         dev = orbit_pipe.stage_pipe.device
         t0 = time.perf_counter()
         if torch.cuda.is_available() and dev.type == "cuda":
@@ -620,6 +668,10 @@ def _release_if_last_owner(state: dict[str, Any]) -> None:
     refs = state.get("owner_refs")
     if refs is None or not any(r() is not None for r in refs):
         _release_streamer_state(state)
+        dm_ref = state.get("dm_ref")
+        dm_obj = dm_ref() if dm_ref is not None else None
+        if dm_obj is not None and getattr(dm_obj, "_orbit_streamer_state", None) is state:
+            dm_obj._orbit_streamer_state = None
 
 
 def _unwrap_method(obj: Any, attr: str) -> tuple[Any, bool]:
@@ -710,12 +762,69 @@ def _call_unwrapped(fn: Any, is_method: bool, target: Any, *args: Any, **kwargs:
 
 
 def _isolate_fresh_clone_hook_state(source_mp: Any, cloned_mp: Any) -> None:
-    """Isolate fresh non-shared clone hook state so unpatching it cannot mutate or clear source hook_backup."""
+    """Isolate fresh vs copied clone hook state so unpatching it cannot mutate source or orphan copied hooks."""
     if source_mp is None or cloned_mp is None:
         return
     src_hb = getattr(source_mp, "hook_backup", None)
     cln_hb = getattr(cloned_mp, "hook_backup", None)
-    if isinstance(cln_hb, dict) and cln_hb is src_hb:
+    if not (isinstance(cln_hb, dict) and cln_hb is src_hb):
+        return
+    if not src_hb:
+        cloned_mp.hook_backup = {}
+        return
+
+    src_model = getattr(source_mp, "model", None)
+    cln_model = getattr(cloned_mp, "model", None)
+    copied_hooked_weights = False
+    resolved_any = False
+
+    def _raw_cpu(tensor_obj: Any) -> torch.Tensor:
+        q = getattr(tensor_obj, "_qdata", None)
+        t = q if isinstance(q, torch.Tensor) else tensor_obj
+        return t.detach().cpu()
+
+    for key, bk_entry in src_hb.items():
+        parts = [p for p in str(key).split(".") if p]
+        cln_res = None
+        src_res = None
+        for root in (cln_model, getattr(cln_model, "diffusion_model", None)):
+            cln_res = _resolve_attr_parent(root, parts)
+            if cln_res is not None:
+                break
+        for root in (src_model, getattr(src_model, "diffusion_model", None)):
+            src_res = _resolve_attr_parent(root, parts)
+            if src_res is not None:
+                break
+        bk_tensor = bk_entry[0] if isinstance(bk_entry, tuple) and len(bk_entry) >= 1 else bk_entry
+        cln_tensor = getattr(cln_res[0], cln_res[1], None) if cln_res is not None else None
+        src_tensor = getattr(src_res[0], src_res[1], None) if src_res is not None else None
+        if (
+            isinstance(bk_tensor, torch.Tensor)
+            and isinstance(cln_tensor, torch.Tensor)
+            and isinstance(src_tensor, torch.Tensor)
+        ):
+            resolved_any = True
+            bk_raw = _raw_cpu(bk_tensor)
+            cln_raw = _raw_cpu(cln_tensor)
+            src_raw = _raw_cpu(src_tensor)
+            if (cln_raw.shape != bk_raw.shape or cln_raw.dtype != bk_raw.dtype or not torch.equal(cln_raw, bk_raw)) and (
+                cln_raw.shape == src_raw.shape and cln_raw.dtype == src_raw.dtype and torch.equal(cln_raw, src_raw)
+            ):
+                copied_hooked_weights = True
+                break
+
+    if copied_hooked_weights or not resolved_any:
+        new_hb: dict[Any, Any] = {}
+        for k, v in src_hb.items():
+            if isinstance(v, tuple) and len(v) >= 1:
+                first = v[0].clone() if isinstance(v[0], torch.Tensor) else v[0]
+                new_hb[k] = (first, *v[1:])
+            elif isinstance(v, torch.Tensor):
+                new_hb[k] = v.clone()
+            else:
+                new_hb[k] = v
+        cloned_mp.hook_backup = new_hb
+    else:
         cloned_mp.hook_backup = {}
         if hasattr(cloned_mp, "current_hooks"):
             cloned_mp.current_hooks = None
@@ -894,10 +1003,15 @@ def _attach_h3_block_streamer(
     orig_clone_fn, clone_is_method = _unwrap_method(model_patcher, "clone")
     mp_ref = weakref.ref(model_patcher)
 
+    if _shared_state is None and dm is not None:
+        existing_dm_state = getattr(dm, "_orbit_streamer_state", None)
+        if isinstance(existing_dm_state, dict):
+            _shared_state = existing_dm_state
+
     if _shared_state is not None:
         state = _shared_state
         owner_refs = state.setdefault("owner_refs", [])
-        owner_refs[:] = [r for r in owner_refs if r() is not None]
+        owner_refs[:] = [r for r in owner_refs if r() is not None and r() is not model_patcher]
         owner_refs.append(mp_ref)
         streamed_vram_bytes = int(state.get("streamed_vram_bytes", 0))
     else:
@@ -929,6 +1043,8 @@ def _attach_h3_block_streamer(
             "patched_unpatch": None,
             "active_owner_ref": None,
         }
+        if dm is not None:
+            dm._orbit_streamer_state = state
 
     def _resolve_dm_cur(mp_cur: Any = None) -> Any:
         dm_cur = dm_ref() if dm_ref is not None else None
@@ -1274,17 +1390,25 @@ def _attach_h3_block_streamer(
             cur_dm = dm_ref() if dm_ref is not None else (getattr(getattr(mp_cur, "model", None), "diffusion_model", None) if mp_cur is not None else None)
             cloned_dm = getattr(getattr(cloned, "model", None), "diffusion_model", None)
             same_dm = cloned_dm is not None and cloned_dm is cur_dm
+            existing_dm_state = (
+                getattr(cloned_dm, "_orbit_streamer_state", None)
+                if (not same_dm and cloned_dm is not None)
+                else None
+            )
+            if not isinstance(existing_dm_state, dict):
+                existing_dm_state = None
             full_sz = int(state.get("full_model_size", 0) or 0)
             if not same_dm:
                 _isolate_fresh_clone_hook_state(mp_cur, cloned)
-                if full_sz > 0 and hasattr(cloned, "size"):
-                    cloned.size = full_sz
-                _apply_h3_exec_options(cloned, state.get("exec_opts"))
+                if existing_dm_state is None:
+                    if full_sz > 0 and hasattr(cloned, "size"):
+                        cloned.size = full_sz
+                    _apply_h3_exec_options(cloned, state.get("exec_opts"))
             _attach_h3_block_streamer(
                 cloned,
                 cloned_dm,
                 keep_gpu_blocks=keep_gpu_blocks,
-                _shared_state=(state if same_dm else None),
+                _shared_state=(state if same_dm else existing_dm_state),
                 _full_model_size=(full_sz if full_sz > 0 else None),
                 _exec_opts=state.get("exec_opts"),
             )

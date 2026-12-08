@@ -1861,11 +1861,14 @@ def test_streamed_sibling_clone_none_hook_handoff_and_zero_repack_fast_path() ->
 
 
 def test_streamed_dynamic_detach_step_cache_and_subclass_guards(monkeypatch) -> None:
-    """Round-12 P1 #2, P1 #3, P2 #2, P2 #3 regressions across StepCache + real ComfyUI ModelPatcher classes."""
+    """Round-12/14 CPU standalone regressions for dynamic detach + StepCache hook invalidation."""
     from nodes import _attach_h3_block_streamer
     from orbit_x2v.dense.step_cache import install_dense_step_cache
 
-    if "comfy.ldm.minimax.model" not in sys.modules:
+    try:
+        import comfy.ldm.minimax.model  # type: ignore  # noqa: F401
+        import comfy.model_prefetch  # type: ignore  # noqa: F401
+    except ImportError:
         comfy_pkg = sys.modules.get("comfy") or types.ModuleType("comfy")
         comfy_ldm = types.ModuleType("comfy.ldm")
         comfy_mm_pkg = types.ModuleType("comfy.ldm.minimax")
@@ -1987,11 +1990,47 @@ def test_streamed_dynamic_detach_step_cache_and_subclass_guards(monkeypatch) -> 
     finally:
         cache.uninstall()
 
-    # Real ComfyUI ModelPatcher / ModelPatcherDynamic verification (CUDA+ComfyUI mode)
-    try:
-        import comfy.model_patcher as comfy_mp  # type: ignore
-    except ImportError:
-        return
+
+def test_real_comfyui_integration_lifecycle() -> None:
+    """Round-14 P2 #2 + P1 #1/#2/#3/#4 real-ComfyUI integration suite (explicitly skipped only when ComfyUI unavailable)."""
+    import copy
+    import gc
+    import pytest
+    import weakref
+
+    comfy_aimdo_ctrl = pytest.importorskip("comfy_aimdo.control")
+    if getattr(comfy_aimdo_ctrl, "lib", None) is None:
+        comfy_aimdo_ctrl.init()
+    comfy_hb = importlib.import_module("comfy_aimdo.host_buffer")
+    if getattr(comfy_hb, "lib", None) is None and getattr(comfy_aimdo_ctrl, "lib", None) is not None:
+        importlib.reload(comfy_hb)
+    comfy_mp = pytest.importorskip("comfy.model_patcher")
+    comfy_hooks = pytest.importorskip("comfy.hooks")
+    pytest.importorskip("comfy.ldm.minimax.model")
+
+    from nodes import _attach_h3_block_streamer
+    from orbit_x2v.dense.step_cache import install_dense_step_cache
+
+    class _ScaleBlk(torch.nn.Module):
+        def __init__(self, val: float) -> None:
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.full((2, 2), val, dtype=torch.float32), requires_grad=False)
+
+        def forward(self, h, *_a, **_kw):
+            return h * self.weight.mean()
+
+    class _DM(torch.nn.Module):
+        def __init__(self, val: float = 3.0) -> None:
+            super().__init__()
+            self.blocks = torch.nn.ModuleList([_ScaleBlk(2.0), _ScaleBlk(val)])
+
+        def rope_freqs(self, pos_ids, _dev):
+            return pos_ids
+
+        def _run_blocks(self, h, t_emb, mod_segments, layout, transformer_options):
+            for blk in self.blocks:
+                h = blk(h, t_emb, mod_segments, None, transformer_options=transformer_options)
+            return h
 
     class _BaseModelWrap(torch.nn.Module):
         def __init__(self, dm_mod) -> None:
@@ -2002,7 +2041,12 @@ def test_streamed_dynamic_detach_step_cache_and_subclass_guards(monkeypatch) -> 
         def model_dtype(self):
             return torch.float32
 
-    # P2 #2: Static ModelPatcher subclass keeps its own custom hook methods
+    cpu = torch.device("cpu")
+    key = "diffusion_model.blocks.1.weight"
+    layout = types.SimpleNamespace(position_ids=torch.zeros((1, 1)))
+    x = torch.ones((2, 2), dtype=torch.float32)
+
+    # 1. Static ModelPatcher subclass keeps its own custom hook methods
     class _CustomStaticMP(comfy_mp.ModelPatcher):
         def unpatch_hooks(self, whitelist_keys_set=None):
             return "custom_unpatch_hooks"
@@ -2011,61 +2055,223 @@ def test_streamed_dynamic_detach_step_cache_and_subclass_guards(monkeypatch) -> 
             return "custom_patch_hook_weight"
 
     dm_static = _DM()
-    static_mp = _CustomStaticMP(_BaseModelWrap(dm_static), torch.device("cpu"), torch.device("cpu"), size=1000)
+    static_mp = _CustomStaticMP(_BaseModelWrap(dm_static), cpu, cpu, size=1000)
     _attach_h3_block_streamer(static_mp, dm_static, keep_gpu_blocks=1)
     assert static_mp.unpatch_hooks() == "custom_unpatch_hooks"
     assert static_mp.patch_hook_weight_to_device() == "custom_patch_hook_weight"
 
-    # P1 #3 + P2 #3 on real ModelPatcherDynamic: CUDA load_device avoids CPU reroute, detach(unpatch_all=True) unpatches, forced partial load works
+    # 2. Real ModelPatcherDynamic: CUDA load_device avoids CPU reroute, forced partial load + detach unpatch hooks
     dm_dyn = _DM()
-    dyn_real = comfy_mp.ModelPatcherDynamic(
-        _BaseModelWrap(dm_dyn), torch.device("cuda", 0), torch.device("cpu"), size=1000
-    )
+    dyn_real = comfy_mp.ModelPatcherDynamic(_BaseModelWrap(dm_dyn), torch.device("cuda", 0), cpu, size=1000)
     assert type(dyn_real) is comfy_mp.ModelPatcherDynamic
     _attach_h3_block_streamer(dyn_real, dm_dyn, keep_gpu_blocks=1)
     assert dyn_real.is_dynamic() is False
     assert dyn_real.partially_load.__func__ is comfy_mp.ModelPatcher.partially_load
 
-    dyn_real.partially_load(torch.device("cpu"), extra_memory=0, force_patch_weights=True)
+    dyn_real.partially_load(cpu, extra_memory=0, force_patch_weights=True)
     assert dyn_real._orbit_streamer_state["streamer"] is not None
-
-    key = "diffusion_model.blocks.1.weight"
     orig_w = dm_dyn.blocks[1].weight.data.clone()
-    dyn_real.hook_backup[key] = (orig_w, torch.device("cpu"))
+    dyn_real.hook_backup[key] = (orig_w, cpu)
     with torch.no_grad():
         dm_dyn.blocks[1].weight.fill_(7.0)
     dyn_real.detach(unpatch_all=True)
     assert dyn_real.hook_backup == {}
     assert torch.allclose(dm_dyn.blocks[1].weight, torch.full((2, 2), 3.0))
 
-    # P1 #2 standalone DenseStepCache + real ComfyUI hook invalidation
-    dm_standalone = _DM()
-    mp_standalone = comfy_mp.ModelPatcher(
-        _BaseModelWrap(dm_standalone), torch.device("cpu"), torch.device("cpu"), size=1000
-    )
-    sc_standalone = install_dense_step_cache(
-        mp_standalone, thresh=0.1, warmup_steps=1, tail_steps=0, max_consecutive_skips=4, total_steps=10
-    )
+    # 3. P1 #1: Standalone DenseStepCache + pre-existing sibling mutating same HookGroup via force_apply=True
+    dm_sc = _DM()
+    mp_a = comfy_mp.ModelPatcher(_BaseModelWrap(dm_sc), cpu, cpu, size=1000)
+    mp_pre = mp_a.clone()
+    sc = install_dense_step_cache(mp_a, thresh=0.1, warmup_steps=1, tail_steps=0, max_consecutive_skips=4, total_steps=10)
     try:
-        import comfy.hooks as comfy_hooks  # type: ignore
-
-        layout = types.SimpleNamespace(position_ids=torch.zeros((1, 1)))
-        x = torch.ones((2, 2), dtype=torch.float32)
-        assert torch.allclose(dm_standalone._run_blocks(x.clone(), None, None, layout, {}), torch.full((2, 2), 6.0))
-        assert torch.allclose(dm_standalone._run_blocks(x.clone(), None, None, layout, {}), torch.full((2, 2), 6.0))
-        assert sc_standalone.stats.steps_cached == 1
-
         hg = comfy_hooks.HookGroup()
-        mp_standalone.cached_hook_patches[hg] = {
-            "diffusion_model.blocks.1.weight": (torch.full((2, 2), 5.0), torch.device("cpu"))
-        }
-        mp_standalone.hook_mode = comfy_hooks.EnumHookMode.MinVram
-        mp_standalone.apply_hooks(hg)
-        assert torch.allclose(dm_standalone._run_blocks(x.clone(), None, None, layout, {}), torch.full((2, 2), 10.0))
-        mp_standalone.apply_hooks(None)
-        assert torch.allclose(dm_standalone._run_blocks(x.clone(), None, None, layout, {}), torch.full((2, 2), 6.0))
+        mp_pre.hook_mode = comfy_hooks.EnumHookMode.MinVram
+        mp_pre.cached_hook_patches[hg] = {key: (torch.full((2, 2), 5.0), cpu)}
+        mp_pre.apply_hooks(hg)
+        assert torch.allclose(dm_sc._run_blocks(x.clone(), None, None, layout, {}), torch.full((2, 2), 10.0))
+
+        mp_pre.cached_hook_patches[hg] = {key: (torch.full((2, 2), 8.0), cpu)}
+        mp_pre.apply_hooks(hg, force_apply=True)
+        assert torch.allclose(dm_sc._run_blocks(x.clone(), None, None, layout, {}), torch.full((2, 2), 16.0))
+        mp_pre.apply_hooks(None)
+        assert torch.allclose(dm_sc._run_blocks(x.clone(), None, None, layout, {}), torch.full((2, 2), 6.0))
     finally:
-        sc_standalone.uninstall()
+        sc.uninstall()
+
+    # 4. P1 #2: Real clone isolation distinguishes fresh unhooked override vs copied hooked override
+    dm_ov = _DM()
+    src_mp = comfy_mp.ModelPatcher(_BaseModelWrap(dm_ov), cpu, cpu, size=1000)
+    _attach_h3_block_streamer(src_mp, dm_ov, keep_gpu_blocks=1)
+    hg2 = comfy_hooks.HookGroup()
+    src_mp.hook_mode = comfy_hooks.EnumHookMode.MinVram
+    src_mp.cached_hook_patches[hg2] = {key: (torch.full((2, 2), 5.0), cpu)}
+    src_mp.apply_hooks(hg2)
+    assert torch.allclose(dm_ov.blocks[1].weight, torch.full((2, 2), 5.0))
+
+    # Case A: Fresh unhooked override (weight=3.0) clears clone's hook_backup without clearing source's
+    fresh_unhooked = comfy_mp.ModelPatcher(_BaseModelWrap(_DM(3.0)), cpu, cpu, size=1000).get_clone_model_override()
+    cln_fresh = src_mp.clone(model_override=fresh_unhooked)
+    assert cln_fresh.hook_backup == {}
+    assert key in src_mp.hook_backup
+    cln_fresh.load(cpu)
+    assert key in src_mp.hook_backup
+
+    # Case B: Copied hooked override (weight=5.0) retains an independent backup so apply_hooks(None) restores 5->3
+    copied_hooked = comfy_mp.ModelPatcher(_BaseModelWrap(_DM(5.0)), cpu, cpu, size=1000).get_clone_model_override()
+    cln_copied = src_mp.clone(model_override=copied_hooked)
+    assert cln_copied.hook_backup is not src_mp.hook_backup
+    assert key in cln_copied.hook_backup
+    cln_copied.apply_hooks(None)
+    assert torch.allclose(cln_copied.model.diffusion_model.blocks[1].weight, torch.full((2, 2), 3.0))
+    assert key in src_mp.hook_backup
+    src_mp.apply_hooks(None)
+    assert torch.allclose(dm_ov.blocks[1].weight, torch.full((2, 2), 3.0))
+
+    # 5. P1 #3: match_multigpu_clones shares one canonical streamer state between m and n
+    dm_mgpu = _DM()
+    base_mgpu = comfy_mp.ModelPatcher(_BaseModelWrap(dm_mgpu), cpu, cpu, size=1000)
+    _attach_h3_block_streamer(base_mgpu, dm_mgpu, keep_gpu_blocks=1)
+    sec_dm = _DM()
+    sec_override = comfy_mp.ModelPatcher(_BaseModelWrap(sec_dm), cpu, cpu, size=1000).get_clone_model_override()
+    m_mgpu = base_mgpu.clone(model_override=sec_override)
+    m_mgpu.load(cpu)
+    base_mgpu.set_additional_models("multigpu", [m_mgpu])
+    base_mgpu.match_multigpu_clones()
+    n_mgpu = base_mgpu.get_additional_models_with_key("multigpu")[0]
+    assert n_mgpu._orbit_streamer_state is m_mgpu._orbit_streamer_state
+    n_mgpu.load(cpu)
+    m_mgpu.detach(unpatch_all=True)
+    assert n_mgpu._orbit_streamer_state["streamer"] is not None
+    assert getattr(n_mgpu.model.diffusion_model, "_orbit_block_streamer", None) is not None
+    n_mgpu.detach(unpatch_all=True)
+    assert n_mgpu._orbit_streamer_state["streamer"] is None
+
+    # 6. P1 #4: Loaded, step-cached (thresh=0.1) streamed fresh clone must be GC-collected without retention
+    dm_gc_base = _DM()
+    gc_parent = comfy_mp.ModelPatcher(_BaseModelWrap(dm_gc_base), cpu, cpu, size=1000)
+    _attach_h3_block_streamer(
+        gc_parent, dm_gc_base, keep_gpu_blocks=1, _exec_opts={"step_cache_thresh": 0.1}
+    )
+    fresh_override = comfy_mp.ModelPatcher(_BaseModelWrap(_DM()), cpu, cpu, size=1000).get_clone_model_override()
+    fresh_clone = gc_parent.clone(model_override=fresh_override)
+    fresh_clone.load(cpu)
+    clone_wr = weakref.ref(fresh_clone)
+    clone_state = fresh_clone._orbit_streamer_state
+    del fresh_clone
+    gc.collect()
+    assert clone_wr() is None
+    assert clone_state["streamer"] is None
+
+
+def test_lingbot_sampler_reopens_closed_handle_after_release_after(monkeypatch) -> None:
+    """Round-14 P1 #5 regression: OrbitX2VLingBotSampler reopens closed cached handle transparently."""
+    import nodes as nodes_mod
+    import orbit_x2v.scheduler as sched_mod
+
+    load_calls = 0
+
+    class _FakeStagePipe:
+        device = torch.device("cpu")
+
+        def encode_prompts(self, *_a, **_kw):
+            return torch.zeros((1, 1)), torch.ones((1, 1)), torch.zeros((1, 1)), torch.ones((1, 1))
+
+        def decode_latents(self, *_a, **_kw):
+            return torch.zeros((1, 5, 16, 16, 3))
+
+    class _FakeAdapter:
+        def __init__(self) -> None:
+            self._closed = False
+            self.engine = types.SimpleNamespace(stats={})
+            self.step_cache = types.SimpleNamespace(stats={})
+
+        def close(self) -> None:
+            self._closed = True
+
+    class _FakeRunner:
+        def __init__(self, _sched) -> None:
+            pass
+
+        def run(self, moe_adapter, latents, **_kw):
+            if moe_adapter._closed:
+                raise RuntimeError("used closed adapter")
+            return latents, {"steps": 1}
+
+    def _fake_load_pipeline(self, **kwargs):
+        nonlocal load_calls
+        load_calls += 1
+        return (
+            nodes_mod.OrbitLingBotHandle(
+                stage_pipe=_FakeStagePipe(),
+                adapter=_FakeAdapter(),
+                scheduler=object(),
+                model_root=kwargs.get("model_root", "dummy"),
+                loader_kwargs=dict(kwargs),
+                closed=False,
+            ),
+        )
+
+    monkeypatch.setattr(sched_mod, "MoEDenoiseRunner", _FakeRunner)
+    monkeypatch.setattr(nodes_mod.OrbitX2VLingBotLoader, "load_pipeline", _fake_load_pipeline)
+
+    loader_kwargs = {
+        "model_root": "dummy",
+        "hf_mirror": "auto (follow env)",
+        "vram_budget_gb": 16.0,
+        "precision_mode": "fast",
+        "step_cache_thresh": 0.05,
+        "attn_backend": "auto",
+        "kernel_mode": "fused_w4a16",
+        "fuse_adaln": True,
+        "fuse_qk_rope": True,
+        "vae_tiling": True,
+        "moe_top_k": 0,
+    }
+    (handle,) = nodes_mod.OrbitX2VLingBotLoader().load_pipeline(**loader_kwargs)
+    assert load_calls == 1
+
+    sampler = nodes_mod.OrbitX2VLingBotSampler()
+    imgs1, _, _ = sampler.generate(
+        handle,
+        "test",
+        "",
+        256,
+        256,
+        5,
+        4,
+        3.0,
+        3.0,
+        42,
+        False,
+        False,
+        "out",
+        24,
+        release_after=True,
+    )
+    assert imgs1.shape[0] == 5
+    assert handle.closed is True
+
+    # Reusing the ComfyUI-cached handle after release_after=True reopens automatically without error
+    imgs2, _, _ = sampler.generate(
+        handle,
+        "test",
+        "",
+        256,
+        256,
+        5,
+        4,
+        3.0,
+        3.0,
+        43,
+        False,
+        False,
+        "out",
+        24,
+        release_after=False,
+    )
+    assert load_calls == 2
+    assert handle.closed is False
+    assert imgs2.shape[0] == 5
 
 
 def test_round13_resident_sibling_deep_clone_partially_load_and_cyclic_gc() -> None:
@@ -2113,9 +2319,10 @@ def test_round13_resident_sibling_deep_clone_partially_load_and_cyclic_gc() -> N
 
         def patch_hooks(self, hooks) -> None:
             dm_local = self.model.diffusion_model
+            hk_key = "diffusion_model.blocks.1.weight"
             if hooks is not None:
-                if "b1" not in self.hook_backup:
-                    self.hook_backup["b1"] = dm_local.blocks[1].weight.data.clone()
+                if hk_key not in self.hook_backup:
+                    self.hook_backup[hk_key] = (dm_local.blocks[1].weight.data.clone(), torch.device("cpu"))
                 with torch.no_grad():
                     dm_local.blocks[1].weight.fill_(float(hooks))
             else:
@@ -2124,9 +2331,10 @@ def test_round13_resident_sibling_deep_clone_partially_load_and_cyclic_gc() -> N
 
         def unpatch_hooks(self, whitelist_keys_set=None) -> None:
             dm_local = self.model.diffusion_model
-            if "b1" in self.hook_backup:
+            hk_key = "diffusion_model.blocks.1.weight"
+            if hk_key in self.hook_backup:
                 with torch.no_grad():
-                    dm_local.blocks[1].weight.copy_(self.hook_backup.pop("b1"))
+                    dm_local.blocks[1].weight.copy_(self.hook_backup.pop(hk_key)[0])
             self.current_hooks = None
 
         def apply_hooks(self, hooks, transformer_options=None, force_apply: bool = False):
@@ -2158,23 +2366,31 @@ def test_round13_resident_sibling_deep_clone_partially_load_and_cyclic_gc() -> N
             return self.model
 
         def clone(self, model_override=None):
-            # Emulate ModelPatcher.clone(): shares hook_backup dict even on fresh model_override!
-            new_model = (
-                types.SimpleNamespace(
+            # Emulate ModelPatcher.clone(): shares hook_backup dict even on fresh/copied model_override!
+            if model_override == "fresh_unhooked":
+                new_model = types.SimpleNamespace(
+                    diffusion_model=_DM(3.0),
+                    current_weight_patches_uuid=None,
+                    model_lowvram=False,
+                    model_loaded_weight_memory=0,
+                )
+            elif model_override == "fresh":
+                new_model = types.SimpleNamespace(
                     diffusion_model=copy.deepcopy(self.model.diffusion_model),
                     current_weight_patches_uuid=None,
                     model_lowvram=False,
                     model_loaded_weight_memory=0,
                 )
-                if model_override == "fresh"
-                else self.model
-            )
+            else:
+                new_model = self.model
             return _FullLifecycleMP(
                 new_model.diffusion_model,
                 model_obj=new_model,
                 hook_backup=self.hook_backup,
                 current_hooks=self.current_hooks,
             )
+
+    hk_key = "diffusion_model.blocks.1.weight"
 
     # 1. P1 #1 on resident non-streamed sibling clones: B.apply_hooks(None) must restore shared weight
     dm_res = _DM(3.0)
@@ -2188,28 +2404,42 @@ def test_round13_resident_sibling_deep_clone_partially_load_and_cyclic_gc() -> N
     assert res_a.current_hooks is None
     assert torch.allclose(dm_res.blocks[1].weight, torch.full((2, 2), 3.0))
 
-    # 2. P1 #3: Deep clone (fresh model_override) must isolate hook_backup from source
+    # 2. P1 #2/#3: Deep clone isolates BOTH fresh unhooked override AND copied hooked override from source
     res_a.apply_hooks(5.0)
-    res_deep = res_a.clone(model_override="fresh")
-    assert res_deep.hook_backup is not res_a.hook_backup
-    res_deep.load()
-    assert "b1" in res_a.hook_backup
+    res_unhooked = res_a.clone(model_override="fresh_unhooked")
+    assert res_unhooked.hook_backup == {}
+    assert hk_key in res_a.hook_backup
+    res_unhooked.load()
+    assert hk_key in res_a.hook_backup
+
+    res_copied = res_a.clone(model_override="fresh")
+    assert res_copied.hook_backup is not res_a.hook_backup
+    res_copied.load()
+    assert torch.allclose(res_copied.model.diffusion_model.blocks[1].weight, torch.full((2, 2), 3.0))
+    assert hk_key in res_a.hook_backup
     res_a.apply_hooks(None)
     assert torch.allclose(dm_res.blocks[1].weight, torch.full((2, 2), 3.0))
 
-    # Streamed deep clone isolation as well
+    # Streamed deep clone isolation (fresh unhooked AND copied hooked)
     dm_src = _DM(3.0)
     str_a = _FullLifecycleMP(dm_src)
     _attach_h3_block_streamer(str_a, dm_src, keep_gpu_blocks=1)
     str_a.load(device_to=torch.device("cpu"))
     str_a.apply_hooks(5.0)
-    str_deep = str_a.clone(model_override="fresh")
-    assert str_deep.hook_backup is not str_a.hook_backup
-    str_deep.load(device_to=torch.device("cpu"))
-    assert "b1" in str_a.hook_backup
+    str_unhooked = str_a.clone(model_override="fresh_unhooked")
+    assert str_unhooked.hook_backup == {}
+    str_unhooked.load(device_to=torch.device("cpu"))
+    assert hk_key in str_a.hook_backup
+
+    str_copied = str_a.clone(model_override="fresh")
+    assert str_copied.hook_backup is not str_a.hook_backup
+    str_copied.load(device_to=torch.device("cpu"))
+    assert torch.allclose(str_copied.model.diffusion_model.blocks[1].weight, torch.full((2, 2), 3.0))
+    assert hk_key in str_a.hook_backup
     str_a.apply_hooks(None)
     assert torch.allclose(dm_src.blocks[1].weight, torch.full((2, 2), 3.0))
-    str_deep.detach(unpatch_all=True)
+    str_unhooked.detach(unpatch_all=True)
+    str_copied.detach(unpatch_all=True)
 
     # 3. P1 #4: B.partially_load() early return registers B so A.detach(unpatch_all=True) keeps B's streamer alive
     str_b = str_a.clone()
