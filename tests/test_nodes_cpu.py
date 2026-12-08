@@ -302,7 +302,11 @@ def test_load_h3_unet_node_mocked_cpu(monkeypatch) -> None:
         keep_gpu_blocks=20,
     )
     assert called["unet_path"] == "/mock/minimini-h3-fl2va-svdq-v1.0.safetensors"
-    assert called["model_options"] == {"dtype": torch.float8_e4m3fn, "fp8_optimizations": True}
+    assert called["model_options"] == {
+        "dtype": torch.float8_e4m3fn,
+        "fp8_optimizations": True,
+        "offload_device": torch.device("cpu"),
+    }
     assert called["parallel_workers"] == 4
     assert chunked_calls == [8192]
     # Streamer reports proportional resident VRAM budget; activates lazily on `.load()`,
@@ -1298,20 +1302,115 @@ def test_high_vram_lora_gpu_oom_retries_on_cpu(monkeypatch) -> None:
             self.load_device = torch.device("cuda", 0)
             self.patches = {"blocks.0.weight": ("lora", 1.0)}
             self.patches_uuid = "hv_u1"
+            self.backup = {}
 
         def model_size(self):
             return 1000
 
         def patch_weight_to_device(self, key, device_to=None):
             patch_attempts.append((key, str(device_to)))
+            # Simulate real ComfyUI ModelPatcher saving backup to self.offload_device BEFORE compute
+            if self.offload_device.type == "cuda":
+                raise RuntimeError("CUDA out of memory allocating LoRA backup on HIGH_VRAM offload_device")
+            blk = self.model.diffusion_model.blocks[0]
+            if key not in self.backup:
+                self.backup[key] = blk.weight.data.to(device=self.offload_device, copy=True)
             if device_to is not None and device_to.type == "cuda":
                 raise RuntimeError("CUDA out of memory")
-            blk = self.model.diffusion_model.blocks[0]
             blk.register_parameter("weight", torch.nn.Parameter(torch.full((2, 2), 4.0), requires_grad=False))
 
     mp = _HighVramOomMP()
     _attach_h3_block_streamer(mp, mp.model.diffusion_model, keep_gpu_blocks=1)
+    assert mp.offload_device == torch.device("cpu")
     mp.load(device_to=torch.device("cuda", 0))
     assert patch_attempts == [("blocks.0.weight", "cuda:0"), ("blocks.0.weight", "cpu")]
+    assert "blocks.0.weight" in mp.backup and mp.backup["blocks.0.weight"].device == torch.device("cpu")
     assert mp.model.diffusion_model.blocks[0].weight.device == torch.device("cpu")
     assert torch.allclose(mp.model.diffusion_model.blocks[0].weight.data, torch.full((2, 2), 4.0))
+
+
+def test_h3_loader_forces_cpu_offload_device_before_model_load_in_high_vram(monkeypatch, tmp_path: Path) -> None:
+    """Round-8 P1 regression: streamed H3 load must inject offload_device=cpu before load_pruned_diffusion_model()."""
+    import orbit_x2v.dense.loader as dense_loader
+    import orbit_x2v.dense.streaming as dense_streaming
+    import orbit_x2v.plugins.model_registry as model_reg
+
+    fake_ckpt = tmp_path / "h3_highvram.safetensors"
+    fake_ckpt.write_bytes(b"0")
+    monkeypatch.setitem(
+        sys.modules,
+        "folder_paths",
+        types.SimpleNamespace(get_full_path_or_raise=lambda _cat, _name: str(fake_ckpt)),
+    )
+    monkeypatch.setattr(
+        model_reg,
+        "inspect_safetensors_signature",
+        lambda _p: types.SimpleNamespace(num_blocks=50, family_hint="minimax_h3_dense"),
+    )
+    monkeypatch.setattr(
+        model_reg,
+        "detect_model_family",
+        lambda _s: (types.SimpleNamespace(family_id="minimax_h3_dense"), 1.0),
+    )
+    recorded_opts: list[dict] = []
+
+    class _FakeMP:
+        def __init__(self):
+            self.load_device = torch.device("cuda", 0)
+            self.offload_device = torch.device("cpu")
+            self.model = types.SimpleNamespace(
+                diffusion_model=types.SimpleNamespace(blocks=[object() for _ in range(50)])
+            )
+
+        def model_size(self):
+            return 1000
+
+    def _fake_load(_p, model_options=None, **_kw):
+        recorded_opts.append(dict(model_options or {}))
+        return _FakeMP()
+
+    monkeypatch.setattr(dense_loader, "load_pruned_diffusion_model", _fake_load)
+    monkeypatch.setattr(dense_streaming, "install_sequence_chunked_mlp", lambda *_a, **_kw: 0)
+    (out_mp,) = OrbitX2VLoadH3UNET().load_unet(
+        "h3_highvram.safetensors",
+        "default",
+        runtime_paradigm="discrete_offload",
+        keep_gpu_blocks=2,
+        mlp_chunk_size=0,
+    )
+    assert recorded_opts[-1]["offload_device"] == torch.device("cpu")
+    assert out_mp.offload_device == torch.device("cpu")
+
+
+def test_release_streamer_state_preserves_accounting_on_failed_offload() -> None:
+    """Round-8 P2 regression: _release_streamer_state must not claim cpu/0-bytes if CPU transfer fails."""
+    from nodes import _release_streamer_state
+
+    meta_mod = torch.nn.Module()
+    meta_mod.register_parameter("weight", torch.nn.Parameter(torch.empty((2, 2), device="meta"), requires_grad=False))
+    class _ModelObj:
+        def __init__(self):
+            self.device = torch.device("cuda", 0)
+            self.model_loaded_weight_memory = 12345
+            self.model_offload_buffer_memory = 678
+
+    model_obj = _ModelObj()
+
+    class _FakeCudaStreamer:
+        is_cuda = True
+
+        def close(self):
+            pass
+
+    import weakref
+
+    state = {
+        "streamer": _FakeCudaStreamer(),
+        "dm_ref": weakref.ref(meta_mod),
+        "model_ref": weakref.ref(model_obj),
+    }
+    _release_streamer_state(state)
+    assert state["streamer"] is None
+    assert model_obj.device == torch.device("cuda", 0)
+    assert model_obj.model_loaded_weight_memory == 12345
+    assert model_obj.model_offload_buffer_memory == 678
