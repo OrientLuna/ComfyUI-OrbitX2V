@@ -18,9 +18,11 @@ Native ComfyUI custom nodes for **[OrbitX2V](https://github.com/OrientLuna/Orbit
 
 | Hardware Tier | Supported Models | Typical Performance |
 | :--- | :--- | :--- |
-| **12–16 GB VRAM + 20–32 GB RAM** | `MiniMini-H3` (`576p` A+V & `1080p` refine), `LingBot-30B` | `11.5–15.5 GiB` at `576p` (**`1.61×`** via `SageFP8 + StepCache`); **`12.68 GiB`** in `1080p` Stage-2 |
-| **24–48 GB VRAM + 32–64 GB RAM** | `MiniMini-H3` (incl. `1080p/2K`), `LingBot-30B`, `MAGI-2 114B` (`48 GB`) | Full 50-block resident: `80.1 s/video` (1× GPU) and **`89.64 videos/hr`** (`DP=2`) |
-| **128 GB+ Unified Memory (UMA)** | Full `MiniMini-H3` (incl. untiled `2K`), zero-swap `LingBot-30B` | Automatic `uma_resident`; **`276.95 s`** FL2VA in DynamicVRAM (`1.84×` at `576p`) |
+| **12–16 GB VRAM + 20–32 GB RAM** | `MiniMini-H3` (`576p` A+V & `1080p` refine), `LingBot-30B` | `11.5–15.5 GiB` at `576p` on `16 GB` (**`1.61×`** via `SageFP8 + StepCache`); **`12.68 GiB`** in `1080p` Stage-2; `12 GB*` streaming `9.02–11.44 GiB` |
+| **24–48 GB VRAM + 32–64 GB RAM** | `MiniMini-H3` (incl. `1080p/2K`), `LingBot-30B`, `MAGI-2 114B` (`48 GB`) | `24 GB*` runs `19.5G INT8` (`23.77 GiB`); `48 GB` resident hits **`2.18×`** vs `v0.4.0` (**`4.36×`** `DP=2`) |
+| **128 GB+ Unified Memory (UMA)** | Full `MiniMini-H3` (incl. untiled `2K`), zero-swap `LingBot-30B` | Automatic `uma_resident`; **`1.84×`** at `576p` and **`1.10×`** untiled `1080p`/`2K` |
+
+\* Measured under simulated VRAM cap.
 
 ## Installation
 
