@@ -48,6 +48,11 @@ def test_node_mappings_and_hf_mirror_schema() -> None:
         "OrbitX2VLingBotLoader",
         "OrbitX2VLingBotSampler",
         "OrbitX2VLoadH3UNET",
+        "OrbitX2VLoadDiT",
+        "OrbitX2VLoadTextEncoder",
+        "OrbitX2VApplySVDQuantLoRA",
+        "OrbitX2VLoRALoader",
+        "OrbitX2VApplyPiH3Adapter",
         "OrbitX2VMagi2Planner",
         "OrbitX2VHardwareProbe",
     }
@@ -204,15 +209,19 @@ def test_example_workflow_json_valid() -> None:
         "minimini_h3_fl2va_16g.json",
         "minimini_h3_ref2va_16g.json",
         "minimini_h3_regen2k_1080p_balanced.json",
+        "minimini_h3_image_16g.json",
     ):
         ui_wf = json.loads((ui_dir / wf_name).read_text(encoding="utf-8"))
         assert {"nodes", "links", "version"} <= set(ui_wf.keys()), f"{wf_name} must be ComfyUI UI Canvas format"
         node_ids = {n["id"] for n in ui_wf["nodes"]}
         for link in ui_wf["links"]:
             assert link[1] in node_ids and link[3] in node_ids
-        h3_loaders = [n for n in ui_wf["nodes"] if n["type"] == "OrbitX2VLoadH3UNET"]
+        loader_type = "OrbitX2VLoadDiT" if wf_name == "minimini_h3_image_16g.json" else "OrbitX2VLoadH3UNET"
+        h3_loaders = [n for n in ui_wf["nodes"] if n["type"] == loader_type]
         assert len(h3_loaders) >= 1
         assert len(h3_loaders[0]["widgets_values"]) == 8
+        if wf_name == "minimini_h3_image_16g.json":
+            assert "MiniMaxH3SigmaShift" not in {n["type"] for n in ui_wf["nodes"]}
         if wf_name == "minimini_h3_regen2k_1080p_balanced.json":
             links_by_id = {lk[0]: lk for lk in ui_wf["links"]}
             nodes_by_id = {n["id"]: n for n in ui_wf["nodes"]}
@@ -224,10 +233,14 @@ def test_example_workflow_json_valid() -> None:
         "minimini_h3_fl2va_16g_api.json",
         "minimini_h3_ref2va_16g_api.json",
         "minimini_h3_regen2k_1080p_balanced_api.json",
+        "minimini_h3_image_16g_api.json",
     ):
         wf = json.loads((api_dir / wf_name).read_text(encoding="utf-8"))
         class_types = {node.get("class_type") for node in wf.values() if isinstance(node, dict)}
-        assert "OrbitX2VLoadH3UNET" in class_types, f"{wf_name} missing OrbitX2VLoadH3UNET"
+        expected_loader = "OrbitX2VLoadDiT" if wf_name == "minimini_h3_image_16g_api.json" else "OrbitX2VLoadH3UNET"
+        assert expected_loader in class_types, f"{wf_name} missing {expected_loader}"
+        if wf_name == "minimini_h3_image_16g_api.json":
+            assert "MiniMaxH3SigmaShift" not in class_types
         if wf_name == "minimini_h3_ref2va_16g_api.json":
             ref_inputs = wf["5"]["inputs"]
             assert "ref_images" not in ref_inputs
@@ -2890,3 +2903,1112 @@ def test_lingbot_loader_trust_policy_and_runtime_module_eviction(monkeypatch, tm
         sys.path[:] = prev_sys_path
         nodes_mod._ACTIVE_LINGBOT_CODE_ROOT = prev_active
         lingbot_mod._ACTIVE_LINGBOT_RUNTIME_ROOT = prev_core_active
+
+
+def test_load_dit_and_apply_svdquant_lora_nodes_mocked_cpu(monkeypatch, tmp_path: Path) -> None:
+    import torch.nn as nn
+    import orbit_x2v.dense.loader as dense_loader
+    import orbit_x2v.dense.step_cache as dense_step_cache
+    import orbit_x2v.plugins.model_registry as model_reg
+    from orbit_x2v.dense.loader import SVDQuantBypassLinear
+
+    nodes_mod = sys.modules[OrbitX2VLingBotLoader.__module__]
+    fake_ckpt = tmp_path / "hunyuan_mock.safetensors"
+    fake_ckpt.write_bytes(b"0")
+    fake_lora = tmp_path / "mock_lora.safetensors"
+    fake_lora.write_bytes(b"0")
+
+    monkeypatch.setitem(
+        sys.modules,
+        "folder_paths",
+        types.SimpleNamespace(
+            get_filename_list=lambda kind: ["hunyuan_mock.safetensors"] if kind == "diffusion_models" else ["mock_lora.safetensors"],
+            get_full_path_or_raise=lambda kind, _name: str(fake_ckpt if kind == "diffusion_models" else fake_lora),
+        ),
+    )
+    monkeypatch.setattr(
+        model_reg,
+        "inspect_safetensors_signature",
+        lambda _p: types.SimpleNamespace(num_blocks=4, family_hint="hunyuan_video_dense"),
+    )
+    monkeypatch.setattr(
+        model_reg,
+        "detect_model_family",
+        lambda _s: (types.SimpleNamespace(family_id="hunyuan_video_dense"), 0.94),
+    )
+
+    class _FakeDualDM(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.double_blocks = nn.ModuleList([nn.Module(), nn.Module()])
+            self.single_blocks = nn.ModuleList([nn.Module(), nn.Module()])
+            self.double_blocks[0].proj = SVDQuantBypassLinear(nn.Linear(8, 8, bias=False))
+
+    class _FakePatcher:
+        def __init__(self, dm):
+            self.load_device = torch.device("cpu")
+            self.offload_device = torch.device("cpu")
+            self.model = types.SimpleNamespace(diffusion_model=dm)
+
+        def clone(self):
+            import copy
+
+            return copy.copy(self)
+
+        def model_size(self):
+            return 100
+
+    dm_obj = _FakeDualDM()
+    monkeypatch.setattr(dense_loader, "load_pruned_diffusion_model", lambda *_a, **_kw: _FakePatcher(dm_obj))
+    monkeypatch.setattr(dense_step_cache, "install_dense_step_cache", lambda *_a, **_kw: object())
+
+    dit_node = nodes_mod.OrbitX2VLoadDiT()
+    mp, info_json = dit_node.load_dit(
+        "hunyuan_mock.safetensors",
+        "default",
+        runtime_paradigm="uma_resident",
+        sage_fp8_attention=True,
+        step_cache_thresh=0.1,
+    )
+    info = json.loads(info_json)
+    assert info["family_id"] == "hunyuan_video_dense"
+    assert info["num_blocks"] == 4
+    assert info["sage_fp8_applied"] is False
+    assert info["step_cache_mode"] == "adapter_helper"
+
+    # Non-streamed SVDQuant LoRA attachment + clear_existing
+    from safetensors.torch import save_file as st_save_file
+
+    fake_lora_sd = {
+        "double_blocks.0.proj.lora_down.weight": torch.ones(2, 8),
+        "double_blocks.0.proj.lora_up.weight": torch.ones(8, 2),
+        "double_blocks.0.proj.alpha": torch.tensor(2.0),
+    }
+    st_save_file(fake_lora_sd, str(fake_lora))
+    lora_node = nodes_mod.OrbitX2VApplySVDQuantLoRA()
+    _, rep1_json = lora_node.apply_lora(mp, "mock_lora.safetensors", strength_model=0.8, clear_existing=False)
+    rep1 = json.loads(rep1_json)
+    assert rep1["matched_keys"] == 1
+    assert rep1["cleared_adapters"] == 0
+    assert rep1["refreshed_streamer"] is False
+    assert getattr(dm_obj, "_orbit_weight_epoch", 0) >= 1
+
+    # Streamed path invokes restore_host_refs -> clear_existing -> refresh_offloaded_blocks in order
+    events: list[str] = []
+
+    class _FakeStreamer:
+        def restore_host_refs(self):
+            events.append("restore")
+
+        def refresh_offloaded_blocks(self):
+            events.append("refresh")
+
+    import weakref
+
+    dm_obj._orbit_block_streamer = _FakeStreamer()
+    dm_obj._orbit_streamer_state = {"dm_ref": weakref.ref(dm_obj), "streamer": dm_obj._orbit_block_streamer}
+    _, rep2_json = lora_node.apply_lora(mp, "mock_lora.safetensors", strength_model=0.5, clear_existing=True)
+    rep2 = json.loads(rep2_json)
+    assert events == ["restore", "refresh"]
+    assert rep2["cleared_adapters"] == 1
+    assert rep2["matched_keys"] == 1
+    assert rep2["refreshed_streamer"] is True
+
+    # Clone/re-run isolation: re-running with different strength replaces prior adapter instead of compounding!
+    events.clear()
+    mp_rerun, rep3_json = lora_node.apply_lora(mp, "mock_lora.safetensors", strength_model=0.25, clear_existing=False)
+    rep3 = json.loads(rep3_json)
+    assert rep3["cleared_adapters"] == 1
+    assert rep3["active_lora_count"] == 1
+    assert len(dm_obj.double_blocks[0].proj._lora_adapters) == 1
+    assert dm_obj.double_blocks[0].proj._lora_adapters[0][2] == 0.25
+    assert events == ["restore", "refresh"]
+
+    # Sibling clone without LoRA resets dm on sync; mid-error shape mismatch still refreshes offloaded blocks
+    mp_plain = _FakePatcher(dm_obj)
+    events.clear()
+    nodes_mod._sync_svdquant_loras_to_dm(mp_plain, dm_obj, streamer=dm_obj._orbit_block_streamer)
+    assert len(dm_obj.double_blocks[0].proj._lora_adapters) == 0
+    assert events == ["restore", "refresh"]
+    assert getattr(mp, "_orbit_step_cache", None) is not None
+
+    bad_lora = tmp_path / "bad_shape_lora.safetensors"
+    st_save_file(
+        {
+            "double_blocks.0.proj.lora_down.weight": torch.ones(2, 99),
+            "double_blocks.0.proj.lora_up.weight": torch.ones(8, 2),
+        },
+        str(bad_lora),
+    )
+    monkeypatch.setattr(
+        sys.modules["folder_paths"],
+        "get_full_path_or_raise",
+        lambda kind, _name: str(fake_ckpt if kind == "diffusion_models" else bad_lora),
+    )
+    events.clear()
+    import pytest as _pytest
+
+    with _pytest.raises(ValueError, match="LoRA shape mismatch"):
+        lora_node.apply_lora(mp, "bad_shape_lora.safetensors", strength_model=1.0)
+    assert events == ["restore", "refresh"]
+
+
+def test_orbit_universal_lora_loader_modes_clip_and_hybrid(tmp_path: Path, monkeypatch) -> None:
+    from safetensors.torch import save_file as st_save_file
+
+    nodes_mod = sys.modules[OrbitX2VLoadH3UNET.__module__]
+    universal = nodes_mod.OrbitX2VLoRALoader()
+
+    class _HybridDM(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocks = torch.nn.ModuleList(
+                [torch.nn.ModuleDict({"self_attn": torch.nn.ModuleDict({"q": torch.nn.Linear(8, 8, bias=False)})})]
+            )
+            self.patch_embedding = torch.nn.Conv3d(4, 4, kernel_size=1)
+
+    class _FakePatcher:
+        def __init__(self, dm_obj) -> None:
+            self.model = types.SimpleNamespace(diffusion_model=dm_obj)
+            self.patches_uuid = object()
+            self._orbit_svdquant_loras: tuple = ()
+
+        def clone(self):
+            c = _FakePatcher(self.model.diffusion_model)
+            c.patches_uuid = self.patches_uuid
+            c._orbit_svdquant_loras = self._orbit_svdquant_loras
+            return c
+
+    dm = _HybridDM()
+    mp = _FakePatcher(dm)
+    clip_sentinel = {"clip": "orig"}
+
+    lora_file = tmp_path / "universal_wan_hybrid.safetensors"
+    st_save_file(
+        {
+            "diffusion_model.blocks.0.attn1.to_q.lora_A.weight": torch.ones(2, 8),
+            "diffusion_model.blocks.0.attn1.to_q.lora_B.weight": torch.ones(8, 2),
+            "diffusion_model.blocks.0.attn1.to_q.alpha": torch.tensor(2.0),
+            "diffusion_model.patch_embedding.diff": torch.ones(4, 4, 1, 1, 1),
+            "lora_te_text_model_encoder_layers_0_self_attn_q_proj.lora_down.weight": torch.ones(2, 8),
+            "lora_te_text_model_encoder_layers_0_self_attn_q_proj.lora_up.weight": torch.ones(8, 2),
+        },
+        str(lora_file),
+    )
+
+    fake_fp = types.ModuleType("folder_paths")
+    fake_fp.get_filename_list = lambda _kind: ["universal_wan_hybrid.safetensors"]
+    fake_fp.get_full_path_or_raise = lambda _kind, _name: str(lora_file)
+    monkeypatch.setitem(sys.modules, "folder_paths", fake_fp)
+
+    comfy_calls: list[tuple[bool, list[str], float, float]] = []
+    fake_comfy = sys.modules.get("comfy", types.ModuleType("comfy"))
+    fake_comfy_sd = types.ModuleType("comfy.sd")
+
+    def _fake_load_lora_for_models(m, c, lora, s_m, s_c):
+        comfy_calls.append((m is not None, sorted(lora.keys()), float(s_m), float(s_c)))
+        m_out = m.clone() if m is not None else None
+        c_out = {"clip": "patched", "strength": float(s_c)} if (c is not None and float(s_c) != 0.0) else c
+        return m_out, c_out
+
+    fake_comfy_sd.load_lora_for_models = _fake_load_lora_for_models
+    fake_comfy.sd = fake_comfy_sd
+    monkeypatch.setitem(sys.modules, "comfy", fake_comfy)
+    monkeypatch.setitem(sys.modules, "comfy.sd", fake_comfy_sd)
+
+    # 1. hybrid_bypass_and_comfy: runtime handles linear to_q, forwards ONLY Conv3D diff to model patcher, and patches CLIP separately
+    mp_hyb, clip_hyb, rep_hyb_json = universal.load_lora(
+        mp,
+        "universal_wan_hybrid.safetensors",
+        strength_model=0.75,
+        clip=clip_sentinel,
+        strength_clip=0.6,
+        mode="hybrid_bypass_and_comfy",
+    )
+    rep_hyb = json.loads(rep_hyb_json)
+    assert rep_hyb["matched_keys"] == 1
+    assert rep_hyb["comfy_fallback_key_count"] == 1
+    assert rep_hyb["clip_patched"] is True
+    assert clip_hyb == {"clip": "patched", "strength": 0.6}
+    assert len(mp_hyb._orbit_svdquant_loras) == 1
+    assert comfy_calls[0] == (True, ["diffusion_model.patch_embedding.diff"], 0.75, 0.0)
+    assert comfy_calls[1][0] is False and comfy_calls[1][3] == 0.6
+
+    # 2. auto_runtime_bypass: no fallback model call even though Conv3D diff & CLIP keys remain, CLIP still patched when connected
+    comfy_calls.clear()
+    _, clip_auto, rep_auto_json = universal.load_lora(
+        mp,
+        "universal_wan_hybrid.safetensors",
+        strength_model=0.5,
+        clip=clip_sentinel,
+        strength_clip=0.0,
+        mode="auto_runtime_bypass",
+        clear_existing=True,
+    )
+    rep_auto = json.loads(rep_auto_json)
+    assert rep_auto["comfy_fallback_key_count"] == 0
+    assert rep_auto["clip_patched"] is False
+    assert clip_auto is clip_sentinel
+    assert comfy_calls == []
+
+    # 3. strength_model=0.0 + clear_existing=False keeps passthrough without mutating adapters
+    mp_zero, clip_zero, rep_zero_json = universal.load_lora(
+        mp_hyb,
+        "universal_wan_hybrid.safetensors",
+        strength_model=0.0,
+        clip=clip_sentinel,
+        strength_clip=0.0,
+        mode="hybrid_bypass_and_comfy",
+        clear_existing=False,
+    )
+    rep_zero = json.loads(rep_zero_json)
+    assert rep_zero["matched_keys"] == 1  # synced preserved 1 LoRA on clone
+    assert rep_zero["active_lora_count"] == 1
+    assert clip_zero is clip_sentinel
+
+    # 4. comfy_native_patch delegates full state dict cleanly
+    comfy_calls.clear()
+    mp_nat, clip_nat, rep_nat_json = universal.load_lora(
+        mp,
+        "universal_wan_hybrid.safetensors",
+        strength_model=0.9,
+        clip=clip_sentinel,
+        strength_clip=0.4,
+        mode="comfy_native_patch",
+        clear_existing=True,
+    )
+    rep_nat = json.loads(rep_nat_json)
+    assert rep_nat["mode"] == "comfy_native_patch"
+    assert rep_nat["comfy_fallback_key_count"] == 6
+    assert clip_nat == {"clip": "patched", "strength": 0.4}
+    assert mp_nat._orbit_svdquant_loras == ()
+
+
+def test_text_encoder_node_auto_defer_aimdo_and_workflows(tmp_path: Path, monkeypatch) -> None:
+    import pytest
+    import __init__ as root_pkg
+    import nodes as nodes_mod
+    from safetensors.torch import save_file
+
+    assert "OrbitX2VLoadTextEncoder" in root_pkg.NODE_CLASS_MAPPINGS
+    assert "OrbitX2VLoadTextEncoder" in root_pkg.__all__
+    assert "OrbitX2VApplyPiH3Adapter" in root_pkg.__all__
+
+    # 1. Validate all workflow UI JSONs parse cleanly and only reference expected OrbitX2V node names
+    ui_dir = Path(__file__).resolve().parent.parent / "example_workflows" / "ui"
+    json_files = sorted(ui_dir.glob("*.json"))
+    assert len(json_files) >= 6
+    for jf in json_files:
+        doc = json.loads(jf.read_text(encoding="utf-8"))
+        assert isinstance(doc.get("nodes"), list) and len(doc["nodes"]) >= 3
+        for node_entry in doc["nodes"]:
+            ntype = str(node_entry.get("type", ""))
+            if ntype.startswith("OrbitX2V"):
+                assert ntype in root_pkg.NODE_CLASS_MAPPINGS, f"{jf.name} references unknown node {ntype}"
+
+    # 2. OrbitX2VLoadTextEncoder tight budget with preserve_fidelity=True fails with EN+ZH actionable guidance
+    from orbit_x2v.plugins.hardware_probe import AcceleratorDevice, HardwareSnapshot, HostMemorySnapshot
+
+    tight_hw = HardwareSnapshot(
+        backend="cuda",
+        vendor="nvidia",
+        topology_kind="single_discrete",
+        devices=(AcceleratorDevice(vendor="nvidia", backend="cuda", index=0, name="Discrete", vram_total_gib=8.0),),
+        host=HostMemorySnapshot(ram_total_gib=32.0, ram_available_gib=32.0, effective_available_gib=32.0, cpu_count_logical=8),
+    )
+    monkeypatch.setattr("orbit_x2v.plugins.hardware_probe.probe_hardware", lambda **_kw: tight_hw)
+
+    te_node = nodes_mod.OrbitX2VLoadTextEncoder()
+    with pytest.raises(RuntimeError, match="preserve_fidelity=True"):
+        te_node.load_text_encoder(mode="auto", preserve_fidelity=True, vram_budget_gib=6.0)
+
+    # With preserve_fidelity=False, auto resolves cleanly to lightweight_plato when projection+donor paths provided
+    proj_p = tmp_path / "proj.safetensors"
+    save_file(
+        {
+            "W": torch.zeros((16, 5120), dtype=torch.float16),
+            "mean_in": torch.zeros((16,), dtype=torch.float16),
+            "std_in": torch.ones((16,), dtype=torch.float16),
+            "mean_out": torch.zeros((5120,), dtype=torch.float16),
+            "std_out": torch.ones((5120,), dtype=torch.float16),
+        },
+        str(proj_p),
+        metadata={"tap": "24"},
+    )
+    donor_dir = tmp_path / "donor"
+    donor_dir.mkdir()
+    clip_proxy, info_s = te_node.load_text_encoder(
+        mode="auto",
+        preserve_fidelity=False,
+        weight_quant="auto",
+        vram_budget_gib=8.0,
+        donor_model_path=str(donor_dir),
+        projection_path=str(proj_p),
+    )
+    info = json.loads(info_s)
+    assert info["resolved_mode"] == "lightweight_plato"
+    assert info["resolved_weight_quant"] in ("int8", "nf4")
+    assert hasattr(clip_proxy, "encode_from_tokens_scheduled")
+
+    # 3. _detect_comfy_aimdo_active + _model_has_quantized_or_svdquant_layers gating
+    plain_dm = torch.nn.Sequential(torch.nn.Linear(4, 4))
+    assert nodes_mod._model_has_quantized_or_svdquant_layers(plain_dm) is False
+    fp8_dm = torch.nn.Sequential(torch.nn.Linear(4, 4))
+    fp8_dm[0].weight._qdata = torch.zeros((4, 4), dtype=torch.uint8)
+    fp8_dm[0].weight._layout_cls = type("TensorCoreFP8E4M3Layout", (), {})
+    assert nodes_mod._model_has_quantized_or_svdquant_layers(fp8_dm) is False
+    q_dm = torch.nn.Sequential(torch.nn.Linear(4, 4))
+    q_dm[0].weight._qdata = torch.zeros((4, 4), dtype=torch.int8)
+    assert nodes_mod._model_has_quantized_or_svdquant_layers(q_dm) is True
+    nvfp4_dm = torch.nn.Sequential(torch.nn.Linear(4, 4))
+    nvfp4_dm[0].weight._qdata = torch.zeros((4, 4), dtype=torch.uint8)
+    nvfp4_dm[0].weight._layout_cls = type("TensorCoreNVFP4Layout", (), {})
+    assert nodes_mod._model_has_quantized_or_svdquant_layers(nvfp4_dm) is True
+    w4a8_dm = torch.nn.Sequential(torch.nn.Linear(4, 4))
+    w4a8_dm[0].weight._qdata = torch.zeros((4, 4), dtype=torch.int8)
+    w4a8_dm[0].weight._layout_cls = type("W4A8Int8Layout", (), {})
+    assert nodes_mod._model_has_quantized_or_svdquant_layers(w4a8_dm) is True
+
+    # Simulate active comfy_aimdo dynamic VRAM & verify _detect_comfy_aimdo_active responds cleanly
+    monkeypatch.setitem(sys.modules, "comfy_aimdo.control", types.SimpleNamespace(lib=object()))
+    assert nodes_mod._detect_comfy_aimdo_active() is True
+
+    # 4. probe --backend cpu --human carries non-CUDA roadmap notice cleanly
+    import io
+    from contextlib import redirect_stdout
+    from orbit_x2v.cli import _cmd_probe
+
+    buf = io.StringIO()
+    args = types.SimpleNamespace(
+        backend="cpu",
+        measure_bandwidth=False,
+        model="all",
+        width=None,
+        height=None,
+        frames=None,
+        te_profile=None,
+        scan_dir=None,
+        run_tests=False,
+        human=True,
+    )
+    with redirect_stdout(buf):
+        _cmd_probe(args)
+    out_txt = buf.getvalue()
+    assert "Non-CUDA accelerator backends" in out_txt
+    assert "MoE adapters are manually verified" in out_txt
+
+
+def test_dwd_extra_vram_rebalance_and_clip_auto_unload(monkeypatch) -> None:
+    import nodes as nodes_mod
+
+    # 1. _rebalance_model_for_extra_vram deducts DWD head VRAM and converts auto-resident -> 2-slot streamer
+    class _ToyBlock(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.zeros((512, 512), dtype=torch.bfloat16), requires_grad=False)
+
+    class _ToyDM(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocks = torch.nn.ModuleList([_ToyBlock() for _ in range(10)])
+
+        def _run_blocks(self, h, *_a, **_kw):
+            return h
+
+    dm = _ToyDM()
+
+    class _ToyMP:
+        def __init__(self) -> None:
+            self.model = types.SimpleNamespace(diffusion_model=dm)
+            self.load_device = torch.device("cpu")
+
+        def model_size(self) -> int:
+            return 10 * 1024 * 1024
+
+        def load(self, *args, **kwargs):
+            return None
+
+        def unpatch_model(self, *args, **kwargs):
+            return None
+
+        def detach(self, *args, **kwargs):
+            return None
+
+        def clone(self):
+            return _ToyMP()
+
+    mp = _ToyMP()
+    nodes_mod._wrap_h3_nonstreamed_clone(mp, {"mlp_chunk_size": 0, "paradigm": "discrete_offload"})
+    mp._orbit_auto_budget = {
+        "auto_keep": True,
+        "vram_gb": 10.0,
+        "unet_size_gib": 6.0,
+        "mlp_chunk_size": 0,
+        "paradigm": "discrete_offload",
+        "offload": True,
+        "keep_gpu_blocks": 10,
+        "exec_opts": {"mlp_chunk_size": 0, "paradigm": "discrete_offload"},
+    }
+    monkeypatch.setattr(
+        "orbit_x2v.dense.streaming.measure_model_block_bytes",
+        lambda _dm: (0, [600 * 1024 * 1024] * 10),
+    )
+    new_keep = nodes_mod._rebalance_model_for_extra_vram(mp, extra_vram_gib=3.6, headroom_gib=0.4)
+    assert new_keep is not None and 0 <= new_keep < 10
+    assert mp._orbit_auto_budget["keep_gpu_blocks"] == new_keep
+    assert isinstance(getattr(dm, "_orbit_streamer_state", None), dict)
+    nodes_mod._release_streamer_state(dm._orbit_streamer_state)
+
+    # 2. _AutoUnloadClipProxy offloads CLIP patcher right after encoding
+    events: list[str] = []
+
+    class _FakePatcher:
+        offload_device = torch.device("cpu")
+
+        def unpatch_model(self, dev, unpatch_weights=True):
+            events.append(f"unpatch:{dev}:{unpatch_weights}")
+
+    class _FakeClip:
+        patcher = _FakePatcher()
+
+        def tokenize(self, txt, images=None):
+            events.append("tokenize")
+            return {"txt": txt}
+
+        def encode_from_tokens_scheduled(self, tokens):
+            events.append("encode")
+            return [[torch.ones((1, 4, 5120)), {}]]
+
+    proxy = nodes_mod._AutoUnloadClipProxy(_FakeClip())
+    tok = proxy.tokenize("hello")
+    cond = proxy.encode_from_tokens_scheduled(tok)
+    assert cond[0][0].shape == (1, 4, 5120)
+    assert events == ["tokenize", "encode", "unpatch:cpu:True"]
+
+
+def test_dwd_rebalance_50_blocks_20g_vs_24g(monkeypatch) -> None:
+    import nodes as nodes_mod
+
+    class _ToyBlock50(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.zeros((16, 16), dtype=torch.bfloat16), requires_grad=False)
+
+    class _ToyDM50(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocks = torch.nn.ModuleList([_ToyBlock50() for _ in range(50)])
+
+        def _run_blocks(self, h, *_a, **_kw):
+            return h
+
+    class _ToyMP50:
+        def __init__(self, dm_obj) -> None:
+            self.model = types.SimpleNamespace(diffusion_model=dm_obj)
+            self.load_device = torch.device("cpu")
+
+        def model_size(self) -> int:
+            return 10 * 1024 * 1024
+
+        def load(self, *args, **kwargs):
+            return None
+
+        def unpatch_model(self, *args, **kwargs):
+            return None
+
+        def detach(self, *args, **kwargs):
+            return None
+
+        def clone(self):
+            return _ToyMP50(self.model.diffusion_model)
+
+    fx_bytes = int(round(1.857 * (1024**3)))
+    blk_bytes = [int(round(0.1664 * (1024**3)))] * 50
+    monkeypatch.setattr(
+        "orbit_x2v.dense.streaming.measure_model_block_bytes",
+        lambda _dm: (fx_bytes, list(blk_bytes)),
+    )
+
+    dm20 = _ToyDM50()
+    mp20 = _ToyMP50(dm20)
+    nodes_mod._wrap_h3_nonstreamed_clone(mp20, {"mlp_chunk_size": 0, "paradigm": "discrete_offload"})
+    mp20._orbit_auto_budget = {
+        "auto_keep": True,
+        "vram_gb": 19.58,
+        "unet_size_gib": 9.29,
+        "mlp_chunk_size": 0,
+        "paradigm": "discrete_offload",
+        "offload": True,
+        "keep_gpu_blocks": 50,
+        "exec_opts": {"mlp_chunk_size": 0, "paradigm": "discrete_offload"},
+    }
+    k20 = nodes_mod._rebalance_model_for_extra_vram(
+        mp20,
+        extra_vram_gib=1.0974,
+        headroom_gib=4.2,
+        patch_vram_gib=2.4462,
+    )
+    assert k20 is not None and 20 <= k20 <= 42
+    assert mp20._orbit_auto_budget["keep_gpu_blocks"] == k20
+    assert isinstance(getattr(dm20, "_orbit_streamer_state", None), dict)
+    nodes_mod._release_streamer_state(dm20._orbit_streamer_state)
+
+    dm24 = _ToyDM50()
+    mp24 = _ToyMP50(dm24)
+    nodes_mod._wrap_h3_nonstreamed_clone(mp24, {"mlp_chunk_size": 0, "paradigm": "discrete_offload"})
+    mp24._orbit_auto_budget = {
+        "auto_keep": True,
+        "vram_gb": 23.65,
+        "unet_size_gib": 9.29,
+        "mlp_chunk_size": 0,
+        "paradigm": "discrete_offload",
+        "offload": True,
+        "keep_gpu_blocks": 50,
+        "exec_opts": {"mlp_chunk_size": 0, "paradigm": "discrete_offload"},
+    }
+    k24 = nodes_mod._rebalance_model_for_extra_vram(
+        mp24,
+        extra_vram_gib=1.0974,
+        headroom_gib=4.2,
+        patch_vram_gib=2.4462,
+    )
+    assert k24 is None
+    assert mp24._orbit_auto_budget["keep_gpu_blocks"] == 50
+
+
+def test_probe_quant_backend_overhead_live_registry(monkeypatch) -> None:
+    import builtins
+    import sys
+    import nodes as nodes_mod
+
+    def _install_fake_ck(
+        *,
+        capable_w4a8: str | None = "cuda",
+        capable_w4a4: str | None = "cuda",
+        min_cc_w4a8: tuple[int, int] = (8, 0),
+        min_cc_w4a4: tuple[int, int] = (8, 0),
+        ext_avail: bool = True,
+        w4a8_chunked: bool = True,
+        cublaslt: bool = True,
+    ) -> None:
+        fake_reg = types.SimpleNamespace(
+            get_capable_backend=lambda op: capable_w4a8 if "w4a8" in op else capable_w4a4,
+            get_constraints=lambda _b, op: types.SimpleNamespace(
+                min_compute_capability=(min_cc_w4a8 if "w4a8" in op else min_cc_w4a4)
+            ),
+        )
+        fake_cuda_mod = types.SimpleNamespace(
+            _EXT_AVAILABLE=ext_avail,
+            _W4A8_CHUNKED=w4a8_chunked,
+            _CUBLASLT_AVAILABLE=cublaslt,
+        )
+        fake_ck = types.SimpleNamespace(
+            list_backends=lambda: {"cuda": {"available": True, "disabled": False}},
+            registry=fake_reg,
+            backends=types.SimpleNamespace(cuda=fake_cuda_mod),
+        )
+        monkeypatch.setitem(sys.modules, "comfy_kitchen", fake_ck)
+
+    def _make_w4a8_dm(convrot_groupsize: int | None = 256):
+        class _W4A8Tensor:
+            _qdata = torch.zeros((2, 2), dtype=torch.int8)
+            _layout_cls = "W4A8PackedLayout"
+            _params = (
+                types.SimpleNamespace(convrot_groupsize=convrot_groupsize)
+                if convrot_groupsize is not None
+                else None
+            )
+
+        class _W4A8Mod(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.weight = _W4A8Tensor()
+
+        class _W4A8DM(torch.nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.lin = _W4A8Mod()
+
+            def parameters(self, recurse: bool = True):
+                return [self.lin.weight]
+
+        return _W4A8DM()
+
+    # Non-CUDA / CPU early exit -> 0.0
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    ov_cpu, p_cpu = nodes_mod._probe_quant_backend_overhead_gib(device=torch.device("cpu"))
+    assert p_cpu.get("skipped_reason") == "non_cuda_device"
+    assert ov_cpu == 0.0
+
+    # Unquantized BF16 model -> skipped_reason="unquantized_model", 0.0
+    bf16_dm = torch.nn.Linear(8, 8, dtype=torch.bfloat16)
+    ov_bf16, p_bf16 = nodes_mod._probe_quant_backend_overhead_gib(device="cuda:0", dm=bf16_dm)
+    assert p_bf16.get("skipped_reason") == "unquantized_model"
+    assert ov_bf16 == 0.0
+
+    # (a) eager backend reported -> overhead 1.0 GiB
+    monkeypatch.setattr(torch.version, "cuda", "13.0")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d=None: (8, 9))
+    _install_fake_ck(capable_w4a8="eager")
+    ov_a, p_a = nodes_mod._probe_quant_backend_overhead_gib()
+    assert p_a["eager_fallback_detected"] is True
+    assert ov_a == 1.0
+
+    # (a2) get_capable_backend returning None -> not misread as non-eager
+    _install_fake_ck(capable_w4a8=None)
+    ov_none, p_none = nodes_mod._probe_quant_backend_overhead_gib()
+    assert p_none["w4a8_backend"] == "none"
+    assert p_none["eager_fallback_detected"] is True
+    assert ov_none == 1.0
+
+    # (b) compute capability below min_compute_capability -> eager fallback
+    _install_fake_ck(capable_w4a8="cuda", min_cc_w4a8=(8, 0))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d=None: (7, 5))
+    ov_b, p_b = nodes_mod._probe_quant_backend_overhead_gib()
+    assert p_b["cc_below_min"] is True
+    assert p_b["eager_fallback_detected"] is True
+    assert ov_b == 1.0
+
+    # (c) W4A8-only model ignores unrelated w4a4 eager/high-CC constraints
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _d=None: (8, 9))
+    _install_fake_ck(capable_w4a8="cuda", capable_w4a4="eager", min_cc_w4a8=(8, 0), min_cc_w4a4=(10, 0))
+    w4a8_dm_256 = _make_w4a8_dm(convrot_groupsize=256)
+    ov_c, p_c = nodes_mod._probe_quant_backend_overhead_gib(dm=w4a8_dm_256)
+    assert p_c["probed_ops"] == ["w4a8_int8_linear"]
+    assert p_c["eager_fallback_detected"] is False
+    assert ov_c == 0.0
+
+    # (c2) convrot_groupsize <= 0 (disabled) does not false-trigger non_256_convrot
+    w4a8_dm_zero = _make_w4a8_dm(convrot_groupsize=0)
+    ov_zero, p_zero = nodes_mod._probe_quant_backend_overhead_gib(dm=w4a8_dm_zero)
+    assert p_zero["non_256_convrot"] is False
+    assert ov_zero == 0.0
+
+    # (d) native CUDA on 12.8 -> 0.8 GiB runtime headroom
+    monkeypatch.setattr(torch.version, "cuda", "12.8")
+    ov_d, p_d = nodes_mod._probe_quant_backend_overhead_gib(dm=w4a8_dm_256)
+    assert p_d["eager_fallback_detected"] is False
+    assert p_d["cuda_major"] == 12
+    assert ov_d == 0.8
+
+    # (e) non-256 positive convrot_groupsize triggers eager fallback on dm parameter
+    monkeypatch.setattr(torch.version, "cuda", "13.0")
+    w4a8_dm_128 = _make_w4a8_dm(convrot_groupsize=128)
+    ov_e, p_e = nodes_mod._probe_quant_backend_overhead_gib(dm=w4a8_dm_128)
+    assert p_e["non_256_convrot"] is True
+    assert p_e["eager_fallback_detected"] is True
+    assert ov_e == 1.0
+
+    # (f) comfy_kitchen import raises OSError (ABI mismatch) -> fallback 1.0 GiB without crash
+    orig_import = builtins.__import__
+
+    def _oserror_import(name, *args, **kwargs):
+        if name == "comfy_kitchen" or name.startswith("comfy_kitchen."):
+            raise OSError("ABI mismatch")
+        return orig_import(name, *args, **kwargs)
+
+    monkeypatch.delitem(sys.modules, "comfy_kitchen", raising=False)
+    monkeypatch.setattr(builtins, "__import__", _oserror_import)
+    ov_os, p_os = nodes_mod._probe_quant_backend_overhead_gib(dm=w4a8_dm_256)
+    assert p_os["comfy_kitchen_installed"] is True
+    assert p_os["eager_fallback_detected"] is True
+    assert "ABI mismatch" in str(p_os["comfy_kitchen_error"])
+    assert ov_os == 1.0
+
+    # (g) comfy_kitchen missing (ImportError) -> CUDA 13.0 gives 0.0, CUDA 12.8 gives 0.8
+    def _missing_import(name, *args, **kwargs):
+        if name == "comfy_kitchen" or name.startswith("comfy_kitchen."):
+            raise ImportError("no comfy_kitchen")
+        return orig_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _missing_import)
+    monkeypatch.setattr(torch.version, "cuda", "13.0")
+    ov_miss13, p_miss13 = nodes_mod._probe_quant_backend_overhead_gib(dm=w4a8_dm_256)
+    assert p_miss13["comfy_kitchen_installed"] is False
+    assert ov_miss13 == 0.0
+    monkeypatch.setattr(torch.version, "cuda", "12.8")
+    ov_miss12, _ = nodes_mod._probe_quant_backend_overhead_gib(dm=w4a8_dm_256)
+    assert ov_miss12 == 0.8
+
+
+def test_cuda_live_vram_checkpoint_and_rebalance_pressure(monkeypatch) -> None:
+    import pytest
+    import nodes as nodes_mod
+
+    gib = 1024**3
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _dev=None: (14 * gib, 20 * gib))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _dev=None: 1 * gib)
+
+    # Device argument variants (`str`, `int`, CPU)
+    ckpt_str = nodes_mod._cuda_live_vram_checkpoint("cuda:1")
+    assert ckpt_str["checked"] is True and ckpt_str["device"] == "cuda:1"
+    ckpt_int = nodes_mod._cuda_live_vram_checkpoint(1)
+    assert ckpt_int["checked"] is True and ckpt_int["device"] == "cuda:1"
+    assert nodes_mod._cuda_live_vram_checkpoint(torch.device("cpu"))["checked"] is False
+
+    ckpt = nodes_mod._cuda_live_vram_checkpoint(torch.device("cuda", 0))
+    assert ckpt["checked"] is True
+    assert ckpt["external_occupied_gib"] == pytest.approx(5.0, abs=1e-3)
+    assert ckpt["external_pressure_gib"] == pytest.approx(4.2, abs=1e-3)
+
+    # mem_get_info exception returns checked=False safely
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _dev=None: (_ for _ in ()).throw(RuntimeError("nvml err")))
+    ckpt_err = nodes_mod._cuda_live_vram_checkpoint(torch.device("cuda", 0))
+    assert ckpt_err["checked"] is False and ckpt_err["external_pressure_gib"] == 0.0
+
+    # Restore mem_get_info for rebalance tests
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _dev=None: (15 * gib, 20 * gib))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _dev=None: 0)
+
+    class _ToyBlock50(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.zeros((4, 4), dtype=torch.bfloat16), requires_grad=False)
+
+    class _ToyDM50(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocks = torch.nn.ModuleList([_ToyBlock50() for _ in range(50)])
+
+        def _run_blocks(self, h, *_a, **_kw):
+            return h
+
+    class _ToyMP50:
+        def __init__(self, dm_obj) -> None:
+            self.model = types.SimpleNamespace(diffusion_model=dm_obj)
+            self.load_device = torch.device("cuda", 0)
+
+        def model_size(self) -> int:
+            return 10 * 1024 * 1024
+
+        def load(self, *args, **kwargs):
+            return None
+
+        def unpatch_model(self, *args, **kwargs):
+            return None
+
+        def detach(self, *args, **kwargs):
+            return None
+
+        def clone(self):
+            return _ToyMP50(self.model.diffusion_model)
+
+    fx_bytes = int(round(1.857 * gib))
+    blk_bytes = [int(round(0.1664 * gib))] * 50
+    monkeypatch.setattr("orbit_x2v.dense.streaming.measure_model_block_bytes", lambda _dm: (fx_bytes, list(blk_bytes)))
+
+    # (1) No double deduction: budget["vram_gb"]=15.5 already reflects free_b=15 GiB out of 20 GiB
+    # ext_pressure = 5.0 - 0.8 = 4.2 GiB -> live_cap = 20.0 - 4.2 = 15.8 -> min(15.5, 15.8) == 15.5 (NOT 15.5 - 4.2 = 11.3!)
+    observed_adj: list[float] = []
+    import orbit_x2v.dense.runner as runner_mod
+
+    orig_resolve = runner_mod.resolve_keep_gpu_blocks
+
+    def _spy_resolve(vram_budget_gb, *args, **kwargs):
+        observed_adj.append(float(vram_budget_gb))
+        return orig_resolve(vram_budget_gb, *args, **kwargs)
+
+    monkeypatch.setattr("orbit_x2v.dense.runner.resolve_keep_gpu_blocks", _spy_resolve)
+
+    dm_nodup = _ToyDM50()
+    mp_nodup = _ToyMP50(dm_nodup)
+    nodes_mod._wrap_h3_nonstreamed_clone(mp_nodup, {"mlp_chunk_size": 0, "paradigm": "discrete_offload"})
+    mp_nodup._orbit_auto_budget = {
+        "auto_keep": True,
+        "vram_gb": 15.5,
+        "total_vram_gb": 20.0,
+        "unet_size_gib": 9.29,
+        "mlp_chunk_size": 0,
+        "paradigm": "discrete_offload",
+        "offload": True,
+        "keep_gpu_blocks": 50,
+        "exec_opts": {"mlp_chunk_size": 0, "paradigm": "discrete_offload"},
+    }
+    k_nodup = nodes_mod._rebalance_model_for_extra_vram(
+        mp_nodup,
+        extra_vram_gib=1.0974,
+        headroom_gib=4.2,
+        patch_vram_gib=2.4462,
+        use_cuda_checkpoint=True,
+    )
+    assert observed_adj and observed_adj[0] == pytest.approx(15.5 - 1.0974 - 4.2, abs=0.05)
+    if k_nodup is not None:
+        nodes_mod._release_streamer_state(dm_nodup._orbit_streamer_state)
+
+    # (2) New post-load external pressure on 24G card (24 total, 18 free, 1 reserved -> ext_pressure=4.2 -> live_cap=19.8)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _dev=None: (18 * gib, 24 * gib))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _dev=None: 1 * gib)
+    dm = _ToyDM50()
+    mp = _ToyMP50(dm)
+    nodes_mod._wrap_h3_nonstreamed_clone(mp, {"mlp_chunk_size": 0, "paradigm": "discrete_offload"})
+    mp._orbit_auto_budget = {
+        "auto_keep": True,
+        "vram_gb": 23.65,
+        "total_vram_gb": 24.0,
+        "unet_size_gib": 9.29,
+        "mlp_chunk_size": 0,
+        "paradigm": "discrete_offload",
+        "offload": True,
+        "keep_gpu_blocks": 50,
+        "exec_opts": {"mlp_chunk_size": 0, "paradigm": "discrete_offload"},
+    }
+    new_keep = nodes_mod._rebalance_model_for_extra_vram(
+        mp,
+        extra_vram_gib=1.0974,
+        headroom_gib=4.2,
+        patch_vram_gib=2.4462,
+        use_cuda_checkpoint=True,
+    )
+    assert new_keep is not None and new_keep < 50
+    assert mp._orbit_auto_budget["keep_gpu_blocks"] == new_keep
+    nodes_mod._release_streamer_state(dm._orbit_streamer_state)
+
+
+def test_init_streamer_with_cuda_checkpoint_oom_backoff(monkeypatch) -> None:
+    import pytest
+    import nodes as nodes_mod
+
+    gib = 1024**3
+    empty_calls = []
+    attempts = []
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _dev=None: (1 * gib, 20 * gib))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _dev=None: 0)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: empty_calls.append("empty"))
+    monkeypatch.setattr("orbit_x2v.dense.streaming._move_module_to_device", lambda _dm, _dev: None)
+
+    def _fake_streamer(dm_cur, *, keep_gpu_blocks: int, device):
+        attempts.append(keep_gpu_blocks)
+        if keep_gpu_blocks >= 28:
+            raise RuntimeError("CUDA out of memory during resident block preload")
+        return types.SimpleNamespace(
+            keep_gpu_blocks=keep_gpu_blocks,
+            device=device,
+            unload=lambda: None,
+            restore_host_refs=lambda: None,
+            refresh_offloaded_blocks=lambda: None,
+        )
+
+    monkeypatch.setattr("orbit_x2v.dense.streaming.FixedSlotBlockStreamer", _fake_streamer)
+
+    mp = types.SimpleNamespace(_orbit_auto_budget={"keep_gpu_blocks": 28})
+    st_dict = {"keep_gpu_blocks": 28, "full_model_size": 10 * gib}
+    streamer = nodes_mod._init_streamer_with_cuda_checkpoint(
+        torch.nn.Identity(),
+        28,
+        torch.device("cuda", 0),
+        state=st_dict,
+        mp_cur=mp,
+    )
+    assert attempts == [28, 19]
+    assert streamer.keep_gpu_blocks == 19
+    assert mp._orbit_auto_budget["keep_gpu_blocks"] == 19
+    assert st_dict["keep_gpu_blocks"] == 19
+    assert st_dict["streamed_vram_bytes"] > 0
+    assert len(empty_calls) >= 2
+
+    # Non-OOM RuntimeError propagates immediately on attempt 0
+    attempts.clear()
+
+    def _bad_kernel_streamer(dm_cur, *, keep_gpu_blocks: int, device):
+        attempts.append(keep_gpu_blocks)
+        raise RuntimeError("illegal memory access")
+
+    monkeypatch.setattr("orbit_x2v.dense.streaming.FixedSlotBlockStreamer", _bad_kernel_streamer)
+    with pytest.raises(RuntimeError, match="illegal memory access"):
+        nodes_mod._init_streamer_with_cuda_checkpoint(torch.nn.Identity(), 28, torch.device("cuda", 0))
+    assert attempts == [28]
+
+    # Persistent OOM after 3 attempts re-raises
+    attempts.clear()
+
+    def _always_oom_streamer(dm_cur, *, keep_gpu_blocks: int, device):
+        attempts.append(keep_gpu_blocks)
+        raise RuntimeError("CUDA out of memory")
+
+    monkeypatch.setattr("orbit_x2v.dense.streaming.FixedSlotBlockStreamer", _always_oom_streamer)
+    with pytest.raises(RuntimeError, match="out of memory"):
+        nodes_mod._init_streamer_with_cuda_checkpoint(torch.nn.Identity(), 28, torch.device("cuda", 0))
+    assert attempts == [28, 19, 0]
+
+
+def test_streamed_load_oom_backoff_updates_all_owners_and_clones(monkeypatch) -> None:
+    import nodes as nodes_mod
+
+    gib = 1024**3
+    attempts: list[int] = []
+
+    class _ToyBlock(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.w = torch.nn.Parameter(torch.zeros((4, 4), dtype=torch.bfloat16), requires_grad=False)
+
+    class _ToyDM(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocks = torch.nn.ModuleList([_ToyBlock() for _ in range(50)])
+            self.device = torch.device("cpu")
+
+    class _ToyMP:
+        def __init__(self, model_obj) -> None:
+            self.model = model_obj
+            self.load_device = torch.device("cuda", 0)
+            self.offload_device = torch.device("cpu")
+            self.patches = {}
+            self.patches_uuid = "u0"
+            self.object_patches = {}
+
+        def model_size(self) -> int:
+            return 10 * gib
+
+        def load(self, *args, **kwargs):
+            return None
+
+        def unpatch_model(self, *args, **kwargs):
+            return None
+
+        def detach(self, *args, **kwargs):
+            return None
+
+        def clone(self):
+            c = _ToyMP(self.model)
+            c._orbit_auto_budget = dict(getattr(self, "_orbit_auto_budget", {}))
+            return c
+
+    dm = _ToyDM()
+    model_obj = types.SimpleNamespace(
+        diffusion_model=dm,
+        device=torch.device("cpu"),
+        model_loaded_weight_memory=0,
+        model_offload_buffer_memory=0,
+        current_weight_patches_uuid=None,
+    )
+    mp = _ToyMP(model_obj)
+    mp._orbit_auto_budget = {"keep_gpu_blocks": 28}
+
+    fx_b = 1 * gib
+    blk_b = [int(0.16 * gib)] * 50
+    monkeypatch.setattr("orbit_x2v.dense.streaming.measure_model_block_bytes", lambda _dm: (fx_b, list(blk_b)))
+    monkeypatch.setattr("orbit_x2v.dense.streaming._move_module_to_device", lambda _dm, _dev: None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _dev=None: (10 * gib, 20 * gib))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _dev=None: 0)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+
+    def _oom_once_streamer(dm_cur, *, keep_gpu_blocks: int, device):
+        attempts.append(keep_gpu_blocks)
+        if keep_gpu_blocks >= 28:
+            raise RuntimeError("CUDA out of memory")
+        return types.SimpleNamespace(
+            keep_gpu_blocks=keep_gpu_blocks,
+            device=device,
+            unload=lambda: dm_cur.blocks,
+            restore_host_refs=lambda: None,
+            refresh_offloaded_blocks=lambda: None,
+        )
+
+    monkeypatch.setattr("orbit_x2v.dense.streaming.FixedSlotBlockStreamer", _oom_once_streamer)
+
+    nodes_mod._attach_h3_block_streamer(mp, dm, keep_gpu_blocks=28)
+    state = dm._orbit_streamer_state
+    initial_bytes = state["streamed_vram_bytes"]
+    mp_sib = mp.clone()
+
+    mp.load(torch.device("cuda", 0))
+    assert attempts == [28, 19]
+    assert state["keep_gpu_blocks"] == 19
+    assert state["streamed_vram_bytes"] < initial_bytes
+    assert model_obj.model_loaded_weight_memory == state["streamed_vram_bytes"]
+    assert mp.model_size() == state["streamed_vram_bytes"]
+    assert mp._orbit_auto_budget["keep_gpu_blocks"] == 19
+    assert mp_sib._orbit_auto_budget["keep_gpu_blocks"] == 19
+
+    # Unpatch and reload reuses backed-off keep_gpu_blocks=19 (does NOT retry 28!)
+    mp.unpatch_model(torch.device("cpu"), unpatch_weights=True)
+    mp.load(torch.device("cuda", 0))
+    assert attempts == [28, 19, 19]
+
+    # Fresh clone after OOM backoff inherits keep_gpu_blocks=19 and updated model_size()
+    mp_clone2 = mp.clone()
+    assert mp_clone2.model_size() == state["streamed_vram_bytes"]
+    assert mp_clone2._orbit_auto_budget["keep_gpu_blocks"] == 19
+    nodes_mod._release_streamer_state(state)
+
+
+def test_comfy_auto_discovery_and_compatibility_hints(monkeypatch, tmp_path: Path) -> None:
+    """Verify DiT compatibility hints, pi-H3/ClipProj auto-discovery, and no placeholder paths in workflows."""
+    import types
+    import pytest
+    import nodes as nodes_mod
+    from safetensors.torch import save_file
+
+    # 1. Practical family compatibility hints
+    wan_hints = nodes_mod._build_dit_compatibility_hints("wan22_dense", "wan2.2_t2v_low_noise_14B_fp8_scaled.safetensors", 10.0)
+    assert any("wan_2.1_vae.safetensors" in h and "wan2.2_vae.safetensors" in h for h in wan_hints)
+    assert any("sequential" in h.lower() for h in wan_hints)
+
+    hy_hints = nodes_mod._build_dit_compatibility_hints("hunyuan_video_dense", "hunyuanvideo1.5_480p.safetensors", 10.0)
+    assert any("VAEDecodeTiled" in h for h in hy_hints)
+
+    ltx_hints = nodes_mod._build_dit_compatibility_hints("ltx2_av_dit", "ltx-2.5-22b.safetensors", 20.0)
+    assert any("48 GB" in h for h in ltx_hints)
+
+    h3_hints = nodes_mod._build_dit_compatibility_hints("minimax_h3_dense", "minimini-h3-fl2va-svdq-v1.0.safetensors", 10.0)
+    assert any("16 GB+" in h for h in h3_hints)
+
+    # 2. Fake ComfyUI folder_paths root with Qwen3-VL-8B + ClipProj + pi-H3 DWD
+    te_root = tmp_path / "models" / "text_encoders"
+    lora_root = tmp_path / "models" / "loras"
+    dm_root = tmp_path / "models" / "diffusion_models"
+    te_root.mkdir(parents=True)
+    lora_root.mkdir(parents=True)
+    dm_root.mkdir(parents=True)
+
+    fake_fp = types.ModuleType("folder_paths")
+    fake_fp.get_folder_paths = lambda k: {
+        "text_encoders": [str(te_root)],
+        "loras": [str(lora_root)],
+        "diffusion_models": [str(dm_root)],
+    }.get(k, [])
+    fake_fp.get_full_path = lambda k, name: None
+    monkeypatch.setitem(sys.modules, "folder_paths", fake_fp)
+
+    # Missing assets -> bilingual FileNotFoundError citing public download repos
+    with pytest.raises(FileNotFoundError, match="NicoLab28/ClipProj-MiniMax-H3"):
+        nodes_mod._resolve_lightweight_encoder_assets("", "/path/to/mmh3-8b-ClipProj-v3.1-mlp.safetensors")
+
+    with pytest.raises(FileNotFoundError, match="Lakonik/pi-H3"):
+        nodes_mod._resolve_pi_h3_adapter_path("none", "", enable_dwd=True)
+
+    # Populate assets -> empty or /path/to/ placeholders resolve automatically
+    qwen8b_dir = te_root / "Qwen3-VL-8B-Instruct"
+    qwen8b_dir.mkdir()
+    (qwen8b_dir / "config.json").write_text("{}", encoding="utf-8")
+    clip_proj_file = te_root / "mmh3-8b-ClipProj-v3.1-mlp.safetensors"
+    save_file({"W": torch.zeros((4, 4), dtype=torch.float16)}, str(clip_proj_file))
+
+    resolved_donor, resolved_proj, auto_flag = nodes_mod._resolve_lightweight_encoder_assets(
+        "/path/to/Qwen3-VL-8B-Instruct",
+        "",
+    )
+    assert auto_flag is True
+    assert resolved_donor == str(qwen8b_dir.resolve())
+    assert resolved_proj == str(clip_proj_file.resolve())
+
+    dwd_dir = lora_root / "pi_h3_1_5_4step_dwd_adapter"
+    dwd_dir.mkdir()
+    dwd_file = dwd_dir / "diffusion_pytorch_model.safetensors"
+    save_file({"x": torch.zeros((2, 2), dtype=torch.float16)}, str(dwd_file))
+
+    resolved_pi = nodes_mod._resolve_pi_h3_adapter_path("auto", "", enable_dwd=True)
+    assert resolved_pi == dwd_file.resolve()
+
+    # 3. Tight-VRAM UI template must not contain unedited `/path/to/` placeholders
+    ui_tpl = Path(__file__).resolve().parent.parent / "example_workflows" / "ui" / "minimini_h3_tight_vram_pi_h3_dwd.json"
+    assert "/path/to/" not in ui_tpl.read_text(encoding="utf-8")
+
+

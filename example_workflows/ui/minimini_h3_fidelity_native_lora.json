@@ -1,0 +1,294 @@
+{
+  "last_node_id": 16,
+  "last_link_id": 19,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "OrbitX2VLoadH3UNET",
+      "pos": [0, 60],
+      "size": [420, 230],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {"name": "model", "type": "MODEL", "links": [1]}
+      ],
+      "title": "OrbitX2V Load MiniMini-H3 (Auto)",
+      "properties": {"Node name for S&R": "OrbitX2VLoadH3UNET"},
+      "widgets_values": [
+        "minimini-h3-fl2va-svdq-v1.0.safetensors",
+        "default",
+        8,
+        0,
+        "auto",
+        -1,
+        false,
+        0.0
+      ]
+    },
+    {
+      "id": 2,
+      "type": "LoraLoaderModelOnly",
+      "pos": [470, 60],
+      "size": [340, 110],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [
+        {"name": "model", "type": "MODEL", "link": 1}
+      ],
+      "outputs": [
+        {"name": "MODEL", "type": "MODEL", "links": [2, 3]}
+      ],
+      "title": "Stock ComfyUI LoRA (Zero-Repack Bypass)",
+      "properties": {"Node name for S&R": "LoraLoaderModelOnly"},
+      "widgets_values": ["minimax_h3_lora.safetensors", 1.0]
+    },
+    {
+      "id": 3,
+      "type": "OrbitX2VLoadTextEncoder",
+      "pos": [0, 340],
+      "size": [420, 220],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {"name": "clip", "type": "CLIP", "links": [4]},
+        {"name": "encoder_info_json", "type": "STRING", "links": []}
+      ],
+      "title": "OrbitX2V Stage-1 Text Encoder (Fidelity 32B)",
+      "properties": {"Node name for S&R": "OrbitX2VLoadTextEncoder"},
+      "widgets_values": [
+        "fidelity_32b",
+        true,
+        "auto",
+        "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+        0.0,
+        "",
+        "",
+        "gelu"
+      ]
+    },
+    {
+      "id": 4,
+      "type": "VAELoader",
+      "pos": [0, 600],
+      "size": [340, 60],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {"name": "VAE", "type": "VAE", "links": [5, 13]}
+      ],
+      "properties": {"Node name for S&R": "VAELoader"},
+      "widgets_values": ["minimax_h3_video_vae_fp16.safetensors"]
+    },
+    {
+      "id": 5,
+      "type": "VAELoader",
+      "pos": [0, 700],
+      "size": [340, 60],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {"name": "VAE", "type": "VAE", "links": [15]}
+      ],
+      "properties": {"Node name for S&R": "VAELoader"},
+      "widgets_values": ["minimax_h3_audio_vae_fp16.safetensors"]
+    },
+    {
+      "id": 6,
+      "type": "MiniMaxH3ImageToVideo",
+      "pos": [470, 240],
+      "size": [420, 320],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [
+        {"name": "clip", "type": "CLIP", "link": 4},
+        {"name": "vae", "type": "VAE", "link": 5}
+      ],
+      "outputs": [
+        {"name": "positive", "type": "CONDITIONING", "links": [6]},
+        {"name": "negative", "type": "CONDITIONING", "links": [7]},
+        {"name": "latent", "type": "LATENT", "links": [10]}
+      ],
+      "properties": {"Node name for S&R": "MiniMaxH3ImageToVideo"},
+      "widgets_values": [
+        "Wide cinematic harbor at sunrise, warm amber sunlight shimmering across gentle waves.",
+        "",
+        1024,
+        576,
+        124
+      ]
+    },
+    {
+      "id": 7,
+      "type": "CFGGuider",
+      "pos": [940, 120],
+      "size": [260, 110],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "inputs": [
+        {"name": "model", "type": "MODEL", "link": 2},
+        {"name": "positive", "type": "CONDITIONING", "link": 6},
+        {"name": "negative", "type": "CONDITIONING", "link": 7}
+      ],
+      "outputs": [
+        {"name": "GUIDER", "type": "GUIDER", "links": [8]}
+      ],
+      "properties": {"Node name for S&R": "CFGGuider"},
+      "widgets_values": [4.0]
+    },
+    {
+      "id": 8,
+      "type": "RandomNoise",
+      "pos": [940, 260],
+      "size": [260, 82],
+      "flags": {},
+      "order": 7,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [{"name": "NOISE", "type": "NOISE", "links": [9]}],
+      "properties": {"Node name for S&R": "RandomNoise"},
+      "widgets_values": [42, "fixed"]
+    },
+    {
+      "id": 9,
+      "type": "KSamplerSelect",
+      "pos": [940, 370],
+      "size": [260, 60],
+      "flags": {},
+      "order": 8,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [{"name": "SAMPLER", "type": "SAMPLER", "links": [11]}],
+      "properties": {"Node name for S&R": "KSamplerSelect"},
+      "widgets_values": ["euler"]
+    },
+    {
+      "id": 10,
+      "type": "BasicScheduler",
+      "pos": [940, 460],
+      "size": [260, 110],
+      "flags": {},
+      "order": 9,
+      "mode": 0,
+      "inputs": [{"name": "model", "type": "MODEL", "link": 3}],
+      "outputs": [{"name": "SIGMAS", "type": "SIGMAS", "links": [12]}],
+      "properties": {"Node name for S&R": "BasicScheduler"},
+      "widgets_values": ["simple", 25, 1.0]
+    },
+    {
+      "id": 11,
+      "type": "SamplerCustomAdvanced",
+      "pos": [1250, 200],
+      "size": [280, 180],
+      "flags": {},
+      "order": 10,
+      "mode": 0,
+      "inputs": [
+        {"name": "noise", "type": "NOISE", "link": 9},
+        {"name": "guider", "type": "GUIDER", "link": 8},
+        {"name": "sampler", "type": "SAMPLER", "link": 11},
+        {"name": "sigmas", "type": "SIGMAS", "link": 12},
+        {"name": "latent_image", "type": "LATENT", "link": 10}
+      ],
+      "outputs": [
+        {"name": "output", "type": "LATENT", "links": [14, 16]},
+        {"name": "denoised_output", "type": "LATENT", "links": []}
+      ],
+      "properties": {"Node name for S&R": "SamplerCustomAdvanced"}
+    },
+    {
+      "id": 12,
+      "type": "VAEDecode",
+      "pos": [1580, 160],
+      "size": [210, 60],
+      "flags": {},
+      "order": 11,
+      "mode": 0,
+      "inputs": [
+        {"name": "samples", "type": "LATENT", "link": 14},
+        {"name": "vae", "type": "VAE", "link": 13}
+      ],
+      "outputs": [{"name": "IMAGE", "type": "IMAGE", "links": [17]}],
+      "properties": {"Node name for S&R": "VAEDecode"}
+    },
+    {
+      "id": 13,
+      "type": "VAEDecodeAudio",
+      "pos": [1580, 280],
+      "size": [210, 60],
+      "flags": {},
+      "order": 12,
+      "mode": 0,
+      "inputs": [
+        {"name": "samples", "type": "LATENT", "link": 16},
+        {"name": "vae", "type": "VAE", "link": 15}
+      ],
+      "outputs": [{"name": "AUDIO", "type": "AUDIO", "links": [18]}],
+      "properties": {"Node name for S&R": "VAEDecodeAudio"}
+    },
+    {
+      "id": 14,
+      "type": "CreateVideo",
+      "pos": [1840, 200],
+      "size": [240, 100],
+      "flags": {},
+      "order": 13,
+      "mode": 0,
+      "inputs": [
+        {"name": "images", "type": "IMAGE", "link": 17},
+        {"name": "audio", "type": "AUDIO", "link": 18}
+      ],
+      "outputs": [{"name": "VIDEO", "type": "VIDEO", "links": [19]}],
+      "properties": {"Node name for S&R": "CreateVideo"},
+      "widgets_values": [24]
+    },
+    {
+      "id": 15,
+      "type": "SaveVideo",
+      "pos": [2120, 200],
+      "size": [320, 260],
+      "flags": {},
+      "order": 14,
+      "mode": 0,
+      "inputs": [{"name": "video", "type": "VIDEO", "link": 19}],
+      "outputs": [],
+      "properties": {"Node name for S&R": "SaveVideo"},
+      "widgets_values": ["orbitx2v_h3_fidelity_lora", "auto", "auto"]
+    }
+  ],
+  "links": [
+    [1, 1, 0, 2, 0, "MODEL"],
+    [2, 2, 0, 7, 0, "MODEL"],
+    [3, 2, 0, 10, 0, "MODEL"],
+    [4, 3, 0, 6, 0, "CLIP"],
+    [5, 4, 0, 6, 1, "VAE"],
+    [6, 6, 0, 7, 1, "CONDITIONING"],
+    [7, 6, 1, 7, 2, "CONDITIONING"],
+    [8, 7, 0, 11, 1, "GUIDER"],
+    [9, 8, 0, 11, 0, "NOISE"],
+    [10, 6, 2, 11, 4, "LATENT"],
+    [11, 9, 0, 11, 2, "SAMPLER"],
+    [12, 10, 0, 11, 3, "SIGMAS"],
+    [13, 4, 0, 12, 1, "VAE"],
+    [14, 11, 0, 12, 0, "LATENT"],
+    [15, 5, 0, 13, 1, "VAE"],
+    [16, 11, 0, 13, 0, "LATENT"],
+    [17, 12, 0, 14, 0, "IMAGE"],
+    [18, 13, 0, 14, 1, "AUDIO"],
+    [19, 14, 0, 15, 0, "VIDEO"]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {"ds": {"scale": 0.65, "offset": [40, 40]}},
+  "version": 0.4
+}
