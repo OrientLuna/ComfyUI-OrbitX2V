@@ -11,8 +11,10 @@ import logging
 import os
 import sys
 import time
+import traceback
+import uuid
 import weakref
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -336,7 +338,7 @@ class OrbitX2VLingBotLoader:
             raise RuntimeError(
                 "Missing 'orbit-x2v' package or LingBot runtime dependency / 未检测到 orbit-x2v 引擎包或 LingBot 依赖。\n"
                 "请在当前 ComfyUI Python 环境中安装：\n"
-                "  pip install \"orbit-x2v>=0.4.3\"  （或运行 pip install -r requirements.txt）\n"
+                "  pip install \"orbit-x2v>=0.5.0\"  （或运行 pip install -r requirements.txt）\n"
                 f"原始错误 / Underlying error: {exc}"
             ) from exc
 
@@ -1021,6 +1023,448 @@ def _make_weak_method_delegate(base_fn: Any, target_ref: Any) -> Any:
     return _delegate
 
 
+def _compute_streamed_vram_bytes(dm: Any, keep_gpu_blocks: int, full_model_size: int) -> int:
+    """Compute exact GPU VRAM footprint (fixed + resident prefix + 2-slot arenas) with proportional fallback for mocks."""
+    from orbit_x2v.dense.streaming import find_block_containers, measure_model_block_bytes
+
+    _, blk_container = find_block_containers(dm) if dm is not None else ((), [])
+    n_blocks = max(1, len(blk_container))
+    k = max(0, min(int(keep_gpu_blocks), n_blocks))
+    if dm is not None and blk_container:
+        fixed_b, block_b = measure_model_block_bytes(dm)
+        total_measured = fixed_b + sum(block_b)
+        if total_measured > 0 and (
+            full_model_size <= 0 or abs(int(full_model_size) - total_measured) <= max(1024, int(0.25 * full_model_size))
+        ):
+            arena_b = 2 * max(block_b[k:]) if k < len(block_b) else 0
+            return int(fixed_b + sum(block_b[:k]) + arena_b)
+    if full_model_size > 0:
+        return int(full_model_size * min(1.0, (k + 3.0) / n_blocks))
+    return 0
+
+
+def _load_lora_state_dict(lora_path: str) -> dict[str, torch.Tensor]:
+    try:
+        import comfy.utils  # type: ignore
+
+        return comfy.utils.load_torch_file(lora_path, safe_load=True)
+    except (ImportError, AttributeError):
+        from safetensors.torch import load_file as st_load_file
+
+        return st_load_file(lora_path, device="cpu")
+
+
+def _sync_svdquant_loras_to_dm(
+    mp: Any,
+    dm: Any,
+    *,
+    streamer: Any = None,
+    preloaded_loras: dict[str, dict[str, torch.Tensor]] | None = None,
+    force: bool = False,
+) -> tuple[int, Any | None]:
+    """Declaratively synchronize `mp._orbit_svdquant_loras` onto `dm` with clone/re-run isolation and exception safety."""
+    if dm is None:
+        return 0, None
+    desired = tuple(getattr(mp, "_orbit_svdquant_loras", ()) or ())
+    applied = tuple(getattr(dm, "_orbit_applied_svdquant_loras", ()) or ())
+    if not force and desired == applied:
+        return 0, None
+
+    from orbit_x2v.dense.loader import apply_lora_to_svdquant_model, clear_svdquant_lora_adapters
+
+    did_restore = False
+    cleared = 0
+    last_report = None
+    if streamer is not None:
+        streamer.restore_host_refs()
+        did_restore = True
+    try:
+        cleared = int(clear_svdquant_lora_adapters(mp, source="orbit"))
+        dm._orbit_applied_svdquant_loras = ()
+        done_specs: list[tuple[str, float]] = []
+        cache = preloaded_loras or {}
+        for lpath, lstrength in desired:
+            if float(lstrength) == 0.0:
+                done_specs.append((lpath, 0.0))
+                continue
+            lsd = cache[lpath] if lpath in cache else _load_lora_state_dict(lpath)
+            last_report = apply_lora_to_svdquant_model(
+                mp,
+                lsd,
+                strength_model=float(lstrength),
+                log_unmatched=True,
+            )
+            done_specs.append((lpath, float(lstrength)))
+        dm._orbit_applied_svdquant_loras = tuple(done_specs)
+    finally:
+        if streamer is not None and did_restore:
+            streamer.refresh_offloaded_blocks()
+        _bump_dm_weight_epoch(dm)
+    return cleared, last_report
+
+
+def _native_patches_signature(mp: Any) -> tuple[Any, ...]:
+    mp_patches = getattr(mp, "patches", None)
+    if not mp_patches:
+        return ("empty",)
+    entries: list[tuple[Any, ...]] = []
+    for k in sorted(mp_patches.keys()):
+        plist = mp_patches[k]
+        if isinstance(plist, list):
+            p_sig = tuple(
+                (p[0], id(p[1]), p[2], p[3], id(p[4]))
+                if isinstance(p, tuple) and len(p) >= 5
+                else (repr(p), id(p))
+                for p in plist
+            )
+            entries.append((k, len(plist), p_sig))
+        else:
+            entries.append((k, id(plist), repr(plist)))
+    return (getattr(mp, "patches_uuid", None), tuple(entries))
+
+
+def _resolve_dm_target_for_patch(dm: Any, patch_key: str) -> tuple[Any | None, str | None, str | None]:
+    if dm is None or not isinstance(patch_key, str):
+        return None, None, None
+    key = patch_key[len("diffusion_model.") :] if patch_key.startswith("diffusion_model.") else patch_key
+    if key.endswith(".weight"):
+        mod_path = key[: -len(".weight")]
+        attr_tail = "weight"
+    elif key.endswith(".bias"):
+        mod_path = key[: -len(".bias")]
+        attr_tail = "bias"
+    else:
+        return None, None, None
+    if not mod_path:
+        return None, None, None
+    parts = mod_path.split(".")
+    cur: Any = dm
+    try:
+        for p in parts:
+            cur = cur[int(p)] if p.isdigit() else getattr(cur, p)
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+        return None, None, None
+    return cur, mod_path, attr_tail
+
+
+def _is_quantized_or_bypass_target(mod: Any) -> bool:
+    if mod is None:
+        return False
+    from orbit_x2v.dense.loader import SVDQuantBypassLinear
+
+    if isinstance(mod, SVDQuantBypassLinear):
+        return True
+    if not (hasattr(mod, "in_features") and hasattr(mod, "out_features")):
+        return False
+    w = getattr(mod, "weight", None)
+    return getattr(w, "_qdata", None) is not None
+
+
+def _ensure_bypass_wrapped_module(dm: Any, mod_path: str, mod: Any) -> Any:
+    from orbit_x2v.dense.loader import SVDQuantBypassLinear
+
+    if isinstance(mod, SVDQuantBypassLinear):
+        return mod
+    parts = mod_path.split(".")
+    parent: Any = dm
+    for p in parts[:-1]:
+        parent = parent[int(p)] if p.isdigit() else getattr(parent, p)
+    wrapped = SVDQuantBypassLinear(mod, lora_A=None, lora_B=None, scale=1.0)
+    setattr(parent, parts[-1], wrapped)
+    return wrapped
+
+
+def _attach_single_native_patch_entry(
+    mod: Any,
+    attr_tail: str,
+    entry: tuple[Any, ...],
+) -> bool:
+    """Attach one ComfyUI ModelPatcher patch tuple to SVDQuantBypassLinear(source='native'); return False to fallback."""
+    if not isinstance(entry, tuple) or len(entry) < 5:
+        return False
+    strength_patch, patch_val, strength_model, offset, function = entry[:5]
+    swap_halves = False
+    if function is not None:
+        if getattr(function, "__name__", "") == "swap_scale_shift":
+            swap_halves = True
+        else:
+            return False
+    if float(strength_model) != 1.0:
+        return False
+    out_slice: tuple[int, int] | None = None
+    if offset is not None:
+        if not (isinstance(offset, (tuple, list)) and len(offset) == 3 and int(offset[0]) == 0):
+            return False
+        out_slice = (int(offset[1]), int(offset[2]))
+
+    eff_strength = float(strength_patch)
+    if eff_strength == 0.0:
+        return True
+
+    patch_type: str | None = None
+    payload: Any = patch_val
+    adapter_name = getattr(patch_val, "name", None)
+    if isinstance(adapter_name, str) and hasattr(patch_val, "weights"):
+        patch_type = adapter_name
+        payload = patch_val.weights
+    elif isinstance(patch_val, tuple):
+        if len(patch_val) == 1:
+            patch_type = "diff"
+            payload = patch_val
+        elif len(patch_val) == 2 and isinstance(patch_val[0], str):
+            patch_type = patch_val[0]
+            payload = patch_val[1]
+    if patch_type is None:
+        return False
+
+    if attr_tail == "bias":
+        if patch_type != "diff" or not isinstance(payload, (tuple, list)) or not payload:
+            return False
+        db = payload[0]
+        if not (isinstance(db, torch.Tensor) and db.ndim == 1):
+            return False
+        mod.add_delta_adapter(
+            None,
+            db,
+            strength=eff_strength,
+            out_slice=out_slice,
+            swap_halves=swap_halves,
+            source="native",
+        )
+        return True
+
+    if patch_type == "lora":
+        if not isinstance(payload, (tuple, list)) or len(payload) < 3:
+            return False
+        up_t, down_t, alpha = payload[0], payload[1], payload[2]
+        mid_t = payload[3] if len(payload) > 3 else None
+        dora_scale = payload[4] if len(payload) > 4 else None
+        reshape = payload[5] if len(payload) > 5 else None
+        if reshape is not None or not (isinstance(up_t, torch.Tensor) and isinstance(down_t, torch.Tensor)):
+            return False
+        if up_t.ndim != 2 or down_t.ndim != 2:
+            return False
+        if mid_t is not None:
+            if not (isinstance(mid_t, torch.Tensor) and mid_t.ndim == 2):
+                return False
+            down_t = (mid_t.detach().float() @ down_t.detach().float()).to(dtype=up_t.dtype)
+        rank = int(down_t.shape[0])
+        if rank <= 0:
+            return False
+        alpha_val = float(alpha) if alpha is not None else float(rank)
+        if dora_scale is not None and not swap_halves:
+            base_w = getattr(mod, "weight", None)
+            if (
+                isinstance(base_w, torch.Tensor)
+                and getattr(base_w, "_qdata", None) is None
+                and base_w.is_floating_point()
+                and base_w.ndim == 2
+                and getattr(mod, "lora_A", None) is None
+                and out_slice is None
+            ):
+                w_orig = base_w.detach().float()
+                delta = (alpha_val / float(rank)) * (
+                    up_t.detach().to(device=w_orig.device, dtype=torch.float32)
+                    @ down_t.detach().to(device=w_orig.device, dtype=torch.float32)
+                )
+                w_eff = w_orig + eff_strength * delta
+                row_norm = w_eff.norm(p=2, dim=1, keepdim=True).clamp_min(1e-8)
+                d_vec = dora_scale.detach().to(device=w_orig.device, dtype=torch.float32).reshape(-1, 1)
+                dora_delta = (d_vec / row_norm) * w_eff - w_orig
+                mod.add_delta_adapter(dora_delta, None, strength=1.0, out_slice=None, source="native")
+                return True
+        mod.add_lora_adapter(
+            down_t,
+            up_t,
+            alpha=alpha_val,
+            strength=eff_strength,
+            out_slice=out_slice,
+            swap_halves=swap_halves,
+            source="native",
+        )
+        return True
+
+    if patch_type == "loha":
+        if not isinstance(payload, (tuple, list)) or len(payload) < 7:
+            return False
+        if len(payload) > 7 and payload[7] is not None:
+            return False
+        from orbit_x2v.dense.loader import _materialize_loha_delta
+
+        loha_pair: dict[str, Any] = {
+            "hada_w1_a": payload[0],
+            "hada_w1_b": payload[1],
+            "alpha": payload[2],
+            "hada_w2_a": payload[3],
+            "hada_w2_b": payload[4],
+        }
+        if payload[5] is not None and payload[6] is not None:
+            loha_pair["hada_t1"] = payload[5]
+            loha_pair["hada_t2"] = payload[6]
+        delta, alpha_scale = _materialize_loha_delta(loha_pair)
+        if delta.ndim != 2:
+            return False
+        mod.add_delta_adapter(
+            delta,
+            None,
+            strength=eff_strength * float(alpha_scale),
+            out_slice=out_slice,
+            swap_halves=swap_halves,
+            source="native",
+        )
+        return True
+
+    if patch_type == "lokr":
+        if not isinstance(payload, (tuple, list)) or len(payload) < 8:
+            return False
+        if len(payload) > 8 and payload[8] is not None:
+            return False
+        from orbit_x2v.dense.loader import _materialize_lokr_delta
+
+        lokr_pair: dict[str, Any] = {"alpha": payload[2]}
+        for key_name, val in zip(
+            ("lokr_w1", "lokr_w2", "lokr_w1_a", "lokr_w1_b", "lokr_w2_a", "lokr_w2_b", "lokr_t2"),
+            (payload[0], payload[1], payload[3], payload[4], payload[5], payload[6], payload[7]),
+        ):
+            if val is not None:
+                lokr_pair[key_name] = val
+        delta, alpha_scale = _materialize_lokr_delta(lokr_pair)
+        if delta.ndim != 2:
+            return False
+        mod.add_delta_adapter(
+            delta,
+            None,
+            strength=eff_strength * float(alpha_scale),
+            out_slice=out_slice,
+            swap_halves=swap_halves,
+            source="native",
+        )
+        return True
+
+    if patch_type == "diff":
+        if not isinstance(payload, (tuple, list)) or not payload:
+            return False
+        if len(payload) > 1 and isinstance(payload[1], dict) and payload[1].get("pad_weight"):
+            return False
+        dw = payload[0]
+        if not (isinstance(dw, torch.Tensor) and dw.ndim == 2):
+            return False
+        mod.add_delta_adapter(
+            dw,
+            None,
+            strength=eff_strength,
+            out_slice=out_slice,
+            swap_halves=swap_halves,
+            source="native",
+        )
+        return True
+
+    if patch_type == "set" and attr_tail == "weight" and out_slice is None and eff_strength == 1.0:
+        if not isinstance(payload, (tuple, list)) or not payload:
+            return False
+        w_val = payload[0]
+        if not (isinstance(w_val, torch.Tensor) and w_val.ndim == 2):
+            return False
+        mod.set_weight_override(w_val, swap_halves=swap_halves, source="native")
+        return True
+
+    return False
+
+
+def _clear_native_comfy_bypass_adapters(mp: Any, dm: Any) -> int:
+    if dm is None:
+        return 0
+    from orbit_x2v.dense.loader import clear_svdquant_lora_adapters
+
+    removed = int(clear_svdquant_lora_adapters(mp if mp is not None else dm, source="native"))
+    dm._orbit_native_bypass_sig = None
+    dm._orbit_native_intercepted_keys = frozenset()
+    if removed > 0:
+        _bump_dm_weight_epoch(dm)
+    return removed
+
+
+def _sync_native_comfy_patches_via_bypass(
+    mp: Any,
+    dm: Any,
+    *,
+    streamer: Any = None,
+    force: bool = False,
+) -> tuple[set[str], list[str], bool]:
+    """Route ComfyUI `mp.patches` targeting SVDQuant / quantized layers into zero-repack runtime bypass.
+
+    Returns ``(intercepted_keys, remaining_keys, changed)``.
+    """
+    mp_patches = getattr(mp, "patches", None) or {}
+    if dm is None:
+        return set(), list(mp_patches.keys()), False
+
+    cur_sig = _native_patches_signature(mp)
+    prev_sig = getattr(dm, "_orbit_native_bypass_sig", None)
+    if not force and cur_sig == prev_sig:
+        prev_intercepted = set(getattr(dm, "_orbit_native_intercepted_keys", ()) or ())
+        remaining = [k for k in mp_patches.keys() if k not in prev_intercepted]
+        return prev_intercepted, remaining, False
+
+    did_restore = False
+    intercepted: set[str] = set()
+    remaining: list[str] = []
+    prior_intercepted = bool(getattr(dm, "_orbit_native_intercepted_keys", None))
+    # Pre-check if any patch target is quantized/bypassed (avoid unnecessary streamer host restore on mock/plain DMs)
+    has_bypass_candidates = prior_intercepted or any(
+        _is_quantized_or_bypass_target(_resolve_dm_target_for_patch(dm, pk)[0])
+        for pk in mp_patches.keys()
+    )
+    if not has_bypass_candidates:
+        dm._orbit_native_bypass_sig = cur_sig
+        dm._orbit_native_intercepted_keys = frozenset()
+        return set(), list(mp_patches.keys()), False
+
+    if streamer is not None and callable(getattr(streamer, "restore_host_refs", None)):
+        streamer.restore_host_refs()
+        did_restore = True
+
+    try:
+        _clear_native_comfy_bypass_adapters(mp, dm)
+        for patch_key, patch_entries in mp_patches.items():
+            mod, mod_path, attr_tail = _resolve_dm_target_for_patch(dm, patch_key)
+            if mod is None or mod_path is None or attr_tail is None or not _is_quantized_or_bypass_target(mod):
+                remaining.append(patch_key)
+                continue
+            wrapped_mod = _ensure_bypass_wrapped_module(dm, mod_path, mod)
+            prev_len_l = len(wrapped_mod._lora_adapters)
+            prev_len_d = len(wrapped_mod._delta_adapters)
+            prev_wo = wrapped_mod._weight_override
+            prev_wo_src = wrapped_mod._weight_override_source
+            all_supported = True
+            for entry in patch_entries:
+                if not _attach_single_native_patch_entry(wrapped_mod, attr_tail, entry):
+                    all_supported = False
+                    break
+            if all_supported:
+                intercepted.add(patch_key)
+            else:
+                # Roll back only entries attached for this patch_key and fall back to ComfyUI native patcher
+                del wrapped_mod._lora_adapters[prev_len_l:]
+                del wrapped_mod._lora_sources[prev_len_l:]
+                del wrapped_mod._delta_adapters[prev_len_d:]
+                del wrapped_mod._delta_sources[prev_len_d:]
+                wrapped_mod._weight_override = prev_wo
+                wrapped_mod._weight_override_source = prev_wo_src
+                remaining.append(patch_key)
+        dm._orbit_native_bypass_sig = cur_sig
+        dm._orbit_native_intercepted_keys = frozenset(intercepted)
+        _bump_dm_weight_epoch(dm)
+    except Exception:
+        _clear_native_comfy_bypass_adapters(mp, dm)
+        raise
+    finally:
+        if streamer is not None and did_restore and callable(getattr(streamer, "refresh_offloaded_blocks", None)):
+            streamer.refresh_offloaded_blocks()
+
+    return intercepted, remaining, True
+
+
 def _apply_h3_exec_options(
     model_patcher: Any,
     exec_opts: dict[str, Any] | None,
@@ -1042,7 +1486,37 @@ def _apply_h3_exec_options(
     if step_cache_thresh > 0.0:
         from orbit_x2v.dense.step_cache import install_dense_step_cache
 
-        install_dense_step_cache(model_patcher, thresh=step_cache_thresh)
+        handle = install_dense_step_cache(model_patcher, thresh=step_cache_thresh)
+        model_patcher._orbit_step_cache = handle
+
+
+def _record_orbit_raw_methods(mp: Any) -> None:
+    if mp is None or hasattr(mp, "_orbit_raw_methods"):
+        return
+    saved: dict[str, tuple[bool, Any]] = {}
+    mp_dict = getattr(mp, "__dict__", {})
+    for attr in ("load", "unpatch_model", "detach", "clone"):
+        if attr in mp_dict:
+            saved[attr] = (True, mp_dict[attr])
+        else:
+            saved[attr] = (False, None)
+    mp._orbit_raw_methods = saved
+
+
+def _restore_orbit_raw_methods(mp: Any) -> None:
+    if mp is None:
+        return
+    saved = getattr(mp, "_orbit_raw_methods", None)
+    if not isinstance(saved, dict):
+        return
+    mp_dict = getattr(mp, "__dict__", None)
+    if isinstance(mp_dict, dict):
+        for attr, (had_inst, orig_val) in saved.items():
+            if had_inst:
+                mp_dict[attr] = orig_val
+            else:
+                mp_dict.pop(attr, None)
+        mp_dict.pop("_orbit_nonstreamed_load_wrapped", None)
 
 
 def _wrap_h3_nonstreamed_clone(
@@ -1053,6 +1527,7 @@ def _wrap_h3_nonstreamed_clone(
     """Maintain sibling hook guards, weight epochs, and execution options across non-streamed H3 clones."""
     if model_patcher is None:
         return
+    _record_orbit_raw_methods(model_patcher)
     mp_ref = weakref.ref(model_patcher)
     if _shared_owner_refs is not None:
         owner_refs = _shared_owner_refs
@@ -1127,6 +1602,59 @@ def _wrap_h3_nonstreamed_clone(
                 _wrap_nonstreamed_hook(_ns_hk)
         model_patcher._orbit_nonstreamed_hook_wrapped = True
 
+    if not getattr(model_patcher, "_orbit_nonstreamed_load_wrapped", False):
+        orig_ns_load_fn, ns_load_is_meth = _unwrap_method(model_patcher, "load")
+        orig_ns_unpatch_fn, ns_unpatch_is_meth = _unwrap_method(model_patcher, "unpatch_model")
+        if callable(orig_ns_load_fn):
+            def _nonstreamed_load(*largs, **lkwargs):
+                mp_cur = mp_ref()
+                dm_cur = getattr(getattr(mp_cur, "model", None), "diffusion_model", None) if mp_cur is not None else None
+                if mp_cur is not None and dm_cur is not None and (
+                    getattr(mp_cur, "_orbit_svdquant_loras", None) is not None
+                    or getattr(dm_cur, "_orbit_applied_svdquant_loras", None) is not None
+                ):
+                    _sync_svdquant_loras_to_dm(mp_cur, dm_cur, streamer=None)
+                intercepted_keys: set[str] = set()
+                if mp_cur is not None and dm_cur is not None and (
+                    getattr(mp_cur, "patches", None)
+                    or getattr(dm_cur, "_orbit_native_bypass_sig", None) is not None
+                ):
+                    intercepted_keys, _, _ = _sync_native_comfy_patches_via_bypass(
+                        mp_cur, dm_cur, streamer=None
+                    )
+                if not intercepted_keys or mp_cur is None or not callable(getattr(mp_cur, "patch_weight_to_device", None)):
+                    return _call_unwrapped(orig_ns_load_fn, ns_load_is_meth, mp_cur, *largs, **lkwargs)
+
+                orig_pw, pw_is_meth = _unwrap_method(mp_cur, "patch_weight_to_device")
+
+                def _guarded_patch_weight(key, device_to=None, *pwargs, **pwkwargs):
+                    if key in intercepted_keys:
+                        return None
+                    return _call_unwrapped(orig_pw, pw_is_meth, mp_cur, key, device_to=device_to, *pwargs, **pwkwargs)
+
+                prev_attr = getattr(mp_cur, "patch_weight_to_device")
+                mp_cur.patch_weight_to_device = _guarded_patch_weight
+                try:
+                    return _call_unwrapped(orig_ns_load_fn, ns_load_is_meth, mp_cur, *largs, **lkwargs)
+                finally:
+                    mp_cur.patch_weight_to_device = prev_attr
+
+            model_patcher.load = _nonstreamed_load
+            model_patcher._orbit_nonstreamed_load_wrapped = True
+        if callable(orig_ns_unpatch_fn):
+            def _nonstreamed_unpatch(*uargs, **ukwargs):
+                mp_cur = mp_ref()
+                unpatch_weights = bool(ukwargs["unpatch_weights"]) if "unpatch_weights" in ukwargs else (
+                    bool(uargs[1]) if len(uargs) > 1 else True
+                )
+                if unpatch_weights and mp_cur is not None:
+                    dm_cur = getattr(getattr(mp_cur, "model", None), "diffusion_model", None)
+                    if dm_cur is not None and getattr(dm_cur, "_orbit_native_bypass_sig", None) is not None:
+                        _clear_native_comfy_bypass_adapters(mp_cur, dm_cur)
+                return _call_unwrapped(orig_ns_unpatch_fn, ns_unpatch_is_meth, mp_cur, *uargs, **ukwargs)
+
+            model_patcher.unpatch_model = _nonstreamed_unpatch
+
     orig_clone_fn, clone_is_method = _unwrap_method(model_patcher, "clone")
     if not callable(orig_clone_fn):
         return
@@ -1136,6 +1664,10 @@ def _wrap_h3_nonstreamed_clone(
         mp_cur = mp_ref()
         cloned = _call_unwrapped(orig_clone_fn, clone_is_method, mp_cur, *args, **kwargs)
         if cloned is not None:
+            if mp_cur is not None and hasattr(mp_cur, "_orbit_svdquant_loras"):
+                cloned._orbit_svdquant_loras = tuple(getattr(mp_cur, "_orbit_svdquant_loras", ()))
+            if mp_cur is not None and isinstance(getattr(mp_cur, "_orbit_auto_budget", None), dict):
+                cloned._orbit_auto_budget = dict(mp_cur._orbit_auto_budget)
             cur_dm = getattr(getattr(mp_cur, "model", None), "diffusion_model", None) if mp_cur is not None else None
             cloned_dm = getattr(getattr(cloned, "model", None), "diffusion_model", None)
             same_dm = cloned_dm is not None and cloned_dm is cur_dm
@@ -1155,6 +1687,84 @@ def _wrap_h3_nonstreamed_clone(
     model_patcher.clone = _cloned_with_h3_opts
 
 
+def _init_streamer_with_cuda_checkpoint(
+    dm_cur: Any,
+    keep_gpu_blocks: int,
+    dev: Any,
+    *,
+    state: dict[str, Any] | None = None,
+    mp_cur: Any = None,
+) -> Any:
+    """Instantiate FixedSlotBlockStreamer with pre-load CUDA pressure check and bounded OOM backoff."""
+    from orbit_x2v.dense.streaming import FixedSlotBlockStreamer, _move_module_to_device
+
+    is_cuda = bool(_resolve_cuda_device(dev) is not None)
+    if is_cuda:
+        ckpt = _cuda_live_vram_checkpoint(dev)
+        if ckpt.get("checked") and float(ckpt.get("free_gib", 999.0)) < 1.5:
+            logging.warning(
+                "OrbitX2V CUDA checkpoint before streamer load on %s: only %.2f GiB free (external %.2f GiB); flushing CUDA cache.",
+                ckpt.get("device"),
+                float(ckpt.get("free_gib", 0.0)),
+                float(ckpt.get("external_occupied_gib", 0.0)),
+            )
+            try:
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
+
+    eff_keep = max(0, int(keep_gpu_blocks))
+    oom_exc_cls = getattr(torch, "OutOfMemoryError", None)
+    for attempt in range(3):
+        oom_backoff = False
+        try:
+            streamer = FixedSlotBlockStreamer(dm_cur, keep_gpu_blocks=eff_keep, device=dev)
+        except RuntimeError as exc:
+            is_oom = (oom_exc_cls is not None and isinstance(exc, oom_exc_cls)) or (
+                "out of memory" in str(exc).lower()
+            )
+            if not (is_oom and is_cuda and eff_keep > 0 and attempt < 2):
+                raise
+            traceback.clear_frames(exc.__traceback__)
+            oom_backoff = True
+
+        if not oom_backoff:
+            if eff_keep != int(keep_gpu_blocks):
+                if isinstance(state, dict):
+                    state["keep_gpu_blocks"] = eff_keep
+                    state["streamed_vram_bytes"] = _compute_streamed_vram_bytes(
+                        dm_cur,
+                        eff_keep,
+                        int(state.get("full_model_size", 0) or 0),
+                    )
+                    for r in state.get("owner_refs", ()):
+                        sib = r() if callable(r) else None
+                        if sib is not None and isinstance(getattr(sib, "_orbit_auto_budget", None), dict):
+                            sib._orbit_auto_budget["keep_gpu_blocks"] = eff_keep
+                if mp_cur is not None and isinstance(getattr(mp_cur, "_orbit_auto_budget", None), dict):
+                    mp_cur._orbit_auto_budget["keep_gpu_blocks"] = eff_keep
+            return streamer
+
+        # Perform cleanup outside the `except` block after exc traceback frames are cleared.
+        try:
+            _move_module_to_device(dm_cur, torch.device("cpu"))
+        except Exception:
+            pass
+        gc.collect()
+        try:
+            torch.cuda.empty_cache()
+        except Exception:
+            pass
+        next_keep = 0 if attempt == 1 else max(0, eff_keep - max(4, eff_keep // 3))
+        logging.warning(
+            "OrbitX2V CUDA OOM checkpoint triggered during FixedSlotBlockStreamer init; "
+            "backing off keep_gpu_blocks %d -> %d and retrying.",
+            eff_keep,
+            next_keep,
+        )
+        eff_keep = next_keep
+
+
 def _attach_h3_block_streamer(
     model_patcher: Any,
     dm: Any,
@@ -1166,6 +1776,8 @@ def _attach_h3_block_streamer(
 ) -> None:
     """Attach lazy 2-slot FixedSlotBlockStreamer that spins up on `.load()`, shares state across `.clone()`, and cleans up without cycles."""
     from orbit_x2v.dense.streaming import FixedSlotBlockStreamer, _find_block_container
+
+    _record_orbit_raw_methods(model_patcher)
 
     model_obj = getattr(model_patcher, "model", None)
     try:
@@ -1192,19 +1804,14 @@ def _attach_h3_block_streamer(
         owner_refs = state.setdefault("owner_refs", [])
         owner_refs[:] = [r for r in owner_refs if r() is not None and r() is not model_patcher]
         owner_refs.append(mp_ref)
+        state.setdefault("keep_gpu_blocks", int(keep_gpu_blocks))
         streamed_vram_bytes = int(state.get("streamed_vram_bytes", 0))
     else:
-        _, blk_container = _find_block_container(dm) if dm is not None else (None, [])
-        n_blocks = max(1, len(blk_container) if blk_container is not None else 0)
         if _full_model_size is not None and int(_full_model_size) > 0:
             orig_size = int(_full_model_size)
         else:
             orig_size = int(orig_model_size()) if callable(orig_model_size) else 0
-        streamed_vram_bytes = (
-            int(orig_size * min(1.0, (max(0, int(keep_gpu_blocks)) + 3.0) / n_blocks))
-            if orig_size > 0
-            else 0
-        )
+        streamed_vram_bytes = _compute_streamed_vram_bytes(dm, keep_gpu_blocks, orig_size)
         state = {
             "streamer": None,
             "dm_ref": dm_ref,
@@ -1215,6 +1822,7 @@ def _attach_h3_block_streamer(
             "loaded_owner_refs": [],
             "full_model_size": orig_size,
             "streamed_vram_bytes": streamed_vram_bytes,
+            "keep_gpu_blocks": int(keep_gpu_blocks),
             "exec_opts": dict(_exec_opts) if _exec_opts else None,
             "in_hook_sync": False,
             "patched_uuid": None,
@@ -1339,12 +1947,32 @@ def _attach_h3_block_streamer(
         cur_uuid = getattr(mp_cur, "patches_uuid", None) if mp_cur is not None else None
 
         if state["streamer"] is not None:
-            if cur_uuid != state.get("patched_uuid") and (bool(mp_patches) or state.get("patched_uuid") is not None):
+            dm_live = dm_ref() if dm_ref is not None else (
+                getattr(getattr(mp_cur, "model", None), "diffusion_model", None) if mp_cur is not None else None
+            )
+            native_remaining = list(mp_patches.keys()) if mp_patches else []
+            if dm_live is not None and (
+                mp_patches or getattr(dm_live, "_orbit_native_bypass_sig", None) is not None
+            ):
+                _, native_remaining, _ = _sync_native_comfy_patches_via_bypass(
+                    mp_cur, dm_live, streamer=state["streamer"]
+                )
+            weight_patches_differ = (
+                bool(native_remaining)
+                and cur_uuid != state.get("patched_uuid")
+            ) or (not native_remaining and state.get("patched_uuid") is not None)
+            if weight_patches_differ:
                 _release_streamer_state(state)
                 state["active_owner_ref"] = None
                 state["loaded_owner_refs"] = []
                 _unpatch_previous_cpu_patches(fallback_owner=mp_cur)
                 _reapply_object_patches(mp_cur)
+            else:
+                if dm_live is not None and (
+                    getattr(mp_cur, "_orbit_svdquant_loras", None) is not None
+                    or getattr(dm_live, "_orbit_applied_svdquant_loras", None) is not None
+                ):
+                    _sync_svdquant_loras_to_dm(mp_cur, dm_live, streamer=state["streamer"])
 
         if state["streamer"] is None:
             dev = device_to if device_to is not None else state.get("default_device")
@@ -1370,9 +1998,16 @@ def _attach_h3_block_streamer(
             if dm_cur is None and mp_cur is not None:
                 dm_cur = getattr(getattr(mp_cur, "model", None), "diffusion_model", None)
             use_gpu_patch = bool(dev is not None and getattr(dev, "type", None) == "cuda" and torch.cuda.is_available())
+            remaining_patch_keys = list(mp_patches.keys()) if mp_patches else []
+            if dm_cur is not None and (
+                mp_patches or getattr(dm_cur, "_orbit_native_bypass_sig", None) is not None
+            ):
+                _, remaining_patch_keys, _ = _sync_native_comfy_patches_via_bypass(
+                    mp_cur, dm_cur, streamer=None
+                )
             did_apply_patches = False
             needs_patch = bool(
-                mp_patches
+                remaining_patch_keys
                 and dm_cur is not None
                 and not (cur_uuid is not None and state.get("patched_uuid") == cur_uuid)
             )
@@ -1390,7 +2025,7 @@ def _attach_h3_block_streamer(
                     if callable(patch_key_fn):
                         if hasattr(mp_cur, "offload_device"):
                             mp_cur.offload_device = cpu_dev
-                        for patch_key in list(mp_patches.keys()):
+                        for patch_key in remaining_patch_keys:
                             if use_gpu_patch:
                                 patched_on_gpu = False
                                 try:
@@ -1436,11 +2071,21 @@ def _attach_h3_block_streamer(
                             _call_unwrapped(orig_load_fn, load_is_method, mp_cur, cpu_dev)
                     did_apply_patches = True
                 if dm_cur is not None:
+                    if getattr(mp_cur, "object_patches", None):
+                        _reapply_object_patches(mp_cur)
+                    if getattr(mp_cur, "_orbit_svdquant_loras", None) is not None or getattr(dm_cur, "_orbit_applied_svdquant_loras", None) is not None:
+                        _sync_svdquant_loras_to_dm(mp_cur, dm_cur, streamer=None)
                     existing = getattr(dm_cur, "_orbit_block_streamer", None)
                     state["streamer"] = (
                         existing
                         if existing is not None
-                        else FixedSlotBlockStreamer(dm_cur, keep_gpu_blocks=int(keep_gpu_blocks), device=dev)
+                        else _init_streamer_with_cuda_checkpoint(
+                            dm_cur,
+                            int(state.get("keep_gpu_blocks", keep_gpu_blocks)),
+                            dev,
+                            state=state,
+                            mp_cur=mp_cur,
+                        )
                     )
                 if did_apply_patches:
                     state["patched_uuid"] = cur_uuid
@@ -1478,7 +2123,7 @@ def _attach_h3_block_streamer(
                 m_cur.device = dev_eff
             if cur_uuid is not None:
                 m_cur.current_weight_patches_uuid = cur_uuid
-            m_cur.model_loaded_weight_memory = streamed_vram_bytes
+            m_cur.model_loaded_weight_memory = int(state.get("streamed_vram_bytes", 0))
             m_cur.model_offload_buffer_memory = 0
             if mp_cur is not None:
                 lowvram_mem = kwargs.get("lowvram_model_memory", args[0] if len(args) > 0 else 0)
@@ -1521,6 +2166,9 @@ def _attach_h3_block_streamer(
                 had_failed_offload = had_failed_offload or (not released_cleanly)
                 state["active_owner_ref"] = None
                 _unpatch_owner_hooks(mp_cur)
+                dm_rel = _resolve_dm_cur(mp_cur)
+                if dm_rel is not None and getattr(dm_rel, "_orbit_native_bypass_sig", None) is not None:
+                    _clear_native_comfy_bypass_adapters(mp_cur, dm_rel)
                 patched_owner = state["patched_owner_ref"]() if state.get("patched_owner_ref") is not None else None
                 if (patched_owner is not None and patched_owner is not mp_cur) or (
                     patched_owner is None and state.get("patched_uuid") is not None
@@ -1566,6 +2214,10 @@ def _attach_h3_block_streamer(
         mp_cur = mp_ref()
         cloned = _call_unwrapped(orig_clone_fn, clone_is_method, mp_cur, *args, **kwargs)
         if cloned is not None:
+            if mp_cur is not None and hasattr(mp_cur, "_orbit_svdquant_loras"):
+                cloned._orbit_svdquant_loras = tuple(getattr(mp_cur, "_orbit_svdquant_loras", ()))
+            if mp_cur is not None and isinstance(getattr(mp_cur, "_orbit_auto_budget", None), dict):
+                cloned._orbit_auto_budget = dict(mp_cur._orbit_auto_budget)
             cur_dm = dm_ref() if dm_ref is not None else (getattr(getattr(mp_cur, "model", None), "diffusion_model", None) if mp_cur is not None else None)
             cloned_dm = getattr(getattr(cloned, "model", None), "diffusion_model", None)
             same_dm = cloned_dm is not None and cloned_dm is cur_dm
@@ -1584,7 +2236,7 @@ def _attach_h3_block_streamer(
             _attach_h3_block_streamer(
                 cloned,
                 cloned_dm,
-                keep_gpu_blocks=keep_gpu_blocks,
+                keep_gpu_blocks=int(state.get("keep_gpu_blocks", keep_gpu_blocks)),
                 _shared_state=(state if same_dm else existing_dm_state),
                 _full_model_size=(full_sz if full_sz > 0 else None),
                 _exec_opts=state.get("exec_opts"),
@@ -1705,7 +2357,7 @@ def _attach_h3_block_streamer(
     if hasattr(model_patcher, "offload_device"):
         model_patcher.offload_device = torch.device("cpu")
     model_patcher.load = _streamed_load
-    model_patcher.model_size = lambda: streamed_vram_bytes
+    model_patcher.model_size = lambda: int(state.get("streamed_vram_bytes", 0))
     if hasattr(model_patcher, "is_dynamic"):
         model_patcher.is_dynamic = lambda: False
     if hasattr(model_patcher, "partially_unload"):
@@ -1720,6 +2372,392 @@ def _attach_h3_block_streamer(
     weakref.finalize(model_patcher, _release_if_last_owner, state)
 
 
+def _detect_comfy_aimdo_active() -> bool:
+    """Return True when ComfyUI `comfy_aimdo` dynamic VRAM management is active in this process."""
+    try:
+        aimdo_ctrl = sys.modules.get("comfy_aimdo.control")
+        if aimdo_ctrl is not None and getattr(aimdo_ctrl, "lib", None) is not None:
+            return True
+    except Exception:
+        pass
+    try:
+        mm = sys.modules.get("comfy.model_management")
+        if mm is not None and bool(getattr(mm, "dynamic_vram", False) or getattr(mm, "AIMDO_ENABLED", False)):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _model_has_quantized_or_svdquant_layers(dm: Any) -> bool:
+    """Detect non-FP8 quantized / SVDQuant / W4A8 / NVFP4 layers requiring OrbitX2V streaming/bypass."""
+    if dm is None:
+        return False
+    try:
+        from orbit_x2v.dense.loader import SVDQuantBypassLinear
+
+        for mod in dm.modules():
+            if isinstance(mod, SVDQuantBypassLinear):
+                return True
+            w = getattr(mod, "weight", None)
+            if getattr(w, "quant_state", None) is not None:
+                return True
+            if getattr(w, "_qdata", None) is not None:
+                layout_cls = getattr(w, "_layout_cls", None) or getattr(w, "layout_type", None)
+                layout_name = str(getattr(layout_cls, "__name__", layout_cls) or "").upper()
+                # Standard scaled FP8 (TensorCoreFP8*) is handled natively by comfy_aimdo.
+                is_std_fp8 = "FP8" in layout_name and not any(
+                    tok in layout_name for tok in ("NVFP4", "W4A8", "W3A8", "INT8", "INT4", "CONVROT", "SVDQ")
+                )
+                if not is_std_fp8:
+                    return True
+    except Exception:
+        return False
+    return False
+
+
+def _effective_host_available_gib() -> float:
+    try:
+        import psutil  # type: ignore
+
+        avail = float(psutil.virtual_memory().available) / (1024.0**3)
+    except Exception:
+        avail = 0.0
+    try:
+        from orbit_x2v.hardware import read_cgroup_available_mb
+
+        cg_mb = read_cgroup_available_mb()
+        if cg_mb is not None:
+            avail = min(avail, float(cg_mb) / 1024.0) if avail > 0 else float(cg_mb) / 1024.0
+    except Exception:
+        pass
+    return avail
+
+
+def _load_dit_model_common(
+    unet_name: str,
+    weight_dtype: str = "default",
+    parallel_workers: int = 8,
+    mlp_chunk_size: int = 0,
+    runtime_paradigm: str = "auto",
+    keep_gpu_blocks: int = -1,
+    sage_fp8_attention: bool = False,
+    step_cache_thresh: float = 0.0,
+    *,
+    expect_h3: bool = True,
+    caller_name: str = "OrbitX2VLoadH3UNET",
+) -> tuple[Any, dict[str, Any]]:
+    import folder_paths  # type: ignore
+
+    try:
+        from orbit_x2v.backends.runtime import get_device_runtime
+        from orbit_x2v.dense.block_protocol import find_block_containers
+        from orbit_x2v.dense.loader import load_pruned_diffusion_model
+        from orbit_x2v.dense.runner import resolve_keep_gpu_blocks
+        from orbit_x2v.dense.streaming import install_sequence_chunked_mlp
+        from orbit_x2v.plugins.model_registry import detect_model_family, inspect_safetensors_signature
+        from orbit_x2v.uma import install_uma_mem_info_patch, resolve_runtime_policy
+    except ImportError as exc:
+        raise RuntimeError(
+            "Missing 'orbit-x2v>=0.5.0' dense loader runtime / 缺少 orbit-x2v>=0.5.0 引擎包。\n"
+            "请在当前 ComfyUI Python 环境中执行：\n"
+            "  pip install -r custom_nodes/ComfyUI-OrbitX2V/requirements.txt\n"
+            f"原始错误 / Underlying error: {exc}"
+        ) from exc
+
+    model_options: dict[str, Any] = {}
+    if weight_dtype == "fp8_e4m3fn":
+        model_options["dtype"] = torch.float8_e4m3fn
+    elif weight_dtype == "fp8_e4m3fn_fast":
+        model_options["dtype"] = torch.float8_e4m3fn
+        model_options["fp8_optimizations"] = True
+    elif weight_dtype == "fp8_e5m2":
+        model_options["dtype"] = torch.float8_e5m2
+
+    rt = get_device_runtime("auto")
+    dev_idx = rt.current_device() if rt.is_available() else 0
+    override = None if runtime_paradigm == "auto" else runtime_paradigm
+    policy = resolve_runtime_policy(dev_idx, override_paradigm=override)
+    if policy.is_unified_memory:
+        install_uma_mem_info_patch(dev_idx, headroom_gib=policy.memory_pool_headroom_gib)
+
+    unet_path = folder_paths.get_full_path_or_raise("diffusion_models", unet_name)
+    detected_family = "unknown"
+    detected_confidence = 0.0
+    try:
+        if str(unet_path).endswith(".safetensors") and os.path.isfile(unet_path):
+            sig = inspect_safetensors_signature(unet_path)
+            fam, fam_conf = detect_model_family(sig)
+            detected_family = fam.family_id
+            detected_confidence = float(fam_conf)
+            if expect_h3 and not detected_family.startswith("minimax_h3"):
+                logging.warning(
+                    "%s detected non-H3 family '%s' for %s; proceeding generically.",
+                    caller_name,
+                    detected_family,
+                    unet_name,
+                )
+    except Exception:
+        pass
+
+    if policy.offload:
+        # Always stage offload-policy models on CPU during construction to avoid HIGH_VRAM CUDA OOM before eviction
+        model_options["offload_device"] = torch.device("cpu")
+
+    from orbit_x2v.dense.streaming import find_block_containers, install_sequence_chunked_mlp, measure_model_block_bytes
+
+    model_patcher = load_pruned_diffusion_model(
+        unet_path,
+        model_options=model_options,
+        parallel_workers=int(parallel_workers),
+    )
+    if int(mlp_chunk_size) > 0 and policy.paradigm != "uma_resident":
+        install_sequence_chunked_mlp(model_patcher, chunk_size=int(mlp_chunk_size))
+
+    dm = getattr(getattr(model_patcher, "model", None), "diffusion_model", None)
+    _, dm_blocks = find_block_containers(dm) if dm is not None else ((), [])
+    n_blocks = len(dm_blocks)
+    req_keep = "auto" if int(keep_gpu_blocks) < 0 else int(keep_gpu_blocks)
+    load_dev = getattr(model_patcher, "load_device", None)
+    vram_gb = 16.0
+    total_vram_gb = 16.0
+    if rt.is_available() and rt.backend_name in ("cuda", "rocm"):
+        try:
+            target_dev = rt.normalize_device(load_dev if load_dev is not None else dev_idx)
+            free_b, total_b = rt.mem_get_info(target_dev)
+            evictable_b = 0
+            try:
+                import comfy.model_management as mm  # type: ignore
+
+                for lm in getattr(mm, "current_loaded_models", ()):
+                    lm_dev = getattr(lm, "device", None) or getattr(getattr(lm, "model", None), "load_device", None)
+                    if lm_dev == target_dev:
+                        loaded_fn = getattr(lm, "model_loaded_memory", None)
+                        if callable(loaded_fn):
+                            evictable_b += int(loaded_fn())
+                        else:
+                            evictable_b += int(getattr(lm, "model_memory", lambda: 0)())
+            except Exception:
+                evictable_b = 0
+            total_vram_gb = float(total_b) / (1024.0**3)
+            vram_gb = min(float(total_b), float(free_b + evictable_b) + 0.5 * (1024.0**3)) / (1024.0**3)
+        except Exception:
+            if torch.cuda.is_available():
+                vram_gb = torch.cuda.get_device_properties(dev_idx).total_memory / (1024.0**3)
+                total_vram_gb = float(vram_gb)
+            else:
+                vram_gb = 16.0
+                total_vram_gb = 16.0
+    unet_size_gib: float | None = None
+    try:
+        if os.path.isfile(unet_path):
+            unet_size_gib = os.path.getsize(unet_path) / (1024.0**3)
+    except OSError:
+        unet_size_gib = None
+    if unet_size_gib is None and hasattr(model_patcher, "model_size"):
+        try:
+            sz_b = int(model_patcher.model_size())
+            if sz_b > 0:
+                unet_size_gib = sz_b / (1024.0**3)
+        except Exception:
+            pass
+    fixed_bytes, block_bytes = measure_model_block_bytes(dm) if dm is not None else (0, [])
+    resolved_keep = resolve_keep_gpu_blocks(
+        vram_gb,
+        n_blocks,
+        req_keep,
+        runtime_paradigm=policy.paradigm,
+        unet_size_gib=unet_size_gib,
+        chunked_mlp=(int(mlp_chunk_size) > 0),
+        block_bytes=(block_bytes if sum(block_bytes) > 0 else None),
+        fixed_bytes=fixed_bytes,
+    )
+    will_apply_sage = bool(sage_fp8_attention) and (expect_h3 or detected_family.startswith("minimax_h3"))
+    exec_opts = {
+        "mlp_chunk_size": int(mlp_chunk_size),
+        "paradigm": policy.paradigm,
+        "sage_fp8_attention": will_apply_sage,
+        "step_cache_thresh": float(step_cache_thresh),
+    }
+    is_quantized_dm = _model_has_quantized_or_svdquant_layers(dm)
+    host_avail_gib = _effective_host_available_gib()
+    defer_aimdo = (
+        str(runtime_paradigm).strip().lower() == "auto"
+        and int(keep_gpu_blocks) < 0
+        and policy.offload
+        and _detect_comfy_aimdo_active()
+        and not is_quantized_dm
+        and float(vram_gb) >= 11.5
+        and (host_avail_gib <= 0.0 or host_avail_gib >= 20.0)
+    )
+    will_stream = bool(dm is not None and n_blocks > 0 and policy.offload and resolved_keep < n_blocks and not defer_aimdo)
+    if defer_aimdo:
+        auto_decision_reason = "deferred_to_comfy_aimdo_standard_dense"
+    elif will_stream:
+        auto_decision_reason = "orbit_x2v_2slot_streamer"
+    elif policy.paradigm == "uma_resident":
+        auto_decision_reason = "uma_resident"
+    else:
+        auto_decision_reason = "resident_or_explicit_keep"
+
+    if will_stream:
+        _attach_h3_block_streamer(
+            model_patcher,
+            dm,
+            keep_gpu_blocks=resolved_keep,
+            _exec_opts=exec_opts,
+        )
+        logging.info(
+            f"{caller_name} enabled 2-slot FixedSlotBlockStreamer (keep_gpu_blocks={resolved_keep}/{n_blocks})"
+        )
+    else:
+        _wrap_h3_nonstreamed_clone(model_patcher, exec_opts)
+        if defer_aimdo:
+            logging.info(
+                "%s auto mode deferred unquantized dense block management to active comfy_aimdo dynamic VRAM.",
+                caller_name,
+            )
+
+    model_patcher._orbit_auto_budget = {
+        "auto_keep": bool(req_keep == "auto"),
+        "vram_gb": float(vram_gb),
+        "total_vram_gb": float(total_vram_gb),
+        "unet_size_gib": unet_size_gib,
+        "mlp_chunk_size": int(mlp_chunk_size),
+        "paradigm": policy.paradigm,
+        "offload": bool(policy.offload),
+        "keep_gpu_blocks": int(resolved_keep),
+        "exec_opts": dict(exec_opts),
+    }
+
+    sage_applied = False
+    if bool(sage_fp8_attention):
+        if will_apply_sage:
+            from orbit_x2v.dense.fast_attention import install_dense_sage_fp8
+
+            install_dense_sage_fp8(model_patcher)
+            sage_applied = True
+        else:
+            logging.info(
+                "%s skipped MiniMax-H3 SageFP8 attention install for generic family '%s'.",
+                caller_name,
+                detected_family,
+            )
+
+    step_cache_mode = "disabled"
+    if float(step_cache_thresh) > 0.0:
+        from orbit_x2v.dense.step_cache import install_dense_step_cache
+
+        sc_handle = install_dense_step_cache(model_patcher, thresh=float(step_cache_thresh))
+        model_patcher._orbit_step_cache = sc_handle
+        step_cache_mode = "hook" if callable(getattr(dm, "_run_blocks", None)) else "adapter_helper"
+
+    compat_hints = _build_dit_compatibility_hints(
+        family_id=detected_family,
+        unet_name=unet_name,
+        vram_gib=float(vram_gb),
+    )
+    for hint_msg in compat_hints:
+        logging.info("%s compatibility hint: %s", caller_name, hint_msg)
+
+    info = {
+        "unet_name": unet_name,
+        "weight_dtype": weight_dtype,
+        "family_id": detected_family,
+        "family_confidence": round(detected_confidence, 4),
+        "paradigm": policy.paradigm,
+        "num_blocks": n_blocks,
+        "keep_gpu_blocks": resolved_keep,
+        "will_stream": will_stream,
+        "auto_decision_reason": auto_decision_reason,
+        "mlp_chunk_size": int(mlp_chunk_size),
+        "sage_fp8_applied": sage_applied,
+        "step_cache_thresh": float(step_cache_thresh),
+        "step_cache_mode": step_cache_mode,
+        "compatibility_hints": compat_hints,
+    }
+    return model_patcher, info
+
+
+def _build_dit_compatibility_hints(
+    family_id: str,
+    unet_name: str,
+    vram_gib: float,
+) -> list[str]:
+    """Return practical ComfyUI workflow compatibility hints for the detected DiT family & VRAM."""
+    fam = str(family_id or "").strip().lower()
+    uname = str(unet_name or "").strip().lower()
+    vram = float(vram_gib or 0.0)
+    hints: list[str] = []
+
+    if fam == "wan22_dense" or "wan2.2" in uname or "wan22" in uname:
+        hints.append(
+            "Wan2.2 A14B outputs 16-channel latents: pair Stage-3 VAELoader with `wan_2.1_vae.safetensors` "
+            "(do NOT use 48-channel `wan2.2_vae.safetensors`, which is only for Wan2.2 5B). "
+            "/ Wan2.2 14B 须搭配 16 通道 `wan_2.1_vae.safetensors` 解码（48 通道 `wan2.2_vae.safetensors` 仅用于 5B）。"
+        )
+        if 0.0 < vram <= 12.5:
+            hints.append(
+                "On <=12 GB GPUs / <=32 GB RAM hosts, run Wan2.2 A14B `high_noise` and `low_noise` experts in sequential stages "
+                "or unload between stages (`ComfyUI Free`). "
+                "/ 10–12 GB 显存或紧内存建议分步接力高/低噪双专家并及时释放缓存。"
+            )
+    elif fam == "hunyuan_video_dense" or "hunyuan" in uname:
+        if 0.0 < vram <= 12.5:
+            hints.append(
+                "On 10 GB GPUs, HunyuanVideo 1.5 Stage-1 encoders (~9.3 GiB) and untiled Stage-3 VAE (~9.4 GiB) run near the VRAM ceiling: "
+                "unload Stage-1 before sampling and enable `VAEDecodeTiled` for >33 frames. "
+                "/ 10 GB 显卡运行混元 1.5 时，请先释放编码器再采样；超过 33 帧建议改用 `VAEDecodeTiled`。"
+            )
+    elif fam == "ltx2_av_dit" or "ltx-2" in uname or "ltx2" in uname:
+        if 0.0 < vram < 24.0:
+            hints.append(
+                "LTX-2.5 22B full A+V E2E is verified on 48 GB GPUs; <=20 GB tiers require stage isolation "
+                "(20 GB E2E workflow remains on the Roadmap). "
+                "/ LTX-2.5 22B 已在 48 GB 验证完整出片；<=20 GB 需严格分阶段并仍在完善端到端支持。"
+            )
+    elif fam.startswith("minimax_h3") or "minimax" in uname or "minimini" in uname:
+        if 0.0 < vram <= 12.5:
+            hints.append(
+                "On 10 GB GPUs, MiniMini-H3 E2E uses Qwen3-VL-8B + ClipProj + pi-H3 4-Step DWD for T2V short clips (~0.9s); "
+                "use 16 GB+ GPUs with the 32B encoder for 5s (124f) or I2V/FL2V workflows. "
+                "/ 10 GB 档推荐配 Qwen3-VL-8B + ClipProj + pi-H3 4 步 DWD 跑文生短片；5 秒长片或图生/首尾帧建议 16 GB+。"
+            )
+    return hints
+
+
+def _dit_loader_input_types(default_example: str) -> dict[str, Any]:
+    try:
+        import folder_paths  # type: ignore
+
+        files = folder_paths.get_filename_list("diffusion_models") or [default_example]
+    except Exception:
+        files = [default_example]
+    return {
+        "required": {
+            "unet_name": (files,),
+            "weight_dtype": (["default", "fp8_e4m3fn", "fp8_e4m3fn_fast", "fp8_e5m2"],),
+        },
+        "optional": {
+            "parallel_workers": ("INT", {"default": 8, "min": 1, "max": 16, "step": 1}),
+            "mlp_chunk_size": ("INT", {"default": 0, "min": 0, "max": 65536, "step": 1024}),
+            "runtime_paradigm": (["auto", "discrete_offload", "uma_resident", "uma_staged_resident"], {"default": "auto"}),
+            "keep_gpu_blocks": (
+                "INT",
+                {
+                    "default": -1,
+                    "min": -1,
+                    "max": 64,
+                    "step": 1,
+                    "tooltip": "-1 = auto by VRAM budget; 0..N (up to 64, e.g. 0..50 for 50-block H3) keeps N blocks on GPU and streams remaining blocks via 2-slot FixedSlotBlockStreamer.",
+                },
+            ),
+            "sage_fp8_attention": ("BOOLEAN", {"default": False}),
+            "step_cache_thresh": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 0.30, "step": 0.01}),
+        },
+    }
+
+
 class OrbitX2VLoadH3UNET:
     """Load heterogeneous pruned/mixed-precision SVDQuant MiniMini-H3 / MiniMax-H3 UNET."""
 
@@ -1730,37 +2768,7 @@ class OrbitX2VLoadH3UNET:
 
     @classmethod
     def INPUT_TYPES(cls) -> dict[str, Any]:
-        try:
-            import folder_paths  # type: ignore
-
-            files = folder_paths.get_filename_list("diffusion_models") or [
-                "minimini-h3-fl2va-svdq-v1.0.safetensors"
-            ]
-        except Exception:
-            files = ["minimini-h3-fl2va-svdq-v1.0.safetensors"]
-        return {
-            "required": {
-                "unet_name": (files,),
-                "weight_dtype": (["default", "fp8_e4m3fn", "fp8_e4m3fn_fast", "fp8_e5m2"],),
-            },
-            "optional": {
-                "parallel_workers": ("INT", {"default": 8, "min": 1, "max": 16, "step": 1}),
-                "mlp_chunk_size": ("INT", {"default": 0, "min": 0, "max": 65536, "step": 1024}),
-                "runtime_paradigm": (["auto", "discrete_offload", "uma_resident", "uma_staged_resident"], {"default": "auto"}),
-                "keep_gpu_blocks": (
-                    "INT",
-                    {
-                        "default": -1,
-                        "min": -1,
-                        "max": 64,
-                        "step": 1,
-                        "tooltip": "-1 = auto by VRAM budget; 0..N (up to 64, e.g. 0..50 for 50-block H3) keeps N blocks on GPU and streams remaining blocks via 2-slot FixedSlotBlockStreamer.",
-                    },
-                ),
-                "sage_fp8_attention": ("BOOLEAN", {"default": False}),
-                "step_cache_thresh": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 0.30, "step": 0.01}),
-            },
-        }
+        return _dit_loader_input_types("minimini-h3-fl2va-svdq-v1.0.safetensors")
 
     def load_unet(
         self,
@@ -1773,154 +2781,1285 @@ class OrbitX2VLoadH3UNET:
         sage_fp8_attention: bool = False,
         step_cache_thresh: float = 0.0,
     ):
+        model_patcher, _ = _load_dit_model_common(
+            unet_name=unet_name,
+            weight_dtype=weight_dtype,
+            parallel_workers=parallel_workers,
+            mlp_chunk_size=mlp_chunk_size,
+            runtime_paradigm=runtime_paradigm,
+            keep_gpu_blocks=keep_gpu_blocks,
+            sage_fp8_attention=sage_fp8_attention,
+            step_cache_thresh=step_cache_thresh,
+            expect_h3=True,
+            caller_name="OrbitX2VLoadH3UNET",
+        )
+        return (model_patcher,)
+
+
+class OrbitX2VLoadDiT:
+    """Universal family-aware DiT loader for MiniMax-H3, Wan2.2, HunyuanVideo, and LTX-2."""
+
+    CATEGORY = "OrbitX2V"
+    RETURN_TYPES = ("MODEL", "STRING")
+    RETURN_NAMES = ("model", "model_info_json")
+    FUNCTION = "load_dit"
+
+    @classmethod
+    def INPUT_TYPES(cls) -> dict[str, Any]:
+        return _dit_loader_input_types("minimini-h3-fl2va-svdq-v1.0.safetensors")
+
+    def load_dit(
+        self,
+        unet_name: str,
+        weight_dtype: str = "default",
+        parallel_workers: int = 8,
+        mlp_chunk_size: int = 0,
+        runtime_paradigm: str = "auto",
+        keep_gpu_blocks: int = -1,
+        sage_fp8_attention: bool = False,
+        step_cache_thresh: float = 0.0,
+    ):
+        model_patcher, info = _load_dit_model_common(
+            unet_name=unet_name,
+            weight_dtype=weight_dtype,
+            parallel_workers=parallel_workers,
+            mlp_chunk_size=mlp_chunk_size,
+            runtime_paradigm=runtime_paradigm,
+            keep_gpu_blocks=keep_gpu_blocks,
+            sage_fp8_attention=sage_fp8_attention,
+            step_cache_thresh=step_cache_thresh,
+            expect_h3=False,
+            caller_name="OrbitX2VLoadDiT",
+        )
+        return (model_patcher, json.dumps(info, indent=2, ensure_ascii=False))
+
+
+def _lora_input_files() -> list[str]:
+    try:
+        import folder_paths  # type: ignore
+
+        return folder_paths.get_filename_list("loras") or ["minimax_h3_turbo_lora.safetensors"]
+    except Exception:
+        return ["minimax_h3_turbo_lora.safetensors"]
+
+
+def _is_clip_only_lora_key(key: str) -> bool:
+    return key.startswith(("lora_te", "text_encoders.", "cond_stage_model.", "clip_l.", "clip_g.", "t5xxl."))
+
+
+def _apply_orbit_runtime_lora_to_model(
+    model: Any,
+    lora_path: str,
+    lora_sd: dict[str, torch.Tensor],
+    *,
+    strength_model: float,
+    clear_existing: bool,
+) -> tuple[Any, Any | None, int, tuple[tuple[str, float], ...], bool]:
+    mp_out = model.clone() if hasattr(model, "clone") else model
+    prev_stack = () if bool(clear_existing) else tuple(getattr(model, "_orbit_svdquant_loras", ()) or ())
+    new_stack = prev_stack if float(strength_model) == 0.0 else (prev_stack + ((lora_path, float(strength_model)),))
+    mp_out._orbit_svdquant_loras = new_stack
+    if hasattr(mp_out, "patches_uuid"):
+        mp_out.patches_uuid = uuid.uuid4()
+
+    dm = getattr(getattr(mp_out, "model", None), "diffusion_model", None)
+    if dm is None and hasattr(mp_out, "diffusion_model"):
+        dm = mp_out.diffusion_model
+
+    state = _get_canonical_dm_state(dm)
+    streamer = state.get("streamer") if isinstance(state, dict) else getattr(dm, "_orbit_block_streamer", None)
+    cleared, report = _sync_svdquant_loras_to_dm(
+        mp_out,
+        dm,
+        streamer=streamer,
+        preloaded_loras={lora_path: lora_sd},
+        force=False,
+    )
+    return mp_out, report, cleared, new_stack, bool(streamer is not None)
+
+
+def _format_lora_report_payload(
+    *,
+    report: Any | None,
+    lora_name: str,
+    strength_model: float,
+    cleared: int,
+    active_lora_count: int,
+    refreshed_streamer: bool,
+    extra: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    if report is not None:
+        rep_dict = asdict(report)
+        consumed_keys = rep_dict.pop("consumed_sd_keys", [])
+        rep_dict["consumed_sd_key_count"] = len(consumed_keys)
+    else:
+        rep_dict = {
+            "matched_keys": 0,
+            "svdquant_wrapped_hits": 0,
+            "standard_module_hits": 0,
+            "total_lora_modules": active_lora_count,
+            "unmatched_keys": [],
+            "wrapped_modules_newly_adapted": 0,
+            "adapter_formats": {},
+            "dora_keys": [],
+            "consumed_sd_key_count": 0,
+        }
+    payload = {
+        **rep_dict,
+        "lora_name": lora_name,
+        "strength_model": float(strength_model),
+        "cleared_adapters": cleared,
+        "active_lora_count": active_lora_count,
+        "refreshed_streamer": bool(refreshed_streamer),
+    }
+    if extra:
+        payload.update(extra)
+    return payload
+
+
+class OrbitX2VApplySVDQuantLoRA:
+    """Attach runtime LoRA/LoCon/LoHa/LoKr/DoRA adapters without eager W4A8/NVFP4/INT8 requantization on CPU."""
+
+    CATEGORY = "OrbitX2V"
+    RETURN_TYPES = ("MODEL", "STRING")
+    RETURN_NAMES = ("model", "lora_report_json")
+    FUNCTION = "apply_lora"
+
+    @classmethod
+    def INPUT_TYPES(cls) -> dict[str, Any]:
+        return {
+            "required": {
+                "model": ("MODEL",),
+                "lora_name": (_lora_input_files(),),
+                "strength_model": ("FLOAT", {"default": 1.0, "min": -10.0, "max": 10.0, "step": 0.05}),
+            },
+            "optional": {
+                "clear_existing": ("BOOLEAN", {"default": False}),
+            },
+        }
+
+    def apply_lora(
+        self,
+        model: Any,
+        lora_name: str,
+        strength_model: float = 1.0,
+        clear_existing: bool = False,
+    ):
         import folder_paths  # type: ignore
 
         try:
-            from orbit_x2v.backends.runtime import get_device_runtime
-            from orbit_x2v.dense.loader import load_pruned_diffusion_model
-            from orbit_x2v.dense.runner import resolve_keep_gpu_blocks
-            from orbit_x2v.dense.streaming import _find_block_container, install_sequence_chunked_mlp
-            from orbit_x2v.plugins.model_registry import detect_model_family, inspect_safetensors_signature
-            from orbit_x2v.uma import install_uma_mem_info_patch, resolve_runtime_policy
+            from orbit_x2v.dense.loader import SVDQuantLoRAReport, apply_lora_to_svdquant_model  # noqa: F401
         except ImportError as exc:
             raise RuntimeError(
-                "Missing 'orbit-x2v>=0.4.3' dense loader runtime / 缺少 orbit-x2v>=0.4.3 引擎包。\n"
-                "请在当前 ComfyUI Python 环境中执行：\n"
-                "  pip install -r custom_nodes/ComfyUI-OrbitX2V/requirements.txt\n"
-                f"原始错误 / Underlying error: {exc}"
+                "Missing 'orbit-x2v>=0.5.0' dense LoRA runtime / 缺少 orbit-x2v>=0.5.0 LoRA 运行时。"
             ) from exc
 
-        model_options: dict[str, Any] = {}
-        if weight_dtype == "fp8_e4m3fn":
-            model_options["dtype"] = torch.float8_e4m3fn
-        elif weight_dtype == "fp8_e4m3fn_fast":
-            model_options["dtype"] = torch.float8_e4m3fn
-            model_options["fp8_optimizations"] = True
-        elif weight_dtype == "fp8_e5m2":
-            model_options["dtype"] = torch.float8_e5m2
+        lora_path = folder_paths.get_full_path_or_raise("loras", lora_name)
+        lora_sd = _load_lora_state_dict(lora_path)
+        mp_out, report, cleared, new_stack, refreshed_streamer = _apply_orbit_runtime_lora_to_model(
+            model,
+            lora_path,
+            lora_sd,
+            strength_model=float(strength_model),
+            clear_existing=bool(clear_existing),
+        )
+        payload = _format_lora_report_payload(
+            report=report,
+            lora_name=lora_name,
+            strength_model=float(strength_model),
+            cleared=cleared,
+            active_lora_count=len(new_stack),
+            refreshed_streamer=refreshed_streamer,
+        )
+        return (mp_out, json.dumps(payload, indent=2, ensure_ascii=False))
 
-        rt = get_device_runtime("auto")
-        dev_idx = rt.current_device() if rt.is_available() else 0
-        override = None if runtime_paradigm == "auto" else runtime_paradigm
-        policy = resolve_runtime_policy(dev_idx, override_paradigm=override)
-        if policy.is_unified_memory:
-            install_uma_mem_info_patch(dev_idx, headroom_gib=policy.memory_pool_headroom_gib)
 
-        unet_path = folder_paths.get_full_path_or_raise("diffusion_models", unet_name)
+class OrbitX2VLoRALoader:
+    """Universal LoRA/LoCon/LoHa/LoKr/DoRA loader for quantized/streamed DiTs, optional CLIP, and ComfyUI fallback."""
+
+    CATEGORY = "OrbitX2V"
+    RETURN_TYPES = ("MODEL", "CLIP", "STRING")
+    RETURN_NAMES = ("model", "clip", "lora_report_json")
+    FUNCTION = "load_lora"
+
+    @classmethod
+    def INPUT_TYPES(cls) -> dict[str, Any]:
+        return {
+            "required": {
+                "model": ("MODEL",),
+                "lora_name": (_lora_input_files(),),
+                "strength_model": ("FLOAT", {"default": 1.0, "min": -10.0, "max": 10.0, "step": 0.05}),
+            },
+            "optional": {
+                "clip": ("CLIP",),
+                "strength_clip": ("FLOAT", {"default": 1.0, "min": -10.0, "max": 10.0, "step": 0.05}),
+                "mode": (
+                    ["hybrid_bypass_and_comfy", "auto_runtime_bypass", "comfy_native_patch"],
+                    {"default": "hybrid_bypass_and_comfy"},
+                ),
+                "clear_existing": ("BOOLEAN", {"default": False}),
+            },
+        }
+
+    def load_lora(
+        self,
+        model: Any,
+        lora_name: str,
+        strength_model: float = 1.0,
+        clip: Any = None,
+        strength_clip: float = 1.0,
+        mode: str = "hybrid_bypass_and_comfy",
+        clear_existing: bool = False,
+    ):
+        import folder_paths  # type: ignore
+
         try:
-            if str(unet_path).endswith(".safetensors") and os.path.isfile(unet_path):
-                sig = inspect_safetensors_signature(unet_path)
-                fam, _ = detect_model_family(sig)
-                if not fam.family_id.startswith("minimax_h3"):
-                    logging.warning(
-                        "OrbitX2VLoadH3UNET detected non-H3 family '%s' for %s; proceeding generically.",
-                        fam.family_id,
-                        unet_name,
+            from orbit_x2v.dense.loader import apply_lora_to_svdquant_model  # noqa: F401
+        except ImportError as exc:
+            raise RuntimeError(
+                "Missing 'orbit-x2v>=0.5.0' dense LoRA runtime / 缺少 orbit-x2v>=0.5.0 LoRA 运行时。"
+            ) from exc
+
+        lora_path = folder_paths.get_full_path_or_raise("loras", lora_name)
+        lora_sd = _load_lora_state_dict(lora_path)
+        clip_out = clip
+        s_model = float(strength_model)
+        s_clip = float(strength_clip)
+
+        if mode == "comfy_native_patch":
+            try:
+                import comfy.sd  # type: ignore
+            except ImportError as exc:
+                raise RuntimeError("ComfyUI `comfy.sd` is required for `comfy_native_patch` mode.") from exc
+            mp_in = model.clone() if hasattr(model, "clone") else model
+            cleared = 0
+            if clear_existing:
+                mp_in._orbit_svdquant_loras = ()
+                dm = getattr(getattr(mp_in, "model", None), "diffusion_model", None)
+                state = _get_canonical_dm_state(dm)
+                streamer = state.get("streamer") if isinstance(state, dict) else getattr(dm, "_orbit_block_streamer", None)
+                cleared, _ = _sync_svdquant_loras_to_dm(mp_in, dm, streamer=streamer)
+            preserved_stack = () if clear_existing else tuple(getattr(model, "_orbit_svdquant_loras", ()) or ())
+            mp_out, clip_patched = comfy.sd.load_lora_for_models(
+                mp_in,
+                clip,
+                lora_sd,
+                s_model,
+                s_clip if clip is not None else 0.0,
+            )
+            if mp_out is not None and preserved_stack:
+                mp_out._orbit_svdquant_loras = preserved_stack
+            if clip is not None and clip_patched is not None:
+                clip_out = clip_patched
+            payload = _format_lora_report_payload(
+                report=None,
+                lora_name=lora_name,
+                strength_model=s_model,
+                cleared=cleared,
+                active_lora_count=len(preserved_stack),
+                refreshed_streamer=False,
+                extra={
+                    "mode": mode,
+                    "strength_clip": s_clip if clip is not None else 0.0,
+                    "clip_patched": bool(clip is not None and s_clip != 0.0),
+                    "comfy_fallback_key_count": len(lora_sd) if s_model != 0.0 else 0,
+                },
+            )
+            return (mp_out, clip_out, json.dumps(payload, indent=2, ensure_ascii=False))
+
+        mp_out, report, cleared, new_stack, refreshed_streamer = _apply_orbit_runtime_lora_to_model(
+            model,
+            lora_path,
+            lora_sd,
+            strength_model=s_model,
+            clear_existing=bool(clear_existing),
+        )
+
+        comfy_fallback_key_count = 0
+        comfy_fallback_skipped = False
+        if mode == "hybrid_bypass_and_comfy" and s_model != 0.0:
+            consumed = set(getattr(report, "consumed_sd_keys", ()) or ())
+            remaining_unet_sd = {
+                k: v for k, v in lora_sd.items() if k not in consumed and not _is_clip_only_lora_key(str(k))
+            }
+            if remaining_unet_sd:
+                try:
+                    import comfy.sd  # type: ignore
+
+                    mp_hybrid, _ = comfy.sd.load_lora_for_models(
+                        mp_out,
+                        None,
+                        remaining_unet_sd,
+                        s_model,
+                        0.0,
                     )
+                    if mp_hybrid is not None:
+                        mp_hybrid._orbit_svdquant_loras = new_stack
+                        mp_out = mp_hybrid
+                    comfy_fallback_key_count = len(remaining_unet_sd)
+                except ImportError:
+                    comfy_fallback_skipped = True
+                    logging.warning(
+                        "OrbitX2VLoRALoader hybrid fallback skipped %d unmatched non-runtime keys (comfy.sd unavailable).",
+                        len(remaining_unet_sd),
+                    )
+
+        clip_patched_flag = False
+        if clip is not None and s_clip != 0.0:
+            try:
+                import comfy.sd  # type: ignore
+            except ImportError as exc:
+                raise RuntimeError("ComfyUI `comfy.sd` is required to patch connected `CLIP` LoRA weights.") from exc
+            _, clip_patched = comfy.sd.load_lora_for_models(None, clip, lora_sd, 0.0, s_clip)
+            if clip_patched is not None:
+                clip_out = clip_patched
+            clip_patched_flag = True
+
+        payload = _format_lora_report_payload(
+            report=report,
+            lora_name=lora_name,
+            strength_model=s_model,
+            cleared=cleared,
+            active_lora_count=len(new_stack),
+            refreshed_streamer=refreshed_streamer,
+            extra={
+                "mode": mode,
+                "strength_clip": s_clip if clip is not None else 0.0,
+                "clip_patched": clip_patched_flag,
+                "comfy_fallback_key_count": comfy_fallback_key_count,
+                "comfy_fallback_skipped": comfy_fallback_skipped,
+            },
+        )
+        return (mp_out, clip_out, json.dumps(payload, indent=2, ensure_ascii=False))
+
+
+def _resolve_cuda_device(device: Any = None) -> Any:
+    if not torch.cuda.is_available():
+        return None
+    if device is None:
+        return torch.device("cuda", torch.cuda.current_device())
+    if isinstance(device, int):
+        norm = torch.device("cuda", device)
+    elif isinstance(device, torch.device):
+        norm = device
+    else:
+        try:
+            norm = torch.device(device)
+        except (RuntimeError, TypeError, ValueError):
+            return None
+    return norm if norm.type == "cuda" else None
+
+
+def _get_qparam_convrot_groupsize(q_params: Any) -> int | None:
+    if isinstance(q_params, dict):
+        gs = q_params.get("convrot_groupsize")
+    else:
+        gs = getattr(q_params, "convrot_groupsize", None)
+    return int(gs) if gs is not None else None
+
+
+def _probe_non_256_convrot(dm: Any) -> bool:
+    if dm is None:
+        return False
+    iters = []
+    for attr in ("parameters", "buffers"):
+        fn = getattr(dm, attr, None)
+        if callable(fn):
+            try:
+                iters.extend(fn())
+            except Exception:
+                continue
+    for item in iters:
+        for obj in (item, getattr(item, "data", None)):
+            if obj is None:
+                continue
+            try:
+                q_params = getattr(obj, "_params", None)
+                if q_params is None:
+                    continue
+                gs = _get_qparam_convrot_groupsize(q_params)
+                if gs is not None and gs > 0 and gs != 256:
+                    return True
+            except Exception:
+                continue
+    return False
+
+
+def _detect_dm_quant_ops(dm: Any) -> tuple[str, ...]:
+    """Identify which comfy_kitchen linear ops (`w4a8_int8_linear`, `scaled_mm_svdquant_w4a4`) `dm` uses."""
+    if dm is None:
+        return ("w4a8_int8_linear", "scaled_mm_svdquant_w4a4")
+    has_w4a8 = False
+    has_w4a4 = False
+    try:
+        mods = dm.modules() if callable(getattr(dm, "modules", None)) else ()
+        for mod in mods:
+            try:
+                m_name = type(mod).__name__.upper()
+                if "W4A8" in m_name:
+                    has_w4a8 = True
+                if "W4A4" in m_name:
+                    has_w4a4 = True
+                w = getattr(mod, "weight", None)
+                if w is not None:
+                    l_cls = getattr(w, "_layout_cls", None) or getattr(w, "layout_type", None)
+                    l_name = str(getattr(l_cls, "__name__", l_cls) or "").upper()
+                    if any(tok in l_name for tok in ("W4A8", "INT8", "CONVROT")):
+                        has_w4a8 = True
+                    if "W4A4" in l_name:
+                        has_w4a4 = True
+                    q_params = getattr(w, "_params", None)
+                    if q_params is not None and _get_qparam_convrot_groupsize(q_params) is not None:
+                        has_w4a8 = True
+            except Exception:
+                continue
+    except Exception:
+        pass
+    for attr in ("parameters", "buffers"):
+        fn = getattr(dm, attr, None)
+        if not callable(fn):
+            continue
+        try:
+            for item in fn():
+                for obj in (item, getattr(item, "data", None)):
+                    if obj is None:
+                        continue
+                    try:
+                        l_cls = getattr(obj, "_layout_cls", None) or getattr(obj, "layout_type", None)
+                        l_name = str(getattr(l_cls, "__name__", l_cls) or "").upper()
+                        if any(tok in l_name for tok in ("W4A8", "INT8", "CONVROT")):
+                            has_w4a8 = True
+                        if "W4A4" in l_name:
+                            has_w4a4 = True
+                        q_params = getattr(obj, "_params", None)
+                        if q_params is not None and _get_qparam_convrot_groupsize(q_params) is not None:
+                            has_w4a8 = True
+                    except Exception:
+                        continue
+        except Exception:
+            continue
+    if has_w4a8 and not has_w4a4:
+        return ("w4a8_int8_linear",)
+    if has_w4a4 and not has_w4a8:
+        return ("scaled_mm_svdquant_w4a4",)
+    return ("w4a8_int8_linear", "scaled_mm_svdquant_w4a4")
+
+
+def _probe_quant_backend_overhead_gib(device: Any = None, dm: Any = None) -> tuple[float, dict[str, Any]]:
+    """Query live comfy_kitchen backend capabilities + CUDA state to estimate quantized fallback overhead."""
+    cuda_ver = getattr(getattr(torch, "version", None), "cuda", None)
+    cuda_major: int | None = None
+    if cuda_ver:
+        try:
+            cuda_major = int(str(cuda_ver).split(".", 1)[0])
+        except Exception:
+            cuda_major = None
+
+    cuda_dev = _resolve_cuda_device(device)
+    if cuda_dev is None:
+        return 0.0, {
+            "skipped_reason": "non_cuda_device",
+            "cuda_runtime": str(cuda_ver) if cuda_ver else None,
+            "cuda_major": cuda_major,
+            "eager_fallback_detected": False,
+            "overhead_gib": 0.0,
+        }
+
+    if dm is not None and not _model_has_quantized_or_svdquant_layers(dm):
+        return 0.0, {
+            "skipped_reason": "unquantized_model",
+            "cuda_runtime": str(cuda_ver) if cuda_ver else None,
+            "cuda_major": cuda_major,
+            "eager_fallback_detected": False,
+            "overhead_gib": 0.0,
+        }
+
+    cc: tuple[int, int] | None = None
+    try:
+        raw_cc = torch.cuda.get_device_capability(cuda_dev)
+        cc = (int(raw_cc[0]), int(raw_cc[1]))
+    except Exception:
+        cc = None
+
+    relevant_ops = _detect_dm_quant_ops(dm)
+    check_w4a8 = "w4a8_int8_linear" in relevant_ops
+
+    ck_installed = False
+    ck_import_error: str | None = None
+    cuda_backend_avail: bool | None = None
+    cuda_backend_disabled: bool | None = None
+    w4a8_backend: str | None = None
+    svdquant_w4a4_backend: str | None = None
+    cuda_ext_available: bool | None = None
+    w4a8_chunked: bool | None = None
+    cublaslt_available: bool | None = None
+    cc_below_min = False
+    op_eager_fallback = False
+
+    try:
+        import comfy_kitchen as ck  # type: ignore
+
+        ck_installed = True
+        try:
+            b_map = ck.list_backends()
+            if isinstance(b_map, dict) and isinstance(b_map.get("cuda"), dict):
+                cuda_backend_avail = bool(b_map["cuda"].get("available"))
+                cuda_backend_disabled = bool(b_map["cuda"].get("disabled"))
         except Exception:
             pass
 
-        if policy.offload:
-            # Always stage offload-policy models on CPU during construction to avoid HIGH_VRAM CUDA OOM before eviction
-            model_options["offload_device"] = torch.device("cpu")
-
-        model_patcher = load_pruned_diffusion_model(
-            unet_path,
-            model_options=model_options,
-            parallel_workers=int(parallel_workers),
-        )
-        if int(mlp_chunk_size) > 0 and policy.paradigm != "uma_resident":
-            install_sequence_chunked_mlp(model_patcher, chunk_size=int(mlp_chunk_size))
-
-        dm = getattr(getattr(model_patcher, "model", None), "diffusion_model", None)
-        _, dm_blocks = _find_block_container(dm) if dm is not None else (None, None)
-        n_blocks = len(dm_blocks) if dm_blocks is not None else 0
-        req_keep = "auto" if int(keep_gpu_blocks) < 0 else int(keep_gpu_blocks)
-        load_dev = getattr(model_patcher, "load_device", None)
-        vram_gb = 16.0
-        if rt.is_available() and rt.backend_name in ("cuda", "rocm"):
-            try:
-                target_dev = rt.normalize_device(load_dev if load_dev is not None else dev_idx)
-                free_b, total_b = rt.mem_get_info(target_dev)
-                evictable_b = 0
+        reg = getattr(ck, "registry", None)
+        if reg is not None:
+            for op_name in relevant_ops:
                 try:
-                    import comfy.model_management as mm  # type: ignore
-
-                    for lm in getattr(mm, "current_loaded_models", ()):
-                        lm_dev = getattr(lm, "device", None) or getattr(getattr(lm, "model", None), "load_device", None)
-                        if lm_dev == target_dev:
-                            loaded_fn = getattr(lm, "model_loaded_memory", None)
-                            if callable(loaded_fn):
-                                evictable_b += int(loaded_fn())
-                            else:
-                                evictable_b += int(getattr(lm, "model_memory", lambda: 0)())
+                    raw_cap = reg.get_capable_backend(op_name)
+                    capable = str(raw_cap).strip().lower() if raw_cap is not None else "none"
                 except Exception:
-                    evictable_b = 0
-                vram_gb = min(float(total_b), float(free_b + evictable_b) + 0.5 * (1024.0**3)) / (1024.0**3)
-            except Exception:
-                vram_gb = (
-                    torch.cuda.get_device_properties(dev_idx).total_memory / (1024.0**3)
-                    if torch.cuda.is_available()
-                    else 16.0
-                )
-        unet_size_gib: float | None = None
-        try:
-            if os.path.isfile(unet_path):
-                unet_size_gib = os.path.getsize(unet_path) / (1024.0**3)
-        except OSError:
-            unet_size_gib = None
-        if unet_size_gib is None and hasattr(model_patcher, "model_size"):
+                    capable = "eager"
+                if op_name == "w4a8_int8_linear":
+                    w4a8_backend = capable
+                else:
+                    svdquant_w4a4_backend = capable
+                if capable not in ("cuda", "triton"):
+                    op_eager_fallback = True
+                if cc is not None:
+                    try:
+                        cons = reg.get_constraints("cuda", op_name)
+                        min_cc = getattr(cons, "min_compute_capability", None)
+                        if min_cc is not None and len(min_cc) >= 2:
+                            if tuple(cc) < (int(min_cc[0]), int(min_cc[1])):
+                                cc_below_min = True
+                    except Exception:
+                        pass
+
+        ck_backends = getattr(ck, "backends", None)
+        ck_cuda = getattr(ck_backends, "cuda", None) if ck_backends is not None else None
+        if ck_cuda is None:
             try:
-                sz_b = int(model_patcher.model_size())
-                if sz_b > 0:
-                    unet_size_gib = sz_b / (1024.0**3)
+                ck_cuda = importlib.import_module("comfy_kitchen.backends.cuda")
             except Exception:
-                pass
-        resolved_keep = resolve_keep_gpu_blocks(
-            vram_gb,
-            n_blocks,
-            req_keep,
-            runtime_paradigm=policy.paradigm,
-            unet_size_gib=unet_size_gib,
-            chunked_mlp=(int(mlp_chunk_size) > 0),
-        )
-        exec_opts = {
-            "mlp_chunk_size": int(mlp_chunk_size),
-            "paradigm": policy.paradigm,
-            "sage_fp8_attention": bool(sage_fp8_attention),
-            "step_cache_thresh": float(step_cache_thresh),
+                ck_cuda = None
+        if ck_cuda is not None:
+            if hasattr(ck_cuda, "_EXT_AVAILABLE"):
+                cuda_ext_available = bool(getattr(ck_cuda, "_EXT_AVAILABLE"))
+            if hasattr(ck_cuda, "_W4A8_CHUNKED"):
+                w4a8_chunked = bool(getattr(ck_cuda, "_W4A8_CHUNKED"))
+            if hasattr(ck_cuda, "_CUBLASLT_AVAILABLE"):
+                cublaslt_available = bool(getattr(ck_cuda, "_CUBLASLT_AVAILABLE"))
+    except ImportError:
+        ck_installed = False
+    except (OSError, RuntimeError) as exc:
+        ck_installed = True
+        cuda_ext_available = False
+        ck_import_error = str(exc)
+
+    non_256_convrot = _probe_non_256_convrot(dm) if check_w4a8 else False
+    eager_fallback_detected = bool(
+        op_eager_fallback
+        or cuda_ext_available is False
+        or (check_w4a8 and w4a8_chunked is False)
+        or cuda_backend_avail is False
+        or cuda_backend_disabled is True
+        or cc_below_min
+        or non_256_convrot
+        or (check_w4a8 and cc is not None and tuple(cc) < (8, 0) and cublaslt_available is False)
+    )
+
+    if eager_fallback_detected:
+        overhead_gib = 1.0
+    elif cuda_major is not None and cuda_major < 13:
+        overhead_gib = 0.8
+    else:
+        overhead_gib = 0.0
+
+    probe_info = {
+        "comfy_kitchen_installed": ck_installed,
+        "comfy_kitchen_error": ck_import_error,
+        "probed_ops": list(relevant_ops),
+        "cuda_runtime": str(cuda_ver) if cuda_ver else None,
+        "cuda_major": cuda_major,
+        "compute_capability": list(cc) if cc is not None else None,
+        "cuda_backend_available": cuda_backend_avail,
+        "cuda_backend_disabled": cuda_backend_disabled,
+        "w4a8_backend": w4a8_backend,
+        "svdquant_w4a4_backend": svdquant_w4a4_backend,
+        "cuda_ext_available": cuda_ext_available,
+        "w4a8_chunked": w4a8_chunked,
+        "cublaslt_available": cublaslt_available,
+        "cc_below_min": cc_below_min,
+        "non_256_convrot": non_256_convrot,
+        "eager_fallback_detected": eager_fallback_detected,
+        "overhead_gib": overhead_gib,
+    }
+    return overhead_gib, probe_info
+
+
+def _eager_w4a8_fallback_overhead_gib(device: Any = None, dm: Any = None) -> float:
+    """Compatibility wrapper returning live backend-probed quantized fallback headroom (GiB)."""
+    overhead_gib, _ = _probe_quant_backend_overhead_gib(device=device, dm=dm)
+    return overhead_gib
+
+
+def _cuda_live_vram_checkpoint(device: Any = None, *, base_context_gib: float = 0.8) -> dict[str, Any]:
+    """Query live CUDA free/total VRAM to detect external GPU memory pressure safely."""
+    dev = _resolve_cuda_device(device)
+    if dev is None:
+        return {"checked": False, "external_pressure_gib": 0.0}
+    try:
+        free_b, total_b = torch.cuda.mem_get_info(dev)
+        reserved_b = torch.cuda.memory_reserved(dev)
+        total_gib = float(total_b) / (1024.0**3)
+        free_gib = float(free_b) / (1024.0**3)
+        reserved_gib = float(reserved_b) / (1024.0**3)
+        external_occupied_gib = max(0.0, float(int(total_b) - int(free_b) - int(reserved_b)) / (1024.0**3))
+        external_pressure_gib = max(0.0, external_occupied_gib - float(base_context_gib))
+        return {
+            "checked": True,
+            "device": str(dev),
+            "total_gib": round(total_gib, 3),
+            "free_gib": round(free_gib, 3),
+            "torch_reserved_gib": round(reserved_gib, 3),
+            "external_occupied_gib": round(external_occupied_gib, 3),
+            "external_pressure_gib": round(external_pressure_gib, 3),
         }
-        will_stream = bool(dm is not None and n_blocks > 0 and policy.offload and resolved_keep < n_blocks)
-        if will_stream:
-            _attach_h3_block_streamer(
-                model_patcher,
-                dm,
-                keep_gpu_blocks=resolved_keep,
-                _exec_opts=exec_opts,
+    except Exception as exc:
+        return {"checked": False, "external_pressure_gib": 0.0, "error": str(exc)}
+
+
+def _rebalance_model_for_extra_vram(
+    model_patcher: Any,
+    extra_vram_gib: float,
+    *,
+    headroom_gib: float = 0.4,
+    patch_vram_gib: float = 0.0,
+    use_cuda_checkpoint: bool = True,
+    cuda_checkpoint: dict[str, Any] | None = None,
+) -> int | None:
+    """Recompute auto `keep_gpu_blocks` and re-attach streamer when a heavy adapter/head (e.g. DWD) is mounted."""
+    budget = getattr(model_patcher, "_orbit_auto_budget", None)
+    if not isinstance(budget, dict) or not budget.get("auto_keep") or not budget.get("offload"):
+        return None
+    if budget.get("paradigm") == "uma_resident":
+        return None
+
+    if cuda_checkpoint is not None:
+        ckpt = cuda_checkpoint
+    elif bool(use_cuda_checkpoint):
+        ckpt = _cuda_live_vram_checkpoint(getattr(model_patcher, "load_device", None))
+    else:
+        ckpt = {"checked": False, "external_pressure_gib": 0.0}
+
+    ext_pressure = float(ckpt.get("external_pressure_gib", 0.0) or 0.0)
+    base_vram_gb = float(budget["vram_gb"])
+    if ckpt.get("checked") and float(ckpt.get("total_gib", 0.0) or 0.0) > 0.0:
+        live_cap_gb = max(2.0, float(ckpt["total_gib"]) - ext_pressure)
+        eff_base_vram_gb = min(base_vram_gb, live_cap_gb)
+    else:
+        eff_base_vram_gb = base_vram_gb
+
+    if float(extra_vram_gib) <= 0.0 and float(patch_vram_gib) <= 0.0 and eff_base_vram_gb >= base_vram_gb:
+        return None
+
+    dm = getattr(getattr(model_patcher, "model", None), "diffusion_model", None)
+    if dm is None:
+        return None
+
+    from orbit_x2v.dense.runner import resolve_keep_gpu_blocks
+    from orbit_x2v.dense.streaming import find_block_containers, measure_model_block_bytes
+
+    _, dm_blocks = find_block_containers(dm)
+    n_blocks = len(dm_blocks)
+    if n_blocks <= 0:
+        return None
+
+    adj_vram_gb = max(
+        2.0,
+        eff_base_vram_gb - float(extra_vram_gib) - float(headroom_gib),
+    )
+    fixed_bytes, block_bytes = measure_model_block_bytes(dm)
+    if float(patch_vram_gib) > 0.0:
+        patch_b = int(round(float(patch_vram_gib) * (1024.0**3)))
+        fixed_bytes = int(fixed_bytes) + int(round(0.15 * patch_b))
+        if sum(block_bytes) > 0:
+            per_blk = int(round((0.85 * patch_b) / n_blocks))
+            block_bytes = [int(b) + per_blk for b in block_bytes]
+
+    base_unet_gib = budget.get("unet_size_gib")
+    eff_unet_size_gib = (
+        float(base_unet_gib) + max(0.0, float(patch_vram_gib))
+        if base_unet_gib is not None
+        else None
+    )
+    new_keep = int(
+        resolve_keep_gpu_blocks(
+            adj_vram_gb,
+            n_blocks,
+            "auto",
+            runtime_paradigm=budget.get("paradigm"),
+            unet_size_gib=eff_unet_size_gib,
+            chunked_mlp=(int(budget.get("mlp_chunk_size", 0)) > 0),
+            block_bytes=(block_bytes if sum(block_bytes) > 0 else None),
+            fixed_bytes=fixed_bytes,
+        )
+    )
+    cur_keep = int(budget.get("keep_gpu_blocks", n_blocks))
+    if new_keep >= cur_keep or new_keep >= n_blocks:
+        return None
+
+    existing_state = getattr(dm, "_orbit_streamer_state", None)
+    if isinstance(existing_state, dict):
+        _release_streamer_state(existing_state)
+        dm._orbit_streamer_state = None
+    _restore_orbit_raw_methods(model_patcher)
+
+    exec_opts = dict(budget.get("exec_opts") or {})
+    _attach_h3_block_streamer(
+        model_patcher,
+        dm,
+        keep_gpu_blocks=new_keep,
+        _shared_state=None,
+        _exec_opts=exec_opts,
+    )
+    budget["keep_gpu_blocks"] = new_keep
+    logging.info(
+        "OrbitX2VApplyPiH3Adapter eff_base=%.2f GiB (ext_pressure=%.2f GiB), "
+        "deducted extra=%.2f GiB + patch=%.2f GiB + headroom=%.2f GiB (keep_gpu_blocks %d -> %d/%d).",
+        eff_base_vram_gb,
+        ext_pressure,
+        float(extra_vram_gib),
+        float(patch_vram_gib),
+        float(headroom_gib),
+        cur_keep,
+        new_keep,
+        n_blocks,
+    )
+    return new_keep
+
+
+def _is_placeholder_asset_path(raw: str | None) -> bool:
+    s = str(raw or "").strip()
+    if not s:
+        return True
+    low = s.lower()
+    return low == "none" or low.startswith("/path/to/") or low.startswith("<path/to/")
+
+
+def _collect_comfy_search_roots(*folder_keys: str, extra_subdirs: tuple[str, ...] = ()) -> list[Path]:
+    roots: list[Path] = []
+    seen: set[str] = set()
+
+    def _add(p: Path) -> None:
+        key = str(p)
+        if key not in seen and p.is_dir():
+            seen.add(key)
+            roots.append(p)
+
+    try:
+        import folder_paths  # type: ignore
+
+        for fk in folder_keys:
+            try:
+                for raw in folder_paths.get_folder_paths(fk) or ():
+                    p = Path(raw).expanduser()
+                    _add(p)
+                    for sub in extra_subdirs:
+                        _add(p.parent / sub)
+                        _add(p / sub)
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return roots
+
+
+def _resolve_pi_h3_adapter_path(
+    adapter_name: str,
+    adapter_path_override: str,
+    *,
+    enable_dwd: bool = True,
+) -> Path:
+    """Resolve pi-H3 adapter path via override, ComfyUI loras registry, or recursive auto-discovery."""
+    override = "" if _is_placeholder_asset_path(adapter_path_override) else str(adapter_path_override).strip()
+    if override:
+        p = Path(override).expanduser().resolve()
+        if p.is_dir():
+            cand = p / "diffusion_pytorch_model.safetensors"
+            if cand.is_file():
+                return cand
+        if p.is_file():
+            return p
+        raise FileNotFoundError(
+            f"pi-H3 adapter not found at `adapter_path_override={override}`.\n"
+            "未在指定的 `adapter_path_override` 找到 pi-H3 权重。"
+            "Please download `pi_h3_1_5_4step_dwd_adapter` / `pi_h3_1_5_4step_adapter` from "
+            "`https://huggingface.co/Lakonik/pi-H3` (or `https://hf-mirror.com/Lakonik/pi-H3`) "
+            "into `ComfyUI/models/loras/`."
+        )
+
+    aname = "" if _is_placeholder_asset_path(adapter_name) else str(adapter_name).strip()
+    if aname:
+        try:
+            import folder_paths  # type: ignore
+
+            hit = folder_paths.get_full_path("loras", aname)
+            if hit and os.path.isfile(hit):
+                return Path(hit).resolve()
+        except Exception:
+            pass
+
+    roots = _collect_comfy_search_roots("loras", "diffusion_models", extra_subdirs=("pi_h3",))
+    candidates: list[tuple[int, Path]] = []
+    for root in roots:
+        for base, dirs, files in os.walk(root):
+            depth = len(Path(base).relative_to(root).parts)
+            if depth > 2:
+                dirs[:] = []
+                continue
+            for fn in files:
+                if not fn.endswith(".safetensors"):
+                    continue
+                fp = Path(base) / fn
+                low = str(fp).lower()
+                if "pi_h3" not in low:
+                    continue
+                is_dwd_file = "dwd" in low
+                if enable_dwd and is_dwd_file:
+                    score = 0 if fn == "diffusion_pytorch_model.safetensors" else 1
+                elif not enable_dwd and not is_dwd_file:
+                    score = 2
+                else:
+                    score = 5
+                candidates.append((score, fp.resolve()))
+
+    if candidates:
+        candidates.sort(key=lambda item: (item[0], str(item[1])))
+        return candidates[0][1]
+
+    raise FileNotFoundError(
+        f"Could not find pi-H3 adapter (`adapter_name={adapter_name or 'none'}`).\n"
+        "未找到 pi-H3 适配器权重（`ComfyUI/models/loras/` 中缺失，且自动扫描未发现 `pi_h3*` 权重）。\n"
+        "Download from `https://huggingface.co/Lakonik/pi-H3` (CN mirror: `https://hf-mirror.com/Lakonik/pi-H3`) "
+        "and place inside `ComfyUI/models/loras/` (e.g. `pi_h3_1_5_4step_dwd_adapter/diffusion_pytorch_model.safetensors`)."
+    )
+
+
+def _resolve_lightweight_encoder_assets(
+    donor_model_path: str,
+    projection_path: str,
+) -> tuple[str, str, bool]:
+    """Resolve Qwen3-VL-8B donor directory & ClipProj checkpoint via explicit path or ComfyUI text_encoders scan."""
+    raw_donor = str(donor_model_path or "").strip()
+    raw_proj = str(projection_path or "").strip()
+    donor_explicit = not _is_placeholder_asset_path(raw_donor)
+    proj_explicit = not _is_placeholder_asset_path(raw_proj)
+    auto_used = False
+
+    resolved_donor = str(Path(raw_donor).expanduser()) if donor_explicit else ""
+    resolved_proj = str(Path(raw_proj).expanduser()) if proj_explicit else ""
+
+    if not donor_explicit or not proj_explicit:
+        roots = _collect_comfy_search_roots("text_encoders", extra_subdirs=("clip_proj", "plato_keys"))
+        donor_cands: list[tuple[int, str]] = []
+        proj_cands: list[tuple[int, str]] = []
+        for root in roots:
+            for base, dirs, files in os.walk(root):
+                depth = len(Path(base).relative_to(root).parts)
+                if depth > 2:
+                    dirs[:] = []
+                    continue
+                bpath = Path(base)
+                blow = bpath.name.lower()
+                if not donor_explicit and depth >= 1 and (bpath / "config.json").is_file():
+                    if ("qwen3" in blow and "8b" in blow) or "qwen3_vl_8b" in blow or "qwen3-vl-8b" in blow:
+                        score = 0 if "qwen3-vl-8b" in blow or "qwen3_vl_8b" in blow else 1
+                        donor_cands.append((score, str(bpath.resolve())))
+                if not proj_explicit:
+                    for fn in files:
+                        if not fn.endswith(".safetensors"):
+                            continue
+                        low_fn = fn.lower()
+                        if "clipproj" in low_fn or ("plato" in low_fn and "proj" in low_fn):
+                            score = 0 if "v3.1-mlp" in low_fn else (1 if "v3.1" in low_fn else 2)
+                            proj_cands.append((score, str((bpath / fn).resolve())))
+        if not donor_explicit and donor_cands:
+            donor_cands.sort(key=lambda item: (item[0], item[1]))
+            resolved_donor = donor_cands[0][1]
+            auto_used = True
+        if not proj_explicit and proj_cands:
+            proj_cands.sort(key=lambda item: (item[0], item[1]))
+            resolved_proj = proj_cands[0][1]
+            auto_used = True
+
+    missing_msgs: list[str] = []
+    if not resolved_donor or not os.path.isdir(resolved_donor):
+        missing_msgs.append(
+            f"donor_model_path (`Qwen3-VL-8B-Instruct` directory) not found: {raw_donor or '(auto-discover empty)'}"
+        )
+    if not resolved_proj or not os.path.isfile(resolved_proj):
+        missing_msgs.append(
+            f"projection_path (`mmh3-8b-ClipProj-v3.1-mlp.safetensors`) not found: {raw_proj or '(auto-discover empty)'}"
+        )
+    if missing_msgs:
+        raise FileNotFoundError(
+            "Lightweight Qwen3-VL-8B + ClipProj encoder assets missing / 轻量文本编码器依赖缺失:\n"
+            + "\n".join(f"  - {m}" for m in missing_msgs)
+            + "\nDownload `Qwen/Qwen3-VL-8B-Instruct` & `NicoLab28/ClipProj-MiniMax-H3` "
+            "(CN mirror: `https://hf-mirror.com/...`) into `ComfyUI/models/text_encoders/`, "
+            "or leave paths empty after placing them there for automatic discovery."
+        )
+    return resolved_donor, resolved_proj, auto_used
+
+
+class OrbitX2VApplyPiH3Adapter:
+    """Apply a pi-H3 (2/4-step DX + optional DWD pixel head) adapter onto MiniMax-H3 cleanly."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        lora_list: list[str] = ["auto", "none"]
+        try:
+            import folder_paths  # type: ignore
+
+            lora_list = ["auto", "none", *list(folder_paths.get_filename_list("loras"))]
+        except Exception:
+            pass
+        return {
+            "required": {
+                "model": ("MODEL",),
+                "adapter_name": (lora_list,),
+                "strength": ("FLOAT", {"default": 1.0, "min": -2.0, "max": 2.0, "step": 0.05}),
+                "steps": ([4, 2], {"default": 4}),
+                "enable_dwd": ("BOOLEAN", {"default": True}),
+            },
+            "optional": {
+                "adapter_path_override": ("STRING", {"default": ""}),
+                "min_raw_t": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 1.0, "step": 0.001}),
+                "max_raw_t": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.001}),
+                "final_step_size_scale": ("FLOAT", {"default": 1.0, "min": 0.01, "max": 10.0, "step": 0.01}),
+            },
+        }
+
+    RETURN_TYPES = ("MODEL", "SIGMAS", "STRING")
+    RETURN_NAMES = ("model", "sigmas", "pi_h3_info")
+    FUNCTION = "apply_pi_h3"
+    CATEGORY = "OrbitX2V"
+
+    def apply_pi_h3(
+        self,
+        model,
+        adapter_name: str,
+        strength: float = 1.0,
+        steps: int = 4,
+        enable_dwd: bool = True,
+        adapter_path_override: str = "",
+        min_raw_t: float = 0.0,
+        max_raw_t: float = 1.0,
+        final_step_size_scale: float = 1.0,
+    ):
+        from orbit_x2v.dense.pi_h3 import apply_pi_h3_adapter, build_pi_h3_sigmas
+
+        adapter_path = _resolve_pi_h3_adapter_path(
+            adapter_name=adapter_name,
+            adapter_path_override=adapter_path_override,
+            enable_dwd=bool(enable_dwd),
+        )
+
+        patched, contract = apply_pi_h3_adapter(
+            model,
+            adapter_path,
+            strength=float(strength),
+            steps=int(steps),
+            enable_dwd=bool(enable_dwd),
+        )
+        rebalanced_keep = None
+        dwd_rebalance_budget = None
+        if bool(enable_dwd) and contract.is_dwd and float(contract.dwd_size_gib) > 0.0:
+            dm_obj = getattr(getattr(patched, "model", None), "diffusion_model", None)
+            dev_obj = getattr(patched, "load_device", None)
+            backend_overhead_gib, backend_probe = _probe_quant_backend_overhead_gib(device=dev_obj, dm=dm_obj)
+            cuda_ckpt = _cuda_live_vram_checkpoint(dev_obj)
+            dwd_headroom_gib = 3.6 + backend_overhead_gib
+            patch_vram_gib = float(getattr(contract, "adapter_patch_size_gib", 0.0) or 0.0)
+            rebalanced_keep = _rebalance_model_for_extra_vram(
+                patched,
+                float(contract.dwd_size_gib),
+                headroom_gib=dwd_headroom_gib,
+                patch_vram_gib=patch_vram_gib,
+                use_cuda_checkpoint=True,
+                cuda_checkpoint=cuda_ckpt,
             )
-            logging.info(
-                f"OrbitX2VLoadH3UNET enabled 2-slot FixedSlotBlockStreamer (keep_gpu_blocks={resolved_keep}/{n_blocks})"
+            dwd_rebalance_budget = {
+                "dwd_size_gib": float(contract.dwd_size_gib),
+                "adapter_patch_size_gib": patch_vram_gib,
+                "headroom_gib": round(dwd_headroom_gib, 3),
+                "rebalanced_keep_gpu_blocks": rebalanced_keep,
+                "backend_probe": backend_probe,
+                "cuda_checkpoint": cuda_ckpt,
+            }
+        model_sampling = patched.get_model_object("model_sampling")
+        sigmas = build_pi_h3_sigmas(
+            model_sampling,
+            steps=int(steps),
+            min_raw_t=float(min_raw_t),
+            max_raw_t=float(max_raw_t),
+            final_step_size_scale=float(final_step_size_scale),
+        )
+        info_dict = contract.to_dict()
+        info_dict["rebalanced_keep_gpu_blocks"] = rebalanced_keep
+        if dwd_rebalance_budget is not None:
+            info_dict["dwd_rebalance_budget"] = dwd_rebalance_budget
+        return (patched, sigmas, json.dumps(info_dict, indent=2, ensure_ascii=False))
+
+
+def _offload_comfy_clip_vram(clip_obj: Any) -> None:
+    """Release ComfyUI CLIP GPU allocations after Stage-1 encode so Video VAE has full headroom."""
+    try:
+        patcher = getattr(clip_obj, "patcher", None)
+        off_dev = getattr(patcher, "offload_device", torch.device("cpu")) if patcher is not None else torch.device("cpu")
+        if patcher is not None and callable(getattr(patcher, "unpatch_model", None)):
+            patcher.unpatch_model(off_dev, unpatch_weights=True)
+    except Exception:
+        pass
+    try:
+        import comfy.model_management as mm  # type: ignore
+
+        patcher = getattr(clip_obj, "patcher", None)
+        cur_loaded = getattr(mm, "current_loaded_models", None)
+        if patcher is not None and isinstance(cur_loaded, list):
+            for idx in range(len(cur_loaded) - 1, -1, -1):
+                lm = cur_loaded[idx]
+                if getattr(lm, "model", None) is patcher:
+                    try:
+                        lm.model_unload()
+                    except Exception:
+                        pass
+                    cur_loaded.pop(idx)
+        mm.soft_empty_cache()
+    except Exception:
+        pass
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+class _AutoUnloadClipProxy:
+    """Duck-typed ComfyUI CLIP wrapper that offloads CLIP VRAM immediately after encoding."""
+
+    def __init__(self, clip: Any) -> None:
+        self._clip = clip
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._clip, name)
+
+    def clone(self) -> "_AutoUnloadClipProxy":
+        cloned = self._clip.clone() if callable(getattr(self._clip, "clone", None)) else self._clip
+        return _AutoUnloadClipProxy(cloned)
+
+    def encode_from_tokens_scheduled(self, tokens: Any, **kwargs: Any) -> Any:
+        cond = self._clip.encode_from_tokens_scheduled(tokens, **kwargs)
+        _offload_comfy_clip_vram(self._clip)
+        return cond
+
+    def encode_from_tokens(self, tokens: Any, **kwargs: Any) -> Any:
+        cond = self._clip.encode_from_tokens(tokens, **kwargs)
+        _offload_comfy_clip_vram(self._clip)
+        return cond
+
+
+def _text_encoder_input_files() -> list[str]:
+    try:
+        import folder_paths  # type: ignore
+
+        return folder_paths.get_filename_list("text_encoders") or ["qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"]
+    except Exception:
+        return ["qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors"]
+
+
+class OrbitX2VLoadTextEncoder:
+    """Dual-mode Stage-1 encoder loader (`auto` / `fidelity_32b` / `lightweight_plato`) with strict fidelity guard."""
+
+    CATEGORY = "OrbitX2V"
+    RETURN_TYPES = ("CLIP", "STRING")
+    RETURN_NAMES = ("clip", "encoder_info_json")
+    FUNCTION = "load_text_encoder"
+
+    @classmethod
+    def INPUT_TYPES(cls) -> dict[str, Any]:
+        return {
+            "required": {
+                "mode": (["auto", "fidelity_32b", "lightweight_plato"], {"default": "auto"}),
+                "preserve_fidelity": ("BOOLEAN", {"default": True}),
+                "weight_quant": (["auto", "bf16", "int8", "nf4"], {"default": "auto"}),
+                "clip_name": (_text_encoder_input_files(),),
+            },
+            "optional": {
+                "vram_budget_gib": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 256.0, "step": 0.5}),
+                "donor_model_path": ("STRING", {"default": ""}),
+                "projection_path": ("STRING", {"default": ""}),
+                "mlp_act": (["gelu", "silu", "relu"], {"default": "gelu"}),
+                "unload_after_encode": (["auto", "always", "never"], {"default": "auto"}),
+            },
+        }
+
+    def load_text_encoder(
+        self,
+        mode: str = "auto",
+        preserve_fidelity: bool = True,
+        weight_quant: str = "auto",
+        clip_name: str = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+        vram_budget_gib: float = 0.0,
+        donor_model_path: str = "",
+        projection_path: str = "",
+        mlp_act: str = "gelu",
+        unload_after_encode: str = "auto",
+    ):
+        from orbit_x2v.dense.text_encoder import (
+            LightweightPlatoClipProxy,
+            Stage1EncodeConfig,
+            enforce_stage1_mode_policy,
+        )
+        from orbit_x2v.encoder_runtime import resolve_encoder_quant_mode
+        from orbit_x2v.plugins.hardware_probe import probe_hardware
+        from orbit_x2v.runtime_primitives import OrbitBudgetExceededError
+
+        hw = probe_hardware(measure_bandwidth=False)
+        eff_vram = (
+            float(vram_budget_gib)
+            if float(vram_budget_gib) > 0.0
+            else (max(float(d.vram_total_gib) for d in hw.devices) if hw.devices else 0.0)
+        )
+        eff_ram = float(hw.host.effective_available_gib)
+
+        req_mode = str(mode or "auto").strip().lower()
+        chosen_mode = req_mode
+        if req_mode == "auto":
+            chosen_mode = "fidelity_32b"
+            if not bool(preserve_fidelity):
+                if float(eff_vram) <= 10.5:
+                    try:
+                        _resolve_lightweight_encoder_assets(donor_model_path, projection_path)
+                        chosen_mode = "lightweight_plato"
+                    except FileNotFoundError:
+                        chosen_mode = "fidelity_32b"
+                if chosen_mode != "lightweight_plato":
+                    try:
+                        enforce_stage1_mode_policy(
+                            Stage1EncodeConfig(
+                                mode="fidelity_32b",
+                                preserve_fidelity=False,
+                                vram_budget_gib=eff_vram,
+                                ram_budget_gib=eff_ram,
+                            ),
+                            hw=hw,
+                        )
+                    except OrbitBudgetExceededError:
+                        chosen_mode = "lightweight_plato"
+
+        if chosen_mode == "fidelity_32b":
+            clip_full_path = None
+            try:
+                import folder_paths  # type: ignore
+
+                clip_full_path = folder_paths.get_full_path("text_encoders", clip_name)
+            except Exception:
+                clip_full_path = None
+            cfg = Stage1EncodeConfig(
+                mode="fidelity_32b",
+                preserve_fidelity=bool(preserve_fidelity),
+                clip_path=clip_full_path,
+                vram_budget_gib=eff_vram,
+                ram_budget_gib=eff_ram,
+                device=(f"cuda:{hw.devices[0].index}" if hw.backend == "cuda" and hw.devices else "cpu"),
             )
-        else:
-            _wrap_h3_nonstreamed_clone(model_patcher, exec_opts)
+            try:
+                dec = enforce_stage1_mode_policy(cfg, hw=hw)
+            except OrbitBudgetExceededError as exc:
+                raise RuntimeError(
+                    "Stage-1 fidelity_32b text encoder rejected under current memory/VRAM budget "
+                    "(preserve_fidelity=True prevents silent quality downgrade).\n"
+                    "当前显存/内存预算不足以运行保真 32B Stage-1 编码器，且 preserve_fidelity=True 已拒绝静默降级。\n"
+                    "Fix / 处理建议：将 mode 设为 `lightweight_plato` 且 `preserve_fidelity=False` 并填写 "
+                    "`donor_model_path` 与 `projection_path`，或改用更低分辨率工作流 / 释放宿主内存。\n"
+                    f"Details: {exc}"
+                ) from exc
 
-        if bool(sage_fp8_attention):
-            from orbit_x2v.dense.fast_attention import install_dense_sage_fp8
+            comfy_nodes = sys.modules.get("nodes")
+            if comfy_nodes is not None and hasattr(comfy_nodes, "CLIPLoader"):
+                clip_obj = comfy_nodes.CLIPLoader().load_clip(clip_name, type="minimax", device="default")[0]
+            else:
+                import comfy.sd  # type: ignore
+                import folder_paths  # type: ignore
 
-            install_dense_sage_fp8(model_patcher)
+                c_path = folder_paths.get_full_path_or_raise("text_encoders", clip_name)
+                clip_type = getattr(comfy.sd.CLIPType, "MINIMAX", comfy.sd.CLIPType.STABLE_DIFFUSION)
+                clip_obj = comfy.sd.load_clip(
+                    ckpt_paths=[c_path],
+                    embedding_directory=folder_paths.get_folder_paths("embeddings"),
+                    clip_type=clip_type,
+                    model_options={},
+                )
+            u_mode = str(unload_after_encode or "auto").strip().lower()
+            should_auto_unload = u_mode == "always" or (u_mode == "auto" and float(eff_vram) < 24.0)
+            returned_clip = _AutoUnloadClipProxy(clip_obj) if should_auto_unload else clip_obj
+            info = {
+                "requested_mode": req_mode,
+                "resolved_mode": "fidelity_32b",
+                "preserve_fidelity": bool(preserve_fidelity),
+                "clip_name": clip_name,
+                "vram_budget_gib": round(eff_vram, 2),
+                "admission_state": dec.state,
+                "unload_after_encode_active": bool(should_auto_unload),
+            }
+            return (returned_clip, json.dumps(info, indent=2, ensure_ascii=False))
 
-        if float(step_cache_thresh) > 0.0:
-            from orbit_x2v.dense.step_cache import install_dense_step_cache
-
-            install_dense_step_cache(model_patcher, thresh=float(step_cache_thresh))
-
-        return (model_patcher,)
+        donor_p, proj_p, auto_discovered = _resolve_lightweight_encoder_assets(donor_model_path, projection_path)
+        dev_str = f"cuda:{hw.devices[0].index}" if hw.backend == "cuda" and hw.devices else "cpu"
+        eff_q, q_note = resolve_encoder_quant_mode(
+            weight_quant,  # type: ignore[arg-type]
+            vram_budget_gib=eff_vram,
+            ram_budget_gib=eff_ram,
+            device_type=("cuda" if dev_str.startswith("cuda") else "cpu"),
+        )
+        cfg = Stage1EncodeConfig(
+            mode="lightweight_plato",
+            preserve_fidelity=bool(preserve_fidelity),
+            donor_model_path=donor_p,
+            projection_path=proj_p,
+            mlp_act=mlp_act,  # type: ignore[arg-type]
+            weight_quant=weight_quant,  # type: ignore[arg-type]
+            vram_budget_gib=eff_vram,
+            ram_budget_gib=eff_ram,
+            device=dev_str,
+        )
+        dec = enforce_stage1_mode_policy(cfg, hw=hw)
+        proxy = LightweightPlatoClipProxy(cfg)
+        info = {
+            "requested_mode": req_mode,
+            "resolved_mode": "lightweight_plato",
+            "preserve_fidelity": bool(preserve_fidelity),
+            "requested_weight_quant": weight_quant,
+            "resolved_weight_quant": eff_q,
+            "quant_note": q_note,
+            "resolved_donor_model_path": donor_p,
+            "resolved_projection_path": proj_p,
+            "auto_discovered": auto_discovered,
+            "capability_note": (
+                "Supports T2V prompts; I2V/FL2V workflows require the 32B encoder on 16 GB+ GPUs. / "
+                "当前轻量编码适配文生视频；图生与首尾帧工作流建议使用 16 GB+ 显存搭配 32B 编码器。"
+            ),
+            "vram_budget_gib": round(eff_vram, 2),
+            "admission_state": dec.state,
+        }
+        return (proxy, json.dumps(info, indent=2, ensure_ascii=False))
 
 
 NODE_CLASS_MAPPINGS = {
     "OrbitX2VLingBotLoader": OrbitX2VLingBotLoader,
     "OrbitX2VLingBotSampler": OrbitX2VLingBotSampler,
     "OrbitX2VLoadH3UNET": OrbitX2VLoadH3UNET,
+    "OrbitX2VLoadDiT": OrbitX2VLoadDiT,
+    "OrbitX2VLoadTextEncoder": OrbitX2VLoadTextEncoder,
+    "OrbitX2VApplySVDQuantLoRA": OrbitX2VApplySVDQuantLoRA,
+    "OrbitX2VLoRALoader": OrbitX2VLoRALoader,
+    "OrbitX2VApplyPiH3Adapter": OrbitX2VApplyPiH3Adapter,
     "OrbitX2VMagi2Planner": OrbitX2VMagi2Planner,
     "OrbitX2VHardwareProbe": OrbitX2VHardwareProbe,
 }
@@ -1929,6 +4068,11 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "OrbitX2VLingBotLoader": "OrbitX2V LingBot-30B Loader",
     "OrbitX2VLingBotSampler": "OrbitX2V LingBot-30B Sampler",
     "OrbitX2VLoadH3UNET": "OrbitX2V Load H3 UNET (MiniMini-H3)",
+    "OrbitX2VLoadDiT": "OrbitX2V Load DiT (Universal)",
+    "OrbitX2VLoadTextEncoder": "OrbitX2V Load Text Encoder (Dual-Mode)",
+    "OrbitX2VApplySVDQuantLoRA": "OrbitX2V Apply SVDQuant LoRA",
+    "OrbitX2VLoRALoader": "OrbitX2V LoRA Loader (Universal / Quantized)",
+    "OrbitX2VApplyPiH3Adapter": "OrbitX2V Apply pi-H3 Adapter (2/4-Step + DWD)",
     "OrbitX2VMagi2Planner": "OrbitX2V MAGI-2 114B Planner (CPU)",
     "OrbitX2VHardwareProbe": "OrbitX2V Hardware Probe",
 }
