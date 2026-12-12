@@ -18,7 +18,7 @@
       "title": "OrbitX2V Load DiT (Auto Tight-VRAM)",
       "properties": {"Node name for S&R": "OrbitX2VLoadDiT"},
       "widgets_values": [
-        "minimini-h3-fl2va-svdq-v1.0.safetensors",
+        "minimini-h3-fl2va-svdq-v1.1.safetensors",
         "default",
         8,
         16384,

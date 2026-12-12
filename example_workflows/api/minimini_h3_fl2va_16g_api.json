@@ -2,7 +2,7 @@
   "1": {
     "class_type": "OrbitX2VLoadH3UNET",
     "inputs": {
-      "unet_name": "minimini-h3-fl2va-svdq-v1.0.safetensors",
+      "unet_name": "minimini-h3-fl2va-svdq-v1.1.safetensors",
       "weight_dtype": "default"
     }
   },
