@@ -1,4 +1,4 @@
-# ComfyUI-OrbitX2V（中文安装与使用指南 · `v0.5.1`）
+# ComfyUI-OrbitX2V（中文安装与使用指南 · `v0.5.2`）
 
 [English](README.md) | **简体中文**
 
