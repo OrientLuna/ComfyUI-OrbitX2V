@@ -1519,6 +1519,137 @@ def _restore_orbit_raw_methods(mp: Any) -> None:
         mp_dict.pop("_orbit_nonstreamed_load_wrapped", None)
 
 
+def _admit_stage2_vram(
+    mp_cur: Any,
+    dev: Any,
+    *,
+    resident_bytes: int,
+    owner_refs: list[Any] | None = None,
+    is_streamed: bool = False,
+    policy_mode: str = "auto",
+) -> Any | None:
+    """Run Stage-2 VRAM/RAM budget admission before loading DiT weights, evicting only when needed."""
+    if mp_cur is None or dev is None:
+        return None
+    try:
+        import comfy.model_management as mm  # type: ignore
+        from orbit_x2v.dense.stage_admission import StageMemorySnapshot, plan_stage2_admission
+    except Exception:
+        return None
+
+    dev_type = getattr(dev, "type", None)
+    cur_loaded = list(getattr(mm, "current_loaded_models", ()))
+    if dev_type != "cuda" and not cur_loaded:
+        return None
+
+    m_cur = getattr(mp_cur, "model", None)
+    owner_objs = [r() for r in (owner_refs or ()) if r() is not None]
+    keep_self = [
+        lm
+        for lm in cur_loaded
+        if (getattr(lm, "model", None) is mp_cur)
+        or any(getattr(lm, "model", None) is o for o in owner_objs)
+        or (m_cur is not None and getattr(getattr(lm, "model", None), "model", None) is m_cur)
+    ]
+    keep_ids = {id(lm) for lm in keep_self}
+
+    def _lm_bytes(lm: Any) -> int:
+        for attr in ("model_loaded_memory", "model_memory"):
+            fn = getattr(lm, attr, None)
+            if callable(fn):
+                try:
+                    val = int(fn())
+                    if val > 0:
+                        return val
+                except Exception:
+                    pass
+        inner = getattr(lm, "model", None)
+        for attr in ("loaded_size", "model_size"):
+            fn = getattr(inner, attr, None)
+            if callable(fn):
+                try:
+                    val = int(fn())
+                    if val > 0:
+                        return val
+                except Exception:
+                    pass
+        return 0
+
+    def _same_dev(lm: Any) -> bool:
+        lm_dev = getattr(lm, "device", None) or getattr(getattr(lm, "model", None), "load_device", None)
+        if lm_dev is None:
+            return True
+        if lm_dev == dev:
+            return True
+        return getattr(lm_dev, "type", None) == dev_type and getattr(lm_dev, "index", None) == getattr(dev, "index", None)
+
+    loaded_self_bytes = sum(_lm_bytes(lm) for lm in keep_self)
+    loaded_other_bytes = sum(_lm_bytes(lm) for lm in cur_loaded if id(lm) not in keep_ids and _same_dev(lm))
+
+    free_b = 0
+    total_b = 0
+    if dev_type == "cuda" and torch.cuda.is_available():
+        try:
+            free_b, total_b = torch.cuda.mem_get_info(dev)
+        except Exception:
+            free_b, total_b = 0, 0
+    if total_b <= 0:
+        try:
+            total_b = int(mm.get_total_memory(dev))
+        except Exception:
+            total_b = max(resident_bytes + loaded_other_bytes, 1)
+        free_b = max(0, int(total_b) - int(loaded_self_bytes) - int(loaded_other_bytes))
+
+    budget_meta = getattr(mp_cur, "_orbit_auto_budget", None) or {}
+    is_uma = bool(budget_meta.get("paradigm") == "uma_resident")
+    host_avail_bytes = int(max(0.0, _effective_host_available_gib()) * (1024**3))
+    act_reserve = int(min(2 * (1024**3), max(256 * 1024 * 1024, int(round(0.10 * total_b)))))
+
+    snapshot = StageMemorySnapshot(
+        device_total_bytes=int(total_b),
+        driver_free_bytes=int(free_b),
+        loaded_self_bytes=int(loaded_self_bytes),
+        loaded_other_bytes=int(loaded_other_bytes),
+        host_available_bytes=int(host_avail_bytes),
+        is_unified_memory=is_uma,
+        aimdo_active=_detect_comfy_aimdo_active(),
+    )
+    dm_cur = getattr(m_cur, "diffusion_model", None)
+    plan = plan_stage2_admission(
+        snapshot,
+        dit_resident_bytes=max(0, int(resident_bytes)),
+        activation_reserve_bytes=act_reserve,
+        is_quantized_dm=_model_has_quantized_or_svdquant_layers(dm_cur) if dm_cur is not None else False,
+        orbit_streamer_owns_weights=bool(is_streamed),
+        policy_mode=policy_mode,
+    )
+    try:
+        mp_cur._orbit_last_admission = plan
+    except Exception:
+        pass
+
+    if plan.needs_eviction and plan.target_free_bytes > 0:
+        prev_count = len(cur_loaded)
+        try:
+            mm.free_memory(int(plan.target_free_bytes), dev, keep_loaded=keep_self)
+        except TypeError:
+            mm.free_memory(int(plan.target_free_bytes), dev)
+        after_count = len(getattr(mm, "current_loaded_models", ()))
+        if after_count < prev_count and callable(getattr(mm, "soft_empty_cache", None)):
+            try:
+                mm.soft_empty_cache()
+            except Exception:
+                pass
+        logging.info(
+            "OrbitX2V Stage-2 admission evicted prior models (%s): target_free=%.2f GiB, self=%.2f GiB, prior_other=%.2f GiB.",
+            plan.reason,
+            plan.target_free_bytes / (1024.0**3),
+            resident_bytes / (1024.0**3),
+            loaded_other_bytes / (1024.0**3),
+        )
+    return plan
+
+
 def _wrap_h3_nonstreamed_clone(
     model_patcher: Any,
     exec_opts: dict[str, Any] | None = None,
@@ -1609,6 +1740,29 @@ def _wrap_h3_nonstreamed_clone(
             def _nonstreamed_load(*largs, **lkwargs):
                 mp_cur = mp_ref()
                 dm_cur = getattr(getattr(mp_cur, "model", None), "diffusion_model", None) if mp_cur is not None else None
+                if mp_cur is not None:
+                    dev_arg = lkwargs.get("device_to", largs[0] if largs else None)
+                    load_dev = dev_arg if dev_arg is not None else getattr(mp_cur, "load_device", None)
+                    if load_dev is None and torch.cuda.is_available():
+                        load_dev = torch.device("cuda", torch.cuda.current_device())
+                    res_b = 0
+                    if callable(getattr(mp_cur, "model_size", None)):
+                        try:
+                            res_b = int(mp_cur.model_size())
+                        except Exception:
+                            res_b = 0
+                    if res_b <= 0:
+                        bmeta = getattr(mp_cur, "_orbit_auto_budget", None) or {}
+                        if bmeta.get("unet_size_gib"):
+                            res_b = int(float(bmeta["unet_size_gib"]) * (1024**3))
+                    if load_dev is not None and res_b > 0:
+                        _admit_stage2_vram(
+                            mp_cur,
+                            load_dev,
+                            resident_bytes=res_b,
+                            owner_refs=owner_refs,
+                            is_streamed=False,
+                        )
                 if mp_cur is not None and dm_cur is not None and (
                     getattr(mp_cur, "_orbit_svdquant_loras", None) is not None
                     or getattr(dm_cur, "_orbit_applied_svdquant_loras", None) is not None
@@ -1978,22 +2132,14 @@ def _attach_h3_block_streamer(
             dev = device_to if device_to is not None else state.get("default_device")
             if dev is None and torch.cuda.is_available():
                 dev = torch.device("cuda", torch.cuda.current_device())
-            if dev is not None and getattr(dev, "type", None) == "cuda":
-                try:
-                    import comfy.model_management as mm  # type: ignore
-
-                    owner_objs = [r() for r in state.get("owner_refs", ()) if r() is not None]
-                    keep_self = [
-                        lm
-                        for lm in getattr(mm, "current_loaded_models", ())
-                        if (getattr(lm, "model", None) is mp_cur)
-                        or any(getattr(lm, "model", None) is o for o in owner_objs)
-                        or (m_cur is not None and getattr(getattr(lm, "model", None), "model", None) is m_cur)
-                    ]
-                    mm.free_memory(mm.get_total_memory(dev), dev, keep_loaded=keep_self)
-                    mm.soft_empty_cache()
-                except Exception:
-                    pass
+            if mp_cur is not None and dev is not None:
+                _admit_stage2_vram(
+                    mp_cur,
+                    dev,
+                    resident_bytes=max(0, int(streamed_vram_bytes)),
+                    owner_refs=state.get("owner_refs"),
+                    is_streamed=True,
+                )
             dm_cur = dm_ref() if dm_ref is not None else None
             if dm_cur is None and mp_cur is not None:
                 dm_cur = getattr(getattr(mp_cur, "model", None), "diffusion_model", None)
@@ -2452,7 +2598,8 @@ def _load_dit_model_common(
     try:
         from orbit_x2v.backends.runtime import get_device_runtime
         from orbit_x2v.dense.block_protocol import find_block_containers
-        from orbit_x2v.dense.loader import load_pruned_diffusion_model
+        from orbit_x2v.dense.loader import audit_h3_state_dict_compatibility, load_pruned_diffusion_model
+        from orbit_x2v.dense.parallel_loader import read_safetensors_header
         from orbit_x2v.dense.runner import resolve_keep_gpu_blocks
         from orbit_x2v.dense.streaming import install_sequence_chunked_mlp
         from orbit_x2v.plugins.model_registry import detect_model_family, inspect_safetensors_signature
@@ -2484,12 +2631,15 @@ def _load_dit_model_common(
     unet_path = folder_paths.get_full_path_or_raise("diffusion_models", unet_name)
     detected_family = "unknown"
     detected_confidence = 0.0
+    strict_audit_dict: dict[str, Any] | None = None
     try:
         if str(unet_path).endswith(".safetensors") and os.path.isfile(unet_path):
             sig = inspect_safetensors_signature(unet_path)
             fam, fam_conf = detect_model_family(sig)
             detected_family = fam.family_id
             detected_confidence = float(fam_conf)
+            hdr, _ = read_safetensors_header(unet_path)
+            strict_audit_dict = audit_h3_state_dict_compatibility(hdr, hdr.get("__metadata__"), unet_path).to_dict()
             if expect_h3 and not detected_family.startswith("minimax_h3"):
                 logging.warning(
                     "%s detected non-H3 family '%s' for %s; proceeding generically.",
@@ -2581,14 +2731,29 @@ def _load_dit_model_common(
     }
     is_quantized_dm = _model_has_quantized_or_svdquant_layers(dm)
     host_avail_gib = _effective_host_available_gib()
-    defer_aimdo = (
+    from orbit_x2v.dense.stage_admission import StageMemorySnapshot, plan_stage2_admission
+
+    _adm_snap = StageMemorySnapshot(
+        device_total_bytes=int(total_vram_gb * (1024**3)),
+        driver_free_bytes=int(vram_gb * (1024**3)),
+        loaded_self_bytes=0,
+        loaded_other_bytes=0,
+        host_available_bytes=int(max(0.0, host_avail_gib) * (1024**3)),
+        is_unified_memory=(policy.paradigm == "uma_resident"),
+        aimdo_active=_detect_comfy_aimdo_active(),
+    )
+    _adm_plan = plan_stage2_admission(
+        _adm_snap,
+        dit_resident_bytes=int(float(unet_size_gib or 0.0) * (1024**3)),
+        activation_reserve_bytes=int(2.0 * (1024**3)),
+        is_quantized_dm=is_quantized_dm,
+        orbit_streamer_owns_weights=False,
+    )
+    defer_aimdo = bool(
         str(runtime_paradigm).strip().lower() == "auto"
         and int(keep_gpu_blocks) < 0
         and policy.offload
-        and _detect_comfy_aimdo_active()
-        and not is_quantized_dm
-        and float(vram_gb) >= 11.5
-        and (host_avail_gib <= 0.0 or host_avail_gib >= 20.0)
+        and _adm_plan.delegate_aimdo
     )
     will_stream = bool(dm is not None and n_blocks > 0 and policy.offload and resolved_keep < n_blocks and not defer_aimdo)
     if defer_aimdo:
@@ -2651,6 +2816,16 @@ def _load_dit_model_common(
         sc_handle = install_dense_step_cache(model_patcher, thresh=float(step_cache_thresh))
         model_patcher._orbit_step_cache = sc_handle
         step_cache_mode = "hook" if callable(getattr(dm, "_run_blocks", None)) else "adapter_helper"
+        if dm is not None and (callable(getattr(dm, "forward_vace", None)) or bool(getattr(dm, "vace_blocks", None))):
+            from orbit_x2v.adapters.wan22 import VaceHintStepCache
+
+            vace_cache = VaceHintStepCache(
+                threshold=float(step_cache_thresh),
+                cpu_offload=(float(vram_gb) < 32.0),
+            )
+            if vace_cache.wrap_vace_forward(dm):
+                model_patcher._orbit_vace_step_cache = vace_cache
+                step_cache_mode = "hook+vace_hint_cache" if callable(getattr(dm, "_run_blocks", None)) else "vace_hint_cache"
 
     compat_hints = _build_dit_compatibility_hints(
         family_id=detected_family,
@@ -2675,6 +2850,7 @@ def _load_dit_model_common(
         "step_cache_thresh": float(step_cache_thresh),
         "step_cache_mode": step_cache_mode,
         "compatibility_hints": compat_hints,
+        "strict_audit": strict_audit_dict,
     }
     return model_patcher, info
 
@@ -2712,16 +2888,21 @@ def _build_dit_compatibility_hints(
     elif fam == "ltx2_av_dit" or "ltx-2" in uname or "ltx2" in uname:
         if 0.0 < vram < 24.0:
             hints.append(
-                "LTX-2.5 22B full A+V E2E is verified on 48 GB GPUs; <=20 GB tiers require stage isolation "
-                "(20 GB E2E workflow remains on the Roadmap). "
-                "/ LTX-2.5 22B 已在 48 GB 验证完整出片；<=20 GB 需严格分阶段并仍在完善端到端支持。"
+                "LTX-2.5 22B (`mixed_w6_w4_svdq32` + Gemma-4-12B INT8-ConvRot + x2 Spatial Upscaler) is verified E2E on 16 GB GPUs "
+                "with stage isolation and tiled VAE decode (`48 GB` supports resident E2E). "
+                "/ LTX-2.5 22B 已在 16 GB 独显通过分阶段 + x2 超分 + 分块 VAE 完整闭环（48 GB 支持全常驻）。"
             )
-    elif fam.startswith("minimax_h3") or "minimax" in uname or "minimini" in uname:
+    elif fam.startswith("minimax_h3") or "minimax" in uname or "minimini" in uname or "fasth3" in uname:
+        if "fasth3" in uname:
+            hints.append(
+                "FastH3 / FastH3-Omni detected: connect `OrbitX2VApplyFastH3Preset` (`video_sigmas` -> `SamplerCustomAdvanced`, `BasicGuider` CFG=1.0). "
+                "/ 检测到 FastH3 / FastH3-Omni：请连接 `OrbitX2VApplyFastH3Preset`（`video_sigmas` 接入采样器，配合 `BasicGuider` CFG=1.0）。"
+            )
         if 0.0 < vram <= 12.5:
             hints.append(
-                "On 10 GB GPUs, MiniMini-H3 E2E uses Qwen3-VL-8B + ClipProj + pi-H3 4-Step DWD for T2V short clips (~0.9s); "
-                "use 16 GB+ GPUs with the 32B encoder for 5s (124f) or I2V/FL2V workflows. "
-                "/ 10 GB 档推荐配 Qwen3-VL-8B + ClipProj + pi-H3 4 步 DWD 跑文生短片；5 秒长片或图生/首尾帧建议 16 GB+。"
+                "On 10–12 GB GPUs, use `OrbitX2VLoadTextEncoder` (`Plato's Key` `Qwen3.5-9B INT8` / `Qwen3.5-2B BF16` or `Qwen3-VL-8B + ClipProj`) "
+                "paired with `pi-H3 4-Step DWD` for T2V short clips; use 16 GB+ GPUs with the 32B encoder for 5s (124f) or I2V/FL2V workflows. "
+                "/ 10–12 GB 档推荐使用 `OrbitX2VLoadTextEncoder`（`Plato's Key Qwen3.5-9B INT8` / `Qwen3.5-2B` 或 `Qwen3-VL-8B + ClipProj`）搭配 `pi-H3 4 步 DWD`；5 秒长片或图生/首尾帧建议 16 GB+。"
             )
     return hints
 
@@ -2768,7 +2949,7 @@ class OrbitX2VLoadH3UNET:
 
     @classmethod
     def INPUT_TYPES(cls) -> dict[str, Any]:
-        return _dit_loader_input_types("minimini-h3-fl2va-svdq-v1.0.safetensors")
+        return _dit_loader_input_types("minimini-h3-fl2va-svdq-v1.1.safetensors")
 
     def load_unet(
         self,
@@ -2806,7 +2987,7 @@ class OrbitX2VLoadDiT:
 
     @classmethod
     def INPUT_TYPES(cls) -> dict[str, Any]:
-        return _dit_loader_input_types("minimini-h3-fl2va-svdq-v1.0.safetensors")
+        return _dit_loader_input_types("minimini-h3-fl2va-svdq-v1.1.safetensors")
 
     def load_dit(
         self,
@@ -3670,17 +3851,31 @@ def _resolve_lightweight_encoder_assets(
                 bpath = Path(base)
                 blow = bpath.name.lower()
                 if not donor_explicit and depth >= 1 and (bpath / "config.json").is_file():
-                    if ("qwen3" in blow and "8b" in blow) or "qwen3_vl_8b" in blow or "qwen3-vl-8b" in blow:
-                        score = 0 if "qwen3-vl-8b" in blow or "qwen3_vl_8b" in blow else 1
-                        donor_cands.append((score, str(bpath.resolve())))
+                    if any(tag in blow for tag in ("qwen3.5-9b", "qwen3_5_9b", "qwen3.5_9b")):
+                        donor_cands.append((0, str(bpath.resolve())))
+                    elif "qwen3-vl-8b" in blow or "qwen3_vl_8b" in blow:
+                        donor_cands.append((1, str(bpath.resolve())))
+                    elif any(tag in blow for tag in ("qwen3.5-2b", "qwen3_5_2b", "qwen3.5_2b")):
+                        donor_cands.append((2, str(bpath.resolve())))
+                    elif "qwen3-vl-2b" in blow or "qwen3_vl_2b" in blow:
+                        donor_cands.append((3, str(bpath.resolve())))
+                    elif "qwen3" in blow and any(sz in blow for sz in ("8b", "9b", "2b")):
+                        donor_cands.append((4, str(bpath.resolve())))
                 if not proj_explicit:
                     for fn in files:
                         if not fn.endswith(".safetensors"):
                             continue
                         low_fn = fn.lower()
-                        if "clipproj" in low_fn or ("plato" in low_fn and "proj" in low_fn):
-                            score = 0 if "v3.1-mlp" in low_fn else (1 if "v3.1" in low_fn else 2)
-                            proj_cands.append((score, str((bpath / fn).resolve())))
+                        if "pk_lora_vision" in low_fn:
+                            proj_cands.append((0, str((bpath / fn).resolve())))
+                        elif "clipproj" in low_fn and "v3.1-mlp" in low_fn:
+                            proj_cands.append((1, str((bpath / fn).resolve())))
+                        elif any(tag in low_fn for tag in ("te_pk", "plato_key", "platos_key")) or (
+                            "plato" in low_fn and "proj" in low_fn
+                        ):
+                            proj_cands.append((2, str((bpath / fn).resolve())))
+                        elif "clipproj" in low_fn or "kamahara" in low_fn:
+                            proj_cands.append((3, str((bpath / fn).resolve())))
         if not donor_explicit and donor_cands:
             donor_cands.sort(key=lambda item: (item[0], item[1]))
             resolved_donor = donor_cands[0][1]
@@ -3693,17 +3888,18 @@ def _resolve_lightweight_encoder_assets(
     missing_msgs: list[str] = []
     if not resolved_donor or not os.path.isdir(resolved_donor):
         missing_msgs.append(
-            f"donor_model_path (`Qwen3-VL-8B-Instruct` directory) not found: {raw_donor or '(auto-discover empty)'}"
+            f"donor_model_path (`Qwen3.5-9B` / `Qwen3-VL-8B-Instruct` directory) not found: {raw_donor or '(auto-discover empty)'}"
         )
     if not resolved_proj or not os.path.isfile(resolved_proj):
         missing_msgs.append(
-            f"projection_path (`mmh3-8b-ClipProj-v3.1-mlp.safetensors`) not found: {raw_proj or '(auto-discover empty)'}"
+            f"projection_path (`pk_lora_vision*.safetensors` / `mmh3-8b-ClipProj-v3.1-mlp.safetensors`) not found: {raw_proj or '(auto-discover empty)'}"
         )
     if missing_msgs:
         raise FileNotFoundError(
-            "Lightweight Qwen3-VL-8B + ClipProj encoder assets missing / 轻量文本编码器依赖缺失:\n"
+            "Lightweight Plato's Key encoder assets missing / 轻量文本编码器依赖缺失:\n"
             + "\n".join(f"  - {m}" for m in missing_msgs)
-            + "\nDownload `Qwen/Qwen3-VL-8B-Instruct` & `NicoLab28/ClipProj-MiniMax-H3` "
+            + "\nDownload `Qwen/Qwen3.5-9B` + `Alissonerdx/TE-PK-Minimax-H3` (`pk_lora_vision*.safetensors`), "
+            "or `Qwen/Qwen3-VL-8B-Instruct` + `NicoLab28/ClipProj-MiniMax-H3` "
             "(CN mirror: `https://hf-mirror.com/...`) into `ComfyUI/models/text_encoders/`, "
             "or leave paths empty after placing them there for automatic discovery."
         )
@@ -3810,6 +4006,78 @@ class OrbitX2VApplyPiH3Adapter:
         return (patched, sigmas, json.dumps(info_dict, indent=2, ensure_ascii=False))
 
 
+class OrbitX2VApplyFastH3Preset:
+    """Configure decoupled video/audio shift sigmas, guidance=1.0, and VSA/Dense attention for FastH3 / FastH3-Omni."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "model": ("MODEL",),
+                "variant": (["auto", "omni_8step", "preview_4step"], {"default": "auto"}),
+                "attention_backend": (["auto", "dense", "vsa"], {"default": "auto"}),
+                "video_shift": ("FLOAT", {"default": 12.0, "min": 0.1, "max": 30.0, "step": 0.5}),
+                "audio_shift": ("FLOAT", {"default": 3.0, "min": 0.1, "max": 30.0, "step": 0.5}),
+                "steps_override": ("INT", {"default": 0, "min": 0, "max": 50}),
+            }
+        }
+
+    RETURN_TYPES = ("MODEL", "SIGMAS", "SIGMAS", "FLOAT", "STRING")
+    RETURN_NAMES = ("model", "video_sigmas", "audio_sigmas", "guidance_scale", "fasth3_info")
+    FUNCTION = "apply_fasth3"
+    CATEGORY = "OrbitX2V"
+
+    def apply_fasth3(
+        self,
+        model,
+        variant: str = "auto",
+        attention_backend: str = "auto",
+        video_shift: float = 12.0,
+        audio_shift: float = 3.0,
+        steps_override: int = 0,
+    ):
+        from orbit_x2v.dense.fasth3 import (
+            build_fasth3_sigmas,
+            detect_fasth3_checkpoint,
+            resolve_fasth3_attention_backend,
+        )
+
+        dm = getattr(getattr(model, "model", None), "diffusion_model", None)
+        ckpt_path = getattr(dm, "_orbit_ckpt_path", "") if dm is not None else ""
+        ckpt_meta = getattr(dm, "_orbit_ckpt_metadata", {}) or {} if dm is not None else {}
+        sd_keys = {k: None for k in dm.state_dict().keys()} if hasattr(dm, "state_dict") else {}
+        detected = detect_fasth3_checkpoint(sd_keys, ckpt_meta, ckpt_path, attention_backend=attention_backend)
+
+        if variant == "auto":
+            eff_variant = detected.variant if detected is not None else "omni_8step"
+            has_vsa = detected.has_vsa_gates if detected is not None else False
+        else:
+            eff_variant = variant  # type: ignore[assignment]
+            has_vsa = detected.has_vsa_gates if detected is not None else False
+
+        eff_backend, attn_warn = resolve_fasth3_attention_backend(attention_backend, has_vsa_gates=has_vsa)
+        model_sampling = model.get_model_object("model_sampling")
+        vid_sigmas, aud_sigmas = build_fasth3_sigmas(
+            model_sampling,
+            variant=eff_variant,
+            steps=(int(steps_override) if int(steps_override) > 0 else None),
+            video_shift=float(video_shift),
+            audio_shift=float(audio_shift),
+        )
+        eff_steps = int(steps_override) if int(steps_override) > 0 else (4 if eff_variant == "preview_4step" else 8)
+        info = {
+            "variant": eff_variant,
+            "steps": eff_steps,
+            "guidance_scale": 1.0,
+            "video_shift": float(video_shift),
+            "audio_shift": float(audio_shift),
+            "attention_backend": eff_backend,
+            "has_vsa_gates": has_vsa,
+            "warnings": ([attn_warn] if attn_warn else []),
+        }
+        return (model, vid_sigmas, aud_sigmas, 1.0, json.dumps(info, indent=2, ensure_ascii=False))
+
+
 def _offload_comfy_clip_vram(clip_obj: Any) -> None:
     """Release ComfyUI CLIP GPU allocations after Stage-1 encode so Video VAE has full headroom."""
     try:
@@ -3895,7 +4163,7 @@ class OrbitX2VLoadTextEncoder:
                 "donor_model_path": ("STRING", {"default": ""}),
                 "projection_path": ("STRING", {"default": ""}),
                 "mlp_act": (["gelu", "silu", "relu"], {"default": "gelu"}),
-                "unload_after_encode": (["auto", "always", "never"], {"default": "auto"}),
+                "unload_after_encode": (["auto", "stage_end", "always", "never"], {"default": "auto"}),
             },
         }
 
@@ -3996,8 +4264,23 @@ class OrbitX2VLoadTextEncoder:
                     clip_type=clip_type,
                     model_options={},
                 )
-            u_mode = str(unload_after_encode or "auto").strip().lower()
-            should_auto_unload = u_mode == "always" or (u_mode == "auto" and float(eff_vram) < 24.0)
+            from orbit_x2v.dense.stage_admission import should_eager_unload_stage1_clip
+
+            clip_est_bytes = int(15.0 * (1024**3))
+            if clip_full_path and os.path.isfile(clip_full_path):
+                try:
+                    clip_est_bytes = int(os.path.getsize(clip_full_path))
+                except OSError:
+                    pass
+            should_auto_unload, unload_reason = should_eager_unload_stage1_clip(
+                unload_mode=unload_after_encode,
+                clip_estimated_bytes=clip_est_bytes,
+                effective_vram_bytes=int(eff_vram * (1024**3)),
+                is_unified_memory=(
+                    getattr(hw, "topology_kind", "") == "single_uma"
+                    or any(bool(getattr(d, "is_unified_memory", False)) for d in getattr(hw, "devices", ()))
+                ),
+            )
             returned_clip = _AutoUnloadClipProxy(clip_obj) if should_auto_unload else clip_obj
             info = {
                 "requested_mode": req_mode,
@@ -4007,6 +4290,7 @@ class OrbitX2VLoadTextEncoder:
                 "vram_budget_gib": round(eff_vram, 2),
                 "admission_state": dec.state,
                 "unload_after_encode_active": bool(should_auto_unload),
+                "unload_after_encode_reason": unload_reason,
             }
             return (returned_clip, json.dumps(info, indent=2, ensure_ascii=False))
 
@@ -4060,6 +4344,7 @@ NODE_CLASS_MAPPINGS = {
     "OrbitX2VApplySVDQuantLoRA": OrbitX2VApplySVDQuantLoRA,
     "OrbitX2VLoRALoader": OrbitX2VLoRALoader,
     "OrbitX2VApplyPiH3Adapter": OrbitX2VApplyPiH3Adapter,
+    "OrbitX2VApplyFastH3Preset": OrbitX2VApplyFastH3Preset,
     "OrbitX2VMagi2Planner": OrbitX2VMagi2Planner,
     "OrbitX2VHardwareProbe": OrbitX2VHardwareProbe,
 }
@@ -4073,6 +4358,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "OrbitX2VApplySVDQuantLoRA": "OrbitX2V Apply SVDQuant LoRA",
     "OrbitX2VLoRALoader": "OrbitX2V LoRA Loader (Universal / Quantized)",
     "OrbitX2VApplyPiH3Adapter": "OrbitX2V Apply pi-H3 Adapter (2/4-Step + DWD)",
+    "OrbitX2VApplyFastH3Preset": "OrbitX2V Apply FastH3 / Omni Preset",
     "OrbitX2VMagi2Planner": "OrbitX2V MAGI-2 114B Planner (CPU)",
     "OrbitX2VHardwareProbe": "OrbitX2V Hardware Probe",
 }

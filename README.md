@@ -1,13 +1,13 @@
-# ComfyUI-OrbitX2V (`v0.5.2`)
+# ComfyUI-OrbitX2V (`v0.5.3`)
 
 > **[中文安装与使用指南 / Chinese Guide](README_zh.md)**
 
-Native ComfyUI custom nodes for **[OrbitX2V](https://github.com/OrientLuna/OrbitX2V)**—run co-designed **`MiniMini-H3`** (incl. **`pi-H3` 2/4-step + DWD** & tight-VRAM NF4/INT8 encoders), **`MiniMax-H3`** family derivatives, **`Wan2.2 A14B`**, **`HunyuanVideo 1.5`**, **`LTX-2.5 22B INT8`**, and **`LingBot-Video-MoE`** directly in ComfyUI, or plan **`MAGI-2`** deployments on your canvas.
+Native ComfyUI custom nodes for **[OrbitX2V](https://github.com/OrientLuna/OrbitX2V)**—run co-designed **`MiniMini-H3`** (`FL2VA` / `Ref2VA v1.1` / `Regen2K`, **`pi-H3` 2/4-step + DWD** & **`Plato's Key` `Qwen3.5-9B/2B` INT8 encoders**), **`FastH3-Omni`**, **`Sulphur-3`**, **`TriPrism`**, **`Wan2.2 A14B` / `VACE`**, **`HunyuanVideo 1.5`**, **`LTX-2.5 22B` (`16 GB` & `48 GB`)**, and **`LingBot-Video-MoE`** directly in ComfyUI, or plan **`MAGI-2`** deployments on your canvas.
 
 ## Offline / Mirror Setup Tips & Companion Weights
 
 1. **Zero-Config Auto-Discovery & Placement**:
-   - Place diffusion models in `ComfyUI/models/diffusion_models/`, text encoders (`Qwen3-VL-8B-Instruct/` folder + `mmh3-8b-ClipProj-v3.1-mlp.safetensors` or `qwen3vl_32b_*.safetensors`) in `ComfyUI/models/text_encoders/`, VAEs in `ComfyUI/models/vae/`, and `pi-H3` adapters (`pi_h3_1_5_4step_dwd_adapter/`) in `ComfyUI/models/loras/`.
+   - Place diffusion models in `ComfyUI/models/diffusion_models/`, text encoders (`Qwen3.5-9B/` + `pk_lora_vision*.safetensors`, `Qwen3-VL-8B-Instruct/` + `mmh3-8b-ClipProj-v3.1-mlp.safetensors`, or `qwen3vl_32b_*.safetensors`) in `ComfyUI/models/text_encoders/`, VAEs in `ComfyUI/models/vae/`, and `pi-H3` adapters (`pi_h3_1_5_4step_dwd_adapter/`) in `ComfyUI/models/loras/`.
    - Leave `donor_model_path` / `projection_path` empty on `OrbitX2VLoadTextEncoder` and set `adapter_name="auto"` (or `"none"`) on `OrbitX2VApplyPiH3Adapter` to auto-discover companion weights—or get bilingual download hints if missing.
 2. **Public Companion Weight Sources** *(no private uploads needed)*:
    - **`MiniMini-H3`** (`FL2VA` / `Ref2VA` / `Regen2K` + `Fast 24L VAE`): [HuggingFace `OrientLuna`](https://huggingface.co/OrientLuna) · [ModelScope `OrientLuna`](https://modelscope.cn/models/OrientLuna/MiniMini-H3-FL2VA)
@@ -27,8 +27,8 @@ Native ComfyUI custom nodes for **[OrbitX2V](https://github.com/OrientLuna/Orbit
 
 \* Measured under simulated VRAM cap.
 
+   - **`LTX-2.5 22B` (`16 GB` 2-Stage & `48 GB`)**: `mixed_w6_w4_svdq32` + official `Gemma-4-12B INT8-ConvRot` verified E2E on physical **RTX 5060 Ti 16G** (`14.51 GiB` Base -> `x2 Spatial Upscaler` -> `13.95 GiB` `1536×1024×97` Refine -> `4.35 GiB` Tiled VAE, `17.01 GiB` peak RSS).
 ### Planned Support (Roadmap)
-- **`LTX-2.5 22B` on `20 GB` GPUs**: A+V E2E verified on `48 GB`; `20 GB` full E2E generation awaits upcoming verification.
 - **Non-CUDA Backends (`ROCm` / `NPU` / `MPS` / `XPU`)**: Currently unavailable (abstraction contracts only).
 
 ## Installation
@@ -50,8 +50,8 @@ pip install git+https://github.com/Disty0/sdnq.git
 
 ### Runtime Requirements
 
-- Core engine dependency: **`orbit-x2v >= 0.5.0`** (with `comfy-kitchen >= 0.2.42`).
-- Running `MiniMini-H3-Ref2VA v1.0` (`w3a8_int8`) requires a **ComfyUI release supporting `w3a8_int8`**.
+- Core engine dependency: **`orbit-x2v >= 0.5.3`** (with `comfy-kitchen >= 0.2.42`).
+- Running `MiniMini-H3` (`w3a8_int8` / `asym_w4a8_int8`) requires a **ComfyUI release supporting `w3a8_int8`** (`>= 0.47.0`).
 - Primary accelerator execution targets **CUDA**; non-CUDA accelerator backends (`ROCm` / `NPU` / `MPS` / `XPU`) are currently unavailable (abstraction contracts only).
 - The single-process two-UNET `Regen2K` UI workflow needs **`>32 GB` host RAM** (or swap); on `≤32 GB` systems, run Stage 1 (save latent) and Stage 2 separately, or use `orbit-x2v dense`.
 - `OrbitX2VLingBotLoader` / `Sampler` keeps VAE/encoder cached in host RAM (`~30 GB` recommended) for interactive reruns; for tighter `20–32 GB` hosts, use `orbit-x2v run` CLI.
@@ -63,13 +63,15 @@ pip install git+https://github.com/Disty0/sdnq.git
 
 | Workflow File | Format | Description |
 | :--- | :---: | :--- |
-| [`example_workflows/ui/minimini_h3_fl2va_16g.json`](example_workflows/ui/minimini_h3_fl2va_16g.json) | UI Canvas | `MiniMini-H3-FL2VA v1.0` T2V / I2V / First-Last-Frame (`1024×576×124f` + 32 kHz audio) |
+| [`example_workflows/ui/minimini_h3_fl2va_16g.json`](example_workflows/ui/minimini_h3_fl2va_16g.json) | UI Canvas | `MiniMini-H3-FL2VA v1.1` T2V / I2V / First-Last-Frame (`1024×576×124f` + 32 kHz audio) |
 | [`example_workflows/ui/minimini_h3_fidelity_native_lora.json`](example_workflows/ui/minimini_h3_fidelity_native_lora.json) | UI Canvas | `MiniMini-H3` with stock `LoraLoaderModelOnly` zero-repack bypass & `fidelity_32b` encoder |
 | [`example_workflows/ui/minimini_h3_tight_vram_pi_h3_dwd.json`](example_workflows/ui/minimini_h3_tight_vram_pi_h3_dwd.json) | UI Canvas | Tight-VRAM `10 GB` `MiniMini-H3` (`Qwen3-VL-8B` NF4/INT8 encoder + `pi-H3` 4-step DWD head) |
+| [`example_workflows/ui/minimini_h3_platos_key_qwen35_9b_12g.json`](example_workflows/ui/minimini_h3_platos_key_qwen35_9b_12g.json) | UI Canvas | `12 GB+` `MiniMini-H3 FL2VA v1.1` + auto-discovered `Plato's Key` (`Qwen3.5-9B INT8`) + `pi-H3` 4-step DWD |
+| [`example_workflows/ui/fasth3_omni_8step_16g.json`](example_workflows/ui/fasth3_omni_8step_16g.json) | UI Canvas | `FastH3-Omni` 8-step decoupled video/audio shifts via `OrbitX2VApplyFastH3Preset` (`16 GB+`) |
 | [`example_workflows/ui/wan22_tight_vram_zero_swap_stream.json`](example_workflows/ui/wan22_tight_vram_zero_swap_stream.json) | UI Canvas | `Wan2.2 14B` zero-swap tight-RAM/VRAM 2-slot block streaming |
 | [`example_workflows/ui/minimini_h3_image_16g.json`](example_workflows/ui/minimini_h3_image_16g.json) | UI Canvas | `MiniMax-H3-Image` (`--task image`) generation workflow (`minimini_h3_image_16g_api.json` for API) |
-| [`example_workflows/ui/minimini_h3_ref2va_16g.json`](example_workflows/ui/minimini_h3_ref2va_16g.json) | UI Canvas | `MiniMini-H3-Ref2VA v1.0` Multi-image / AV reference |
-| [`example_workflows/ui/minimini_h3_regen2k_1080p_balanced.json`](example_workflows/ui/minimini_h3_regen2k_1080p_balanced.json) | UI Canvas | `MiniMini-H3-Regen2K v1.0` `1080p` refine + Fast 24L VAE |
+| [`example_workflows/ui/minimini_h3_ref2va_16g.json`](example_workflows/ui/minimini_h3_ref2va_16g.json) | UI Canvas | `MiniMini-H3-Ref2VA v1.1` Full-Width `50B` Multi-image / AV reference |
+| [`example_workflows/ui/minimini_h3_regen2k_1080p_balanced.json`](example_workflows/ui/minimini_h3_regen2k_1080p_balanced.json) | UI Canvas | `MiniMini-H3-Regen2K v1.1` `1080p` refine + Fast 24L VAE |
 | [`example_workflows/ui/lingbot_30b_16g_t2v.json`](example_workflows/ui/lingbot_30b_16g_t2v.json) | UI Canvas | `LingBot-30B` (`832×480` on `16 GB` GPU) |
 | `example_workflows/api/minimini_h3_*_api.json` | API Prompt | Headless API equivalents for `MiniMini-H3` video & image graphs |
 
@@ -77,10 +79,11 @@ pip install git+https://github.com/Disty0/sdnq.git
 
 | Node | Purpose |
 | :--- | :--- |
-| **`OrbitX2VLoadH3UNET`** / **`OrbitX2VLoadDiT`** | Family-aware DiT loader (`auto` defers unquantized standard dense like `Wan2.2 FP8` to `comfy_aimdo` on `20 GB+` GPUs when active, takes over `<11.5 GiB` GPUs and quantized `SVDQuant` layers via 2-slot streaming cleanly, recovers from CUDA OOM via adaptive block backoff, and emits practical VAE/VRAM compatibility hints in `model_info_json`) |
-| **`OrbitX2VLoadTextEncoder`** | Dual-mode Stage-1 encoder (`fidelity_32b` fail-fast + automatic post-encode CLIP unload on `≤20 GB` GPUs vs explicit `lightweight_plato` for `10 GB` T2V with auto-discovery in `ComfyUI/models/text_encoders/` and `bnb` NF4 / zero-dep INT8 fallback) |
-| **`OrbitX2VLoRALoader`** / **`OrbitX2VApplySVDQuantLoRA`** | Zero-repack runtime `LoRA / LoCon / LoHa / LoKr / DoRA` loader & ComfyUI hybrid bypass |
+| **`OrbitX2VLoadH3UNET`** / **`OrbitX2VLoadDiT`** | Family-aware DiT loader with Stage-2 dynamic VRAM admission (`_admit_stage2_vram` evicts stale Stage-1 CLIP by headroom deficit to prevent `24 GB` overlap while keeping `<=4 GiB` encoders resident), `comfy_aimdo` delegation for unquantized dense when RAM fits, `2-slot` streaming for quantized layers, auto `VaceHintStepCache` (`Wan2.2-VACE`), OOM backoff, and practical hints |
+| **`OrbitX2VLoadTextEncoder`** | Dual-mode Stage-1 encoder (`auto` / `fidelity_32b` / `lightweight_plato`; `unload_after_encode` `auto`/`stage_end`/`always`/`never` prevents CFG pos/neg double reloads) with recursive auto-discovery for `Qwen3.5-9B/2B + pk_lora_vision` and `Qwen3-VL-8B + ClipProj` |
+| **`OrbitX2VLoRALoader`** / **`OrbitX2VApplySVDQuantLoRA`** | Zero-repack runtime `LoRA / LoCon / LoHa / LoKr / DoRA` loader & ComfyUI hybrid bypass (zero-copy `.t()` + fused `addmm_`) |
 | **`OrbitX2VApplyPiH3Adapter`** | Applies `pi-H3` 2/4-step & `DWD` pixel head with recursive `ComfyUI/models/loras/` auto-discovery (`adapter_name="auto"`/`"none"`), live `comfy_kitchen` backend probing, external CUDA VRAM checkpoints, and full adapter/DWD `keep_gpu_blocks` auto-rebalance |
+| **`OrbitX2VApplyFastH3Preset`** | Configures decoupled video/audio shift sigmas (`video_shift=12.0`, `audio_shift=3.0`), `guidance_scale=1.0`, `omni_8step`/`preview_4step` detection from keys/metadata, and VSA-to-Dense automatic fallback |
 | **`OrbitX2VLingBotLoader`** / **`OrbitX2VLingBotSampler`** | Loads and samples `LingBot-Video-MoE` with built-in mirror switching and `release_after` cleanup |
 | **`OrbitX2VMagi2Planner`** | Pure-CPU slot planner for `MAGI-2` (`single` / `dual_pp`) |
 | **`OrbitX2VHardwareProbe`** | Probes hardware topology, registered plugins, OOM-safe recommendations, and active `HF_ENDPOINT` |

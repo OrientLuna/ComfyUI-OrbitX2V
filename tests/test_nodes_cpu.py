@@ -53,6 +53,7 @@ def test_node_mappings_and_hf_mirror_schema() -> None:
         "OrbitX2VApplySVDQuantLoRA",
         "OrbitX2VLoRALoader",
         "OrbitX2VApplyPiH3Adapter",
+        "OrbitX2VApplyFastH3Preset",
         "OrbitX2VMagi2Planner",
         "OrbitX2VHardwareProbe",
     }
@@ -4010,5 +4011,341 @@ def test_comfy_auto_discovery_and_compatibility_hints(monkeypatch, tmp_path: Pat
     # 3. Tight-VRAM UI template must not contain unedited `/path/to/` placeholders
     ui_tpl = Path(__file__).resolve().parent.parent / "example_workflows" / "ui" / "minimini_h3_tight_vram_pi_h3_dwd.json"
     assert "/path/to/" not in ui_tpl.read_text(encoding="utf-8")
+
+
+def test_fasth3_preset_node_and_strict_audit(tmp_path: Path) -> None:
+    """Verify OrbitX2VApplyFastH3Preset node outputs decoupled sigmas, guidance=1.0, and VSA fallback."""
+    import nodes as nodes_mod
+    from safetensors.torch import save_file
+    from orbit_x2v.dense.loader import audit_h3_state_dict_compatibility
+
+    class _FakeDM:
+        def __init__(self, keys: list[str], ckpt_path: str) -> None:
+            self._keys = {k: torch.zeros(1) for k in keys}
+            self._orbit_ckpt_path = ckpt_path
+
+        def state_dict(self):
+            return self._keys
+
+    class _FakeModelPatcher:
+        def __init__(self, keys: list[str], ckpt_path: str) -> None:
+            self.model = types.SimpleNamespace(diffusion_model=_FakeDM(keys, ckpt_path))
+
+        def get_model_object(self, name: str):
+            assert name == "model_sampling"
+            return None
+
+    node = nodes_mod.OrbitX2VApplyFastH3Preset()
+    m4 = _FakeModelPatcher(
+        ["blocks.0.attn.qkv.weight", "blocks.0.attn.vsa_gate.weight"],
+        "FastVideo-FastH3-4-step-Preview-v1-VSA-DataFree.safetensors",
+    )
+    out_m, vid_s, aud_s, cfg, info_json = node.apply_fasth3(m4, variant="auto", attention_backend="auto")
+    assert out_m is m4
+    assert cfg == 1.0
+    assert len(vid_s) == 5 and len(aud_s) == 5
+    info = json.loads(info_json)
+    assert info["variant"] == "preview_4step"
+    assert info["steps"] == 4
+    assert info["attention_backend"] == "dense"
+    assert info["has_vsa_gates"] is True
+    assert info["warnings"]
+
+    m8 = _FakeModelPatcher(
+        ["blocks.0.attn.qkv.weight"],
+        "fasth3_omniref_8step_pruned_bf16.safetensors",
+    )
+    _, vid_s8, aud_s8, cfg8, info8_json = node.apply_fasth3(m8, variant="auto", attention_backend="dense")
+    assert cfg8 == 1.0
+    assert len(vid_s8) == 9 and len(aud_s8) == 9
+    info8 = json.loads(info8_json)
+    assert info8["variant"] == "omni_8step"
+    assert info8["steps"] == 8
+
+    # Check Sulphur-3 curve-grid strict audit helper
+    ckpt = tmp_path / "s3_mock.safetensors"
+    sd_hdr = {
+        **{f"blocks.{i}.attn.qkv.weight": {"shape": [4, 4], "dtype": "BF16"} for i in range(42)},
+        "adaln_t_table": {"shape": [1025, 8], "dtype": "BF16"},
+        "s3_corrector.proj.weight": {"shape": [8, 8], "dtype": "BF16"},
+    }
+    save_file(
+        {
+            **{f"blocks.{i}.attn.qkv.weight": torch.zeros((4, 4), dtype=torch.bfloat16) for i in range(42)},
+            "adaln_t_table": torch.zeros((1025, 8), dtype=torch.bfloat16),
+            "s3_corrector.proj.weight": torch.zeros((8, 8), dtype=torch.bfloat16),
+        },
+        str(ckpt),
+    )
+    audit = audit_h3_state_dict_compatibility(sd_hdr, {}, str(ckpt))
+    assert audit.strict_ok is True
+    assert audit.num_blocks == 42
+    assert audit.uses_adaln_curves is True
+    assert audit.adaln_curve_grid == 1025
+    assert audit.has_s3_corrector is True
+
+
+def test_stage2_dynamic_admission_evicts_clip_on_24g_overlap_and_skips_cfg_double_unload(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import types
+    orbit_root = ROOT.parent / "orbit-x2v"
+    if orbit_root.is_dir() and str(orbit_root) not in sys.path:
+        monkeypatch.syspath_prepend(str(orbit_root))
+    import nodes as nodes_mod
+    from orbit_x2v.dense.stage_admission import GIB
+
+    # 1. Resident 9.29 GiB DiT with a stock 15 GiB CLIP in mm.current_loaded_models on a 24 GiB GPU
+    evict_calls: list[tuple[int, object]] = []
+
+    class _FakeClipModel:
+        load_device = torch.device("cpu")
+
+    class _FakeLoadedClip:
+        def __init__(self, mem_bytes: int) -> None:
+            self.model = _FakeClipModel()
+            self.device = torch.device("cpu")
+            self._mem = mem_bytes
+
+        def model_loaded_memory(self) -> int:
+            return self._mem
+
+    class _FakeMM:
+        def __init__(self, clip_bytes: int, total_bytes: int) -> None:
+            self.current_loaded_models = [_FakeLoadedClip(clip_bytes)]
+            self._total = total_bytes
+            self.soft_empty_calls = 0
+
+        def get_total_memory(self, _dev) -> int:
+            return self._total
+
+        def free_memory(self, memory_required: int, dev, keep_loaded=()) -> None:
+            evict_calls.append((int(memory_required), len(list(keep_loaded))))
+            self.current_loaded_models = [lm for lm in self.current_loaded_models if lm in keep_loaded]
+
+        def soft_empty_cache(self) -> None:
+            self.soft_empty_calls += 1
+
+    fake_mm = _FakeMM(clip_bytes=15 * GIB, total_bytes=24 * GIB)
+    fake_comfy = sys.modules.get("comfy") or types.ModuleType("comfy")
+    monkeypatch.setitem(sys.modules, "comfy", fake_comfy)
+    monkeypatch.setattr(fake_comfy, "model_management", fake_mm, raising=False)
+    monkeypatch.setitem(sys.modules, "comfy.model_management", fake_mm)
+
+    class _DummyDM(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocks = torch.nn.ModuleList([torch.nn.Linear(4, 4)])
+
+    class _DummyMP:
+        def __init__(self) -> None:
+            self.model = types.SimpleNamespace(diffusion_model=_DummyDM())
+            self.load_device = torch.device("cpu")
+            self.patches = {}
+            self.patches_uuid = None
+            self.load_calls = 0
+
+        def model_size(self) -> int:
+            return int(9.29 * GIB)
+
+        def load(self, *args, **kwargs):
+            self.load_calls += 1
+            return None
+
+        def unpatch_model(self, *args, **kwargs):
+            return None
+
+        def clone(self):
+            return self
+
+    mp = _DummyMP()
+    nodes_mod._wrap_h3_nonstreamed_clone(mp)
+    mp.load(torch.device("cpu"))
+    assert mp.load_calls == 1
+    assert len(evict_calls) == 1
+    assert 0 < evict_calls[0][0] < 24 * GIB
+    assert mp._orbit_last_admission.needs_eviction is True
+    assert fake_mm.soft_empty_calls == 1
+
+    # 2. Small 4 GiB TE + 9.29 GiB DiT on 24 GiB GPU -> retains CLIP cleanly (zero eviction!)
+    evict_calls.clear()
+    fake_mm2 = _FakeMM(clip_bytes=4 * GIB, total_bytes=24 * GIB)
+    monkeypatch.setattr(fake_comfy, "model_management", fake_mm2, raising=False)
+    monkeypatch.setitem(sys.modules, "comfy.model_management", fake_mm2)
+    mp2 = _DummyMP()
+    nodes_mod._wrap_h3_nonstreamed_clone(mp2)
+    mp2.load(torch.device("cpu"))
+    assert len(evict_calls) == 0
+    assert mp2._orbit_last_admission.needs_eviction is False
+    assert len(fake_mm2.current_loaded_models) == 1
+
+    # 3. OrbitX2VLoadTextEncoder(unload_after_encode="auto") on 24 GiB retains TE across CFG pos+neg encodes
+    from orbit_x2v.plugins.hardware_probe import (
+        AcceleratorDevice,
+        HardwareSnapshot,
+        HostMemorySnapshot,
+    )
+
+    fake_hw = HardwareSnapshot(
+        backend="cuda",
+        vendor="nvidia",
+        topology_kind="single_discrete",
+        devices=(
+            AcceleratorDevice(
+                vendor="nvidia",
+                backend="cuda",
+                index=0,
+                name="Fake 24G",
+                vram_total_gib=24.0,
+                vram_free_gib=23.0,
+                arch_version=(8, 6),
+            ),
+        ),
+        host=HostMemorySnapshot(
+            ram_total_gib=64.0,
+            ram_available_gib=48.0,
+            effective_available_gib=48.0,
+        ),
+    )
+    monkeypatch.setattr("orbit_x2v.plugins.hardware_probe.probe_hardware", lambda measure_bandwidth=False: fake_hw)
+    clip_file = tmp_path / "te32b.safetensors"
+    clip_file.write_bytes(b"\x00" * 1024)
+    monkeypatch.setitem(
+        sys.modules,
+        "folder_paths",
+        types.SimpleNamespace(
+            get_filename_list=lambda _k: ["te32b.safetensors"],
+            get_full_path=lambda _k, _n: str(clip_file),
+            get_full_path_or_raise=lambda _k, _n: str(clip_file),
+            get_folder_paths=lambda _k: [],
+        ),
+    )
+    clip_events: list[str] = []
+
+    class _CfgClip:
+        class _P:
+            offload_device = torch.device("cpu")
+
+            def unpatch_model(self, *a, **k):
+                clip_events.append("unload")
+
+        patcher = _P()
+
+        def tokenize(self, s):
+            return s
+
+        def encode_from_tokens_scheduled(self, t):
+            clip_events.append(f"encode:{t}")
+            return [[torch.ones((1, 2, 5120)), {}]]
+
+    monkeypatch.setitem(
+        sys.modules,
+        "nodes",
+        types.SimpleNamespace(CLIPLoader=lambda: types.SimpleNamespace(load_clip=lambda *_a, **_kw: (_CfgClip(),))),
+    )
+    te_node = nodes_mod.OrbitX2VLoadTextEncoder()
+    clip_out, info_raw = te_node.load_text_encoder(
+        mode="fidelity_32b",
+        preserve_fidelity=True,
+        clip_name="te32b.safetensors",
+        unload_after_encode="auto",
+    )
+    info = json.loads(info_raw)
+    assert info["unload_after_encode_active"] is False
+    assert info["unload_after_encode_reason"] == "deferred_to_stage2_admission"
+    clip_out.encode_from_tokens_scheduled("pos")
+    clip_out.encode_from_tokens_scheduled("neg")
+    assert clip_events == ["encode:pos", "encode:neg"]
+
+
+def test_v053_platos_key_vace_cache_fasth3_meta_and_workflows(tmp_path: Path, monkeypatch) -> None:
+    """Verify Qwen3.5-9B Plato's Key auto-discovery, VaceHintStepCache wiring, FastH3 metadata, hints, and new UI workflows."""
+    import types
+    orbit_root = ROOT.parent / "orbit-x2v"
+    if orbit_root.is_dir() and str(orbit_root) not in sys.path:
+        monkeypatch.syspath_prepend(str(orbit_root))
+    import nodes as nodes_mod
+    from safetensors.torch import save_file
+
+    # 1. Plato's Key Qwen3.5-9B + pk_lora_vision auto-discovery
+    te_root = tmp_path / "text_encoders"
+    qwen9b_dir = te_root / "Qwen3.5-9B"
+    qwen9b_dir.mkdir(parents=True)
+    (qwen9b_dir / "config.json").write_text('{"model_type": "qwen3_5"}', encoding="utf-8")
+    pk_file = te_root / "pk_lora_vision_qwen35_9b.safetensors"
+    save_file({"proj.weight": torch.zeros((2, 2), dtype=torch.float16)}, str(pk_file))
+    monkeypatch.setattr(nodes_mod, "_collect_comfy_search_roots", lambda _kind, **_kw: [te_root])
+    resolved_donor, resolved_proj, auto_used = nodes_mod._resolve_lightweight_encoder_assets("", "")
+    assert auto_used is True
+    assert resolved_donor == str(qwen9b_dir.resolve())
+    assert resolved_proj == str(pk_file.resolve())
+
+    # 2. VaceHintStepCache auto-wiring for vace_blocks when step_cache_thresh > 0
+    class _DummyVaceDM(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.blocks = torch.nn.ModuleList([torch.nn.Linear(8, 8)])
+            self.vace_blocks = torch.nn.ModuleList([torch.nn.Linear(8, 8)])
+
+    dummy_vace_dm = _DummyVaceDM()
+    dummy_mp = types.SimpleNamespace(
+        model=types.SimpleNamespace(diffusion_model=dummy_vace_dm),
+        load_device=torch.device("cpu"),
+        model_size=lambda: 1024,
+    )
+    fake_folder_paths = types.SimpleNamespace(get_full_path_or_raise=lambda *_a, **_k: str(tmp_path / "wan22_vace.safetensors"))
+    monkeypatch.setitem(sys.modules, "folder_paths", fake_folder_paths)
+    monkeypatch.setattr("orbit_x2v.dense.loader.load_pruned_diffusion_model", lambda *_a, **_k: dummy_mp)
+    monkeypatch.setattr("orbit_x2v.dense.step_cache.install_dense_step_cache", lambda *_a, **_k: object())
+    monkeypatch.setattr(nodes_mod, "_wrap_h3_nonstreamed_clone", lambda *_a, **_k: None)
+    _dit_mp, dit_info = nodes_mod._load_dit_model_common(
+        unet_name="wan22_vace_a14b.safetensors",
+        step_cache_thresh=0.08,
+        runtime_paradigm="uma_resident",
+    )
+    assert dit_info["step_cache_mode"] == "vace_hint_cache"
+    assert hasattr(dummy_mp, "_orbit_vace_step_cache")
+
+    # 3. _build_dit_compatibility_hints & OrbitX2VApplyFastH3Preset metadata passthrough
+    ltx_hints = nodes_mod._build_dit_compatibility_hints("ltx2_av_dit", "ltx-2.5-22b.safetensors", 16.0)
+    assert ltx_hints and "16 GB" in ltx_hints[0] and "Roadmap" not in ltx_hints[0]
+    fh_hints = nodes_mod._build_dit_compatibility_hints("minimax_h3_dense", "fasth3_omni_8step.safetensors", 16.0)
+    assert any("OrbitX2VApplyFastH3Preset" in h for h in fh_hints)
+
+    class _FakeFastH3DM:
+        _orbit_ckpt_path = "custom_renamed_model.safetensors"
+        _orbit_ckpt_metadata = {"fasth3_variant": "preview_4step"}
+
+        def state_dict(self):
+            return {"blocks.0.attn.qkv.weight": torch.zeros(1), "blocks.0.attn.to_gate_compress.weight": torch.zeros(1)}
+
+    fh_mp = types.SimpleNamespace(
+        model=types.SimpleNamespace(diffusion_model=_FakeFastH3DM()),
+        get_model_object=lambda _n: None,
+    )
+    _, _, _, fh_cfg, fh_info_raw = nodes_mod.OrbitX2VApplyFastH3Preset().apply_fasth3(
+        fh_mp, variant="auto", attention_backend="auto"
+    )
+    fh_info = json.loads(fh_info_raw)
+    assert fh_cfg == 1.0
+    assert fh_info["variant"] == "preview_4step"
+    assert fh_info["has_vsa_gates"] is True
+
+    # 4. Validate the 2 new UI workflows (structure, links, widgets_values)
+    ui_dir = ROOT / "example_workflows" / "ui"
+    for wf_name, expected_nodes in (
+        ("fasth3_omni_8step_16g.json", {"OrbitX2VLoadH3UNET", "OrbitX2VApplyFastH3Preset", "OrbitX2VLoadTextEncoder", "SamplerCustomAdvanced"}),
+        ("minimini_h3_platos_key_qwen35_9b_12g.json", {"OrbitX2VLoadDiT", "OrbitX2VApplyPiH3Adapter", "OrbitX2VLoadTextEncoder", "SamplerCustomAdvanced"}),
+    ):
+        ui_wf = json.loads((ui_dir / wf_name).read_text(encoding="utf-8"))
+        assert {"nodes", "links", "version"} <= set(ui_wf.keys())
+        node_ids = {n["id"] for n in ui_wf["nodes"]}
+        for lk in ui_wf["links"]:
+            assert lk[1] in node_ids and lk[3] in node_ids
+        assert expected_nodes <= {n["type"] for n in ui_wf["nodes"]}
+        assert "/path/to/" not in (ui_dir / wf_name).read_text(encoding="utf-8")
+
+
+
 
 
