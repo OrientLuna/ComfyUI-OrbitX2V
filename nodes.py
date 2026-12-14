@@ -742,6 +742,12 @@ class OrbitX2VHardwareProbe:
                 key: recommend_best_plan(snap, get_builtin_workload_spec(key)).to_dict()
                 for key in ("minimax_h3_svdq_576p", "minimax_h3_svdq_1080p", "lingbot_moe_30b")
             }
+            try:
+                from orbit_x2v.dense.text_encoder import recommend_stage1_encoder
+
+                payload["recommended_stage1_encoder"] = recommend_stage1_encoder(snap)
+            except Exception:
+                pass
         except Exception as exc:
             payload["hardware_snapshot"] = {"status": "unavailable", "reason": str(exc)}
         return (json.dumps(payload, indent=2),)
@@ -4218,7 +4224,7 @@ class OrbitX2VLoadTextEncoder:
         if req_mode == "auto":
             chosen_mode = "fidelity_32b"
             if not bool(preserve_fidelity):
-                if float(eff_vram) <= 10.5:
+                if float(eff_vram) <= 12.5:
                     try:
                         _resolve_lightweight_encoder_assets(donor_model_path, projection_path)
                         chosen_mode = "lightweight_plato"
@@ -4261,8 +4267,9 @@ class OrbitX2VLoadTextEncoder:
                     "Stage-1 fidelity_32b text encoder rejected under current memory/VRAM budget "
                     "(preserve_fidelity=True prevents silent quality downgrade).\n"
                     "当前显存/内存预算不足以运行保真 32B Stage-1 编码器，且 preserve_fidelity=True 已拒绝静默降级。\n"
-                    "Fix / 处理建议：将 mode 设为 `lightweight_plato` 且 `preserve_fidelity=False` 并填写 "
-                    "`donor_model_path` 与 `projection_path`，或改用更低分辨率工作流 / 释放宿主内存。\n"
+                    "Fix / 处理建议：在 `OrbitX2VLoadTextEncoder` 将 `mode` 设为 `lightweight_plato` 并关闭 `preserve_fidelity=False` "
+                    "（`donor_model_path`/`projection_path` 留空即可自动扫描 `ComfyUI/models/text_encoders/` 内的 Plato's Key 权重），"
+                    "或直接拖入 `example_workflows/ui/minimini_h3_platos_key_qwen35_9b_12g.json`。\n"
                     f"Details: {exc}"
                 ) from exc
 
