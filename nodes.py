@@ -338,7 +338,7 @@ class OrbitX2VLingBotLoader:
             raise RuntimeError(
                 "Missing 'orbit-x2v' package or LingBot runtime dependency / 未检测到 orbit-x2v 引擎包或 LingBot 依赖。\n"
                 "请在当前 ComfyUI Python 环境中安装：\n"
-                "  pip install \"orbit-x2v>=0.5.0\"  （或运行 pip install -r requirements.txt）\n"
+                "  pip install \"orbit-x2v>=0.5.4\"  （或运行 pip install -r requirements.txt）\n"
                 f"原始错误 / Underlying error: {exc}"
             ) from exc
 
@@ -1872,7 +1872,13 @@ def _init_streamer_with_cuda_checkpoint(
     for attempt in range(3):
         oom_backoff = False
         try:
-            streamer = FixedSlotBlockStreamer(dm_cur, keep_gpu_blocks=eff_keep, device=dev)
+            streamer_kw: dict[str, Any] = {"keep_gpu_blocks": eff_keep, "device": dev}
+            try:
+                if "auto_rebind" in inspect.signature(FixedSlotBlockStreamer).parameters:
+                    streamer_kw["auto_rebind"] = True
+            except (TypeError, ValueError):
+                pass
+            streamer = FixedSlotBlockStreamer(dm_cur, **streamer_kw)
         except RuntimeError as exc:
             is_oom = (oom_exc_cls is not None and isinstance(exc, oom_exc_cls)) or (
                 "out of memory" in str(exc).lower()
@@ -2606,7 +2612,7 @@ def _load_dit_model_common(
         from orbit_x2v.uma import install_uma_mem_info_patch, resolve_runtime_policy
     except ImportError as exc:
         raise RuntimeError(
-            "Missing 'orbit-x2v>=0.5.0' dense loader runtime / 缺少 orbit-x2v>=0.5.0 引擎包。\n"
+            "Missing 'orbit-x2v>=0.5.4' dense loader runtime / 缺少 orbit-x2v>=0.5.4 引擎包。\n"
             "请在当前 ComfyUI Python 环境中执行：\n"
             "  pip install -r custom_nodes/ComfyUI-OrbitX2V/requirements.txt\n"
             f"原始错误 / Underlying error: {exc}"
@@ -2898,6 +2904,17 @@ def _build_dit_compatibility_hints(
                 "FastH3 / FastH3-Omni detected: connect `OrbitX2VApplyFastH3Preset` (`video_sigmas` -> `SamplerCustomAdvanced`, `BasicGuider` CFG=1.0). "
                 "/ 检测到 FastH3 / FastH3-Omni：请连接 `OrbitX2VApplyFastH3Preset`（`video_sigmas` 接入采样器，配合 `BasicGuider` CFG=1.0）。"
             )
+        if "triprism" in uname:
+            hints.append(
+                "TriPrism detected: run 8 steps with `BasicScheduler(simple, 8)` + `KSamplerSelect(euler)` + `BasicGuider` (CFG=1.0); "
+                "on 12 GB GPUs pair with `Plato's Key` Stage-1 (`Qwen3.5-9B INT8`). "
+                "/ 检测到 TriPrism 8 步版：请用 `BasicScheduler(simple, 8)` + `euler` + `BasicGuider`（CFG=1.0）；12 GB 显卡请搭配 `Plato's Key` Stage-1。"
+            )
+        if "nvfp4" in uname:
+            hints.append(
+                "NVFP4 checkpoint detected: native FP4 execution targets Blackwell (`sm_120/121`) with `comfy-kitchen >= 0.2.42` (20 steps `euler`/`simple`). "
+                "/ 检测到 NVFP4 权重：原生 FP4 算子面向 Blackwell（`sm_120/121`）+ `comfy-kitchen >= 0.2.42`（20 步 `euler`/`simple`）。"
+            )
         if 0.0 < vram <= 12.5:
             hints.append(
                 "On 10–12 GB GPUs, use `OrbitX2VLoadTextEncoder` (`Plato's Key` `Qwen3.5-9B INT8` / `Qwen3.5-2B BF16` or `Qwen3-VL-8B + ClipProj`) "
@@ -3132,7 +3149,7 @@ class OrbitX2VApplySVDQuantLoRA:
             from orbit_x2v.dense.loader import SVDQuantLoRAReport, apply_lora_to_svdquant_model  # noqa: F401
         except ImportError as exc:
             raise RuntimeError(
-                "Missing 'orbit-x2v>=0.5.0' dense LoRA runtime / 缺少 orbit-x2v>=0.5.0 LoRA 运行时。"
+                "Missing 'orbit-x2v>=0.5.4' dense LoRA runtime / 缺少 orbit-x2v>=0.5.4 LoRA 运行时。"
             ) from exc
 
         lora_path = folder_paths.get_full_path_or_raise("loras", lora_name)
@@ -3198,7 +3215,7 @@ class OrbitX2VLoRALoader:
             from orbit_x2v.dense.loader import apply_lora_to_svdquant_model  # noqa: F401
         except ImportError as exc:
             raise RuntimeError(
-                "Missing 'orbit-x2v>=0.5.0' dense LoRA runtime / 缺少 orbit-x2v>=0.5.0 LoRA 运行时。"
+                "Missing 'orbit-x2v>=0.5.4' dense LoRA runtime / 缺少 orbit-x2v>=0.5.4 LoRA 运行时。"
             ) from exc
 
         lora_path = folder_paths.get_full_path_or_raise("loras", lora_name)

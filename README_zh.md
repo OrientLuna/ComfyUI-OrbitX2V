@@ -1,4 +1,4 @@
-# ComfyUI-OrbitX2V（中文安装与使用指南 · `v0.5.3`）
+# ComfyUI-OrbitX2V（中文安装与使用指南 · `v0.5.4`）
 
 [English](README.md) | **简体中文**
 
@@ -72,7 +72,10 @@ pip install git+https://github.com/Disty0/sdnq.git
 | [`example_workflows/ui/minimini_h3_fidelity_native_lora.json`](example_workflows/ui/minimini_h3_fidelity_native_lora.json) | UI 画布 | `MiniMini-H3` 配合原生 `LoraLoaderModelOnly` 无损旁路与 `fidelity_32b` 编码 |
 | [`example_workflows/ui/minimini_h3_tight_vram_pi_h3_dwd.json`](example_workflows/ui/minimini_h3_tight_vram_pi_h3_dwd.json) | UI 画布 | 紧张显存 `10 GB` `MiniMini-H3`（`Qwen3-VL-8B` NF4/INT8 轻量编码 + `pi-H3` 4 步 DWD 直出头） |
 | [`example_workflows/ui/minimini_h3_platos_key_qwen35_9b_12g.json`](example_workflows/ui/minimini_h3_platos_key_qwen35_9b_12g.json) | UI 画布 | `12 GB+` `MiniMini-H3 FL2VA v1.1` + 自动发现 `Plato's Key`（`Qwen3.5-9B INT8`）+ `pi-H3` 4 步 DWD |
-| [`example_workflows/ui/fasth3_omni_8step_16g.json`](example_workflows/ui/fasth3_omni_8step_16g.json) | UI 画布 | `FastH3-Omni` 8 步极速出图（接入 `OrbitX2VApplyFastH3Preset` 解耦音视频 sigma 调度） |
+| [`example_workflows/ui/fasth3_omni_8step_16g.json`](example_workflows/ui/fasth3_omni_8step_16g.json) | UI 画布 | `MiniMini-H3-FastOmni`（`W4A8+SVDQ32`）8 步解耦音视频 sigma 调度（`16 GB+`；`12 GB` 需 `Plato's Key`） |
+| [`example_workflows/ui/minimini_h3_triprism_8step_16g.json`](example_workflows/ui/minimini_h3_triprism_8step_16g.json) | UI 画布 | `MiniMini-H3-TriPrism`（`Mixed-W6W4+SVDQ32`）8 步免 CFG 出图（`16 GB+`；`12 GB` 需 `Plato's Key`） |
+| [`example_workflows/ui/minimini_h3_nvfp4_blackwell_16g.json`](example_workflows/ui/minimini_h3_nvfp4_blackwell_16g.json) | UI 画布 | `MiniMini-H3-NVFP4` Blackwell `sm_120+` 原生 20 步工作流（`16 GB`） |
+| [`example_workflows/ui/minimini_ltx25_22b_16g_2stage.json`](example_workflows/ui/minimini_ltx25_22b_16g_2stage.json) | UI 画布 | `MiniMini-LTX2.5-22B`（`Mixed-W6W4+SVDQ32` + `Gemma-4-12B INT8`）两阶段 `x2` `1024p` 工作流（`16 GB+`） |
 | [`example_workflows/ui/wan22_tight_vram_zero_swap_stream.json`](example_workflows/ui/wan22_tight_vram_zero_swap_stream.json) | UI 画布 | `Wan2.2 14B` 零 Swap 紧内存/极低显存 2 槽流式模板 |
 | [`example_workflows/ui/minimini_h3_image_16g.json`](example_workflows/ui/minimini_h3_image_16g.json) | UI 画布 | `MiniMax-H3-Image` 生图工作流（对应 API 版 `minimini_h3_image_16g_api.json`） |
 | [`example_workflows/ui/minimini_h3_ref2va_16g.json`](example_workflows/ui/minimini_h3_ref2va_16g.json) | UI 画布 | `MiniMini-H3-Ref2VA v1.1` 全宽 `50B` 多图 / 音视频参考生成 |
@@ -82,7 +85,7 @@ pip install git+https://github.com/Disty0/sdnq.git
 
 ### 运行环境提醒
 
-- 核心依赖：**`orbit-x2v >= 0.5.3`** 与 **`comfy-kitchen >= 0.2.42`**；加载 `MiniMini-H3`（`w3a8_int8` / `asym_w4a8_int8`）需搭配 **支持 `w3a8_int8` 的 ComfyUI**（`>= 0.47.0`）。
+- 核心依赖：**`orbit-x2v >= 0.5.4`** 与 **`comfy-kitchen >= 0.2.42`**；加载 `MiniMini-H3`（`w3a8_int8` / `asym_w4a8_int8`）需搭配 **支持 `w3a8_int8` 的 ComfyUI**（`>= 0.47.0`）。
 - 当前主运行时面向 **CUDA**；非 CUDA 加速卡（`ROCm` / `NPU` / `MPS` / `XPU`）**暂不可用**（仅保留抽象接口）。
 - 一站式双 UNET `Regen2K` 工作流建议 **`>32 GB` 宿主内存**；`≤32 GB` 内存请拆为两段或使用 `orbit-x2v dense` CLI。
 - `OrbitX2VLingBotLoader` / `Sampler` 为复用管线会在 CPU 暂留编码器与 VAE（建议 `~30 GB` 内存）；`20–32 GB` 紧内存请改用 `orbit-x2v run` CLI。
@@ -112,6 +115,6 @@ pip install git+https://github.com/Disty0/sdnq.git
 | `≤32G` 内存跑一站式 `minimini_h3_regen2k_1080p_balanced.json` 被杀进程 | 单进程同时滞留双阶段模型与编码器超出物理内存 | 拆为两段运行或改用 `orbit-x2v dense` CLI |
 | 拖入 `api/` 下工作流无反应 | 导入了 API 格式 JSON | 请拖入 **`example_workflows/ui/`** 下的文件；API 格式需在 Dev Mode 点击 *Load (API Format)* |
 | 下载模型卡死或 `ConnectTimeout` | 无法直连 `huggingface.co` | 将 `hf_mirror` 选为 `https://hf-mirror.com (China Mirror)` 或填写本地模型路径 |
-| `Missing 'orbit-x2v>=0.5.0'` | 未安装核心引擎或版本过低 | 在 **ComfyUI 同一个 Python 环境** 下执行 `pip install -U "orbit-x2v>=0.5.0"` |
+| `Missing 'orbit-x2v>=0.5.4'` | 未安装核心引擎或版本过低 | 在 **ComfyUI 同一个 Python 环境** 下执行 `pip install -U "orbit-x2v>=0.5.4"` |
 | 缺 `lingbot_video` 或 `sdnq` | 未安装 SDNQ 支持 | 运行 `pip install git+https://github.com/Disty0/sdnq.git` |
 | 切换分辨率后显存报错 | 上次模型仍驻留显存 | 在 `Sampler` 勾选 `release_after = True` 或点击 ComfyUI 的 **Free** |

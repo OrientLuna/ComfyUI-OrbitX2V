@@ -4331,11 +4331,14 @@ def test_v053_platos_key_vace_cache_fasth3_meta_and_workflows(tmp_path: Path, mo
     assert fh_info["variant"] == "preview_4step"
     assert fh_info["has_vsa_gates"] is True
 
-    # 4. Validate the 2 new UI workflows (structure, links, widgets_values)
+    # 4. Validate the new UI workflows (structure, links, widgets_values)
     ui_dir = ROOT / "example_workflows" / "ui"
     for wf_name, expected_nodes in (
         ("fasth3_omni_8step_16g.json", {"OrbitX2VLoadH3UNET", "OrbitX2VApplyFastH3Preset", "OrbitX2VLoadTextEncoder", "SamplerCustomAdvanced"}),
         ("minimini_h3_platos_key_qwen35_9b_12g.json", {"OrbitX2VLoadDiT", "OrbitX2VApplyPiH3Adapter", "OrbitX2VLoadTextEncoder", "SamplerCustomAdvanced"}),
+        ("minimini_h3_triprism_8step_16g.json", {"OrbitX2VLoadH3UNET", "OrbitX2VLoadTextEncoder", "BasicGuider", "SamplerCustomAdvanced"}),
+        ("minimini_h3_nvfp4_blackwell_16g.json", {"OrbitX2VLoadH3UNET", "OrbitX2VLoadTextEncoder", "BasicGuider", "SamplerCustomAdvanced"}),
+        ("minimini_ltx25_22b_16g_2stage.json", {"OrbitX2VLoadDiT", "CLIPLoader", "LatentUpscaleModelLoader", "SamplerCustomAdvanced", "VAEDecodeTiled"}),
     ):
         ui_wf = json.loads((ui_dir / wf_name).read_text(encoding="utf-8"))
         assert {"nodes", "links", "version"} <= set(ui_wf.keys())

@@ -12,10 +12,10 @@
       "mode": 0,
       "inputs": [],
       "outputs": [{"name": "model", "type": "MODEL", "links": [1]}],
-      "title": "OrbitX2V Load FastH3-Omni (QAD-NVFP4 / GPTQ / Mixed W6W4)",
+      "title": "OrbitX2V Load MiniMini-H3-FastOmni (12.1 GiB W4A8+SVDQ32)",
       "properties": {"Node name for S&R": "OrbitX2VLoadH3UNET"},
       "widgets_values": [
-        "fasth3_omni_8step_mixed_w6_w4_svdq32.safetensors",
+        "fasth3_omni_8step_w4a8_svdq32_distilled.safetensors",
         "default",
         8,
         0,

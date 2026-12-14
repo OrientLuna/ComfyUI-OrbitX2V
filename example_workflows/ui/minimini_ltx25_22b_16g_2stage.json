@@ -1,0 +1,435 @@
+{
+  "last_node_id": 23,
+  "last_link_id": 27,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "OrbitX2VLoadDiT",
+      "pos": [0, 60],
+      "size": [420, 230],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {"name": "model", "type": "MODEL", "links": [10, 19]},
+        {"name": "model_info_json", "type": "STRING", "links": []}
+      ],
+      "title": "OrbitX2V Load MiniMini-LTX2.5-22B (13.7 GiB Mixed-W6W4)",
+      "properties": {"Node name for S&R": "OrbitX2VLoadDiT"},
+      "widgets_values": [
+        "ltx-2.5-22b-distilled-mixed-w6w4-svdq32.safetensors",
+        "auto",
+        "default",
+        8,
+        0,
+        "auto",
+        -1,
+        false,
+        0.0
+      ]
+    },
+    {
+      "id": 2,
+      "type": "CLIPLoader",
+      "pos": [0, 330],
+      "size": [420, 110],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [{"name": "CLIP", "type": "CLIP", "links": [1, 2]}],
+      "title": "Gemma-4-12B LTX-2.5 INT8-ConvRot (type=ltxv)",
+      "properties": {"Node name for S&R": "CLIPLoader"},
+      "widgets_values": [
+        "gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors",
+        "ltxv",
+        "default"
+      ]
+    },
+    {
+      "id": 3,
+      "type": "VAELoader",
+      "pos": [0, 480],
+      "size": [420, 60],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [{"name": "VAE", "type": "VAE", "links": [6, 15, 22]}],
+      "title": "LTX-2.5 Video VAE",
+      "properties": {"Node name for S&R": "VAELoader"},
+      "widgets_values": ["ltx-2.5-video-vae-bf16.safetensors"]
+    },
+    {
+      "id": 4,
+      "type": "LTXVAudioVAELoader",
+      "pos": [0, 580],
+      "size": [420, 60],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [{"name": "AUDIO_VAE", "type": "VAE", "links": [8, 24]}],
+      "title": "LTX-2.5 Audio VAE",
+      "properties": {"Node name for S&R": "LTXVAudioVAELoader"},
+      "widgets_values": ["ltx-2.5-audio-vae-bf16.safetensors"]
+    },
+    {
+      "id": 5,
+      "type": "LatentUpscaleModelLoader",
+      "pos": [0, 680],
+      "size": [420, 60],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [{"name": "UPSCALE_MODEL", "type": "LATENT_UPSCALE_MODEL", "links": [14]}],
+      "title": "LTX-2.5 x2 Spatial Upscaler",
+      "properties": {"Node name for S&R": "LatentUpscaleModelLoader"},
+      "widgets_values": ["ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors"]
+    },
+    {
+      "id": 6,
+      "type": "LoadImage",
+      "pos": [0, 780],
+      "size": [320, 310],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {"name": "IMAGE", "type": "IMAGE", "links": [7]},
+        {"name": "MASK", "type": "MASK", "links": null}
+      ],
+      "title": "Start Keyframe (1536x896 / 1024p)",
+      "properties": {"Node name for S&R": "LoadImage"},
+      "widgets_values": ["first_frame_1536x896.png", "image"]
+    },
+    {
+      "id": 7,
+      "type": "CLIPTextEncode",
+      "pos": [480, 60],
+      "size": [420, 140],
+      "flags": {},
+      "order": 6,
+      "mode": 0,
+      "inputs": [{"name": "clip", "type": "CLIP", "link": 1}],
+      "outputs": [{"name": "CONDITIONING", "type": "CONDITIONING", "links": [3]}],
+      "title": "Positive Prompt",
+      "properties": {"Node name for S&R": "CLIPTextEncode"},
+      "widgets_values": [
+        "Cinematographic rainy night parkour runner leaping across glowing neon rooftops, crisp atmospheric depth and wet reflections."
+      ]
+    },
+    {
+      "id": 8,
+      "type": "CLIPTextEncode",
+      "pos": [480, 230],
+      "size": [420, 100],
+      "flags": {},
+      "order": 7,
+      "mode": 0,
+      "inputs": [{"name": "clip", "type": "CLIP", "link": 2}],
+      "outputs": [{"name": "CONDITIONING", "type": "CONDITIONING", "links": [4]}],
+      "title": "Negative Prompt (empty for distilled)",
+      "properties": {"Node name for S&R": "CLIPTextEncode"},
+      "widgets_values": [""]
+    },
+    {
+      "id": 9,
+      "type": "LTXVConditioning",
+      "pos": [480, 360],
+      "size": [320, 90],
+      "flags": {},
+      "order": 8,
+      "mode": 0,
+      "inputs": [
+        {"name": "positive", "type": "CONDITIONING", "link": 3},
+        {"name": "negative", "type": "CONDITIONING", "link": 4}
+      ],
+      "outputs": [
+        {"name": "positive", "type": "CONDITIONING", "links": [11, 20]},
+        {"name": "negative", "type": "CONDITIONING", "links": []}
+      ],
+      "title": "LTXVConditioning (24 fps)",
+      "properties": {"Node name for S&R": "LTXVConditioning"},
+      "widgets_values": [24.0]
+    },
+    {
+      "id": 10,
+      "type": "EmptyLTXVLatentVideo",
+      "pos": [480, 490],
+      "size": [320, 130],
+      "flags": {},
+      "order": 9,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [{"name": "LATENT", "type": "LATENT", "links": [5]}],
+      "title": "Base Latent (768x448x49f -> x2 1536x896)",
+      "properties": {"Node name for S&R": "EmptyLTXVLatentVideo"},
+      "widgets_values": [768, 448, 49, 1]
+    },
+    {
+      "id": 11,
+      "type": "LTXVImgToVideoInplace",
+      "pos": [860, 490],
+      "size": [320, 130],
+      "flags": {},
+      "order": 10,
+      "mode": 0,
+      "inputs": [
+        {"name": "vae", "type": "VAE", "link": 6},
+        {"name": "image", "type": "IMAGE", "link": 7},
+        {"name": "latent", "type": "LATENT", "link": 5}
+      ],
+      "outputs": [{"name": "latent", "type": "LATENT", "links": [9]}],
+      "title": "Condition Start Frame",
+      "properties": {"Node name for S&R": "LTXVImgToVideoInplace"},
+      "widgets_values": [1.0, true]
+    },
+    {
+      "id": 12,
+      "type": "LTXVEmptyLatentAudio",
+      "pos": [480, 660],
+      "size": [320, 110],
+      "flags": {},
+      "order": 11,
+      "mode": 0,
+      "inputs": [{"name": "audio_vae", "type": "VAE", "link": 8}],
+      "outputs": [{"name": "Latent", "type": "LATENT", "links": [12]}],
+      "title": "Empty Audio Latent (49f, 24 fps)",
+      "properties": {"Node name for S&R": "LTXVEmptyLatentAudio"},
+      "widgets_values": [49, 24, 1]
+    },
+    {
+      "id": 13,
+      "type": "LTXVConcatAVLatent",
+      "pos": [860, 660],
+      "size": [280, 80],
+      "flags": {},
+      "order": 12,
+      "mode": 0,
+      "inputs": [
+        {"name": "video_latent", "type": "LATENT", "link": 9},
+        {"name": "audio_latent", "type": "LATENT", "link": 12}
+      ],
+      "outputs": [{"name": "latent", "type": "LATENT", "links": [13]}],
+      "title": "Concat AV Latent (Stage-2a Base)",
+      "properties": {"Node name for S&R": "LTXVConcatAVLatent"},
+      "widgets_values": []
+    },
+    {
+      "id": 14,
+      "type": "BasicGuider",
+      "pos": [960, 60],
+      "size": [260, 60],
+      "flags": {},
+      "order": 13,
+      "mode": 0,
+      "inputs": [
+        {"name": "model", "type": "MODEL", "link": 10},
+        {"name": "conditioning", "type": "CONDITIONING", "link": 11}
+      ],
+      "outputs": [{"name": "GUIDER", "type": "GUIDER", "links": [27]}],
+      "title": "BasicGuider (Base CFG 1.0)",
+      "properties": {"Node name for S&R": "BasicGuider"},
+      "widgets_values": []
+    },
+    {
+      "id": 15,
+      "type": "SamplerCustomAdvanced",
+      "pos": [1260, 60],
+      "size": [320, 180],
+      "flags": {},
+      "order": 14,
+      "mode": 0,
+      "inputs": [
+        {"name": "guider", "type": "GUIDER", "link": 27},
+        {"name": "latent_image", "type": "LATENT", "link": 13}
+      ],
+      "outputs": [
+        {"name": "output", "type": "LATENT", "links": [16]},
+        {"name": "denoised_output", "type": "LATENT", "links": null}
+      ],
+      "title": "Stage-2a Sampler (8-Step Distilled)",
+      "properties": {"Node name for S&R": "SamplerCustomAdvanced"},
+      "widgets_values": []
+    },
+    {
+      "id": 16,
+      "type": "LTXVSeparateAVLatent",
+      "pos": [1260, 280],
+      "size": [260, 80],
+      "flags": {},
+      "order": 15,
+      "mode": 0,
+      "inputs": [{"name": "av_latent", "type": "LATENT", "link": 16}],
+      "outputs": [
+        {"name": "video_latent", "type": "LATENT", "links": [17]},
+        {"name": "audio_latent", "type": "LATENT", "links": [18]}
+      ],
+      "title": "Separate AV Latent",
+      "properties": {"Node name for S&R": "LTXVSeparateAVLatent"},
+      "widgets_values": []
+    },
+    {
+      "id": 17,
+      "type": "LTXVLatentUpsampler",
+      "pos": [1260, 400],
+      "size": [300, 90],
+      "flags": {},
+      "order": 16,
+      "mode": 0,
+      "inputs": [
+        {"name": "samples", "type": "LATENT", "link": 17},
+        {"name": "upscale_model", "type": "LATENT_UPSCALE_MODEL", "link": 14},
+        {"name": "vae", "type": "VAE", "link": 15}
+      ],
+      "outputs": [{"name": "latent", "type": "LATENT", "links": [21]}],
+      "title": "x2 Spatial Latent Upscale (1024p)",
+      "properties": {"Node name for S&R": "LTXVLatentUpsampler"},
+      "widgets_values": []
+    },
+    {
+      "id": 18,
+      "type": "LTXVConcatAVLatent",
+      "pos": [1620, 280],
+      "size": [280, 80],
+      "flags": {},
+      "order": 17,
+      "mode": 0,
+      "inputs": [
+        {"name": "video_latent", "type": "LATENT", "link": 21},
+        {"name": "audio_latent", "type": "LATENT", "link": 18}
+      ],
+      "outputs": [{"name": "latent", "type": "LATENT", "links": [23]}],
+      "title": "Concat AV Latent (Stage-2b x2 Refine)",
+      "properties": {"Node name for S&R": "LTXVConcatAVLatent"},
+      "widgets_values": []
+    },
+    {
+      "id": 19,
+      "type": "BasicGuider",
+      "pos": [1620, 60],
+      "size": [260, 60],
+      "flags": {},
+      "order": 18,
+      "mode": 0,
+      "inputs": [
+        {"name": "model", "type": "MODEL", "link": 19},
+        {"name": "conditioning", "type": "CONDITIONING", "link": 20}
+      ],
+      "outputs": [{"name": "GUIDER", "type": "GUIDER", "links": [25]}],
+      "title": "BasicGuider (Refine CFG 1.0)",
+      "properties": {"Node name for S&R": "BasicGuider"},
+      "widgets_values": []
+    },
+    {
+      "id": 20,
+      "type": "SamplerCustomAdvanced",
+      "pos": [1940, 60],
+      "size": [320, 180],
+      "flags": {},
+      "order": 19,
+      "mode": 0,
+      "inputs": [
+        {"name": "guider", "type": "GUIDER", "link": 25},
+        {"name": "latent_image", "type": "LATENT", "link": 23}
+      ],
+      "outputs": [
+        {"name": "output", "type": "LATENT", "links": [26]},
+        {"name": "denoised_output", "type": "LATENT", "links": null}
+      ],
+      "title": "Stage-2b x2 Refine (3-Step)",
+      "properties": {"Node name for S&R": "SamplerCustomAdvanced"},
+      "widgets_values": []
+    },
+    {
+      "id": 21,
+      "type": "LTXVSeparateAVLatent",
+      "pos": [1940, 280],
+      "size": [260, 80],
+      "flags": {},
+      "order": 20,
+      "mode": 0,
+      "inputs": [{"name": "av_latent", "type": "LATENT", "link": 26}],
+      "outputs": [
+        {"name": "video_latent", "type": "LATENT", "links": [28]},
+        {"name": "audio_latent", "type": "LATENT", "links": [29]}
+      ],
+      "title": "Separate Final AV Latent",
+      "properties": {"Node name for S&R": "LTXVSeparateAVLatent"},
+      "widgets_values": []
+    },
+    {
+      "id": 22,
+      "type": "VAEDecodeTiled",
+      "pos": [2280, 60],
+      "size": [300, 150],
+      "flags": {},
+      "order": 21,
+      "mode": 0,
+      "inputs": [
+        {"name": "samples", "type": "LATENT", "link": 28},
+        {"name": "vae", "type": "VAE", "link": 22}
+      ],
+      "outputs": [{"name": "IMAGE", "type": "IMAGE", "links": []}],
+      "title": "Tiled Video VAE Decode (16G Safe)",
+      "properties": {"Node name for S&R": "VAEDecodeTiled"},
+      "widgets_values": [512, 64, 64, 16]
+    },
+    {
+      "id": 23,
+      "type": "LTXVAudioVAEDecode",
+      "pos": [2280, 250],
+      "size": [300, 60],
+      "flags": {},
+      "order": 22,
+      "mode": 0,
+      "inputs": [
+        {"name": "samples", "type": "LATENT", "link": 29},
+        {"name": "audio_vae", "type": "VAE", "link": 24}
+      ],
+      "outputs": [{"name": "Audio", "type": "AUDIO", "links": []}],
+      "title": "Decode LTX-2.5 Audio",
+      "properties": {"Node name for S&R": "LTXVAudioVAEDecode"},
+      "widgets_values": []
+    }
+  ],
+  "links": [
+    [1, 2, 0, 7, 0, "CLIP"],
+    [2, 2, 0, 8, 0, "CLIP"],
+    [3, 7, 0, 9, 0, "CONDITIONING"],
+    [4, 8, 0, 9, 1, "CONDITIONING"],
+    [5, 10, 0, 11, 2, "LATENT"],
+    [6, 3, 0, 11, 0, "VAE"],
+    [7, 6, 0, 11, 1, "IMAGE"],
+    [8, 4, 0, 12, 0, "VAE"],
+    [9, 11, 0, 13, 0, "LATENT"],
+    [10, 1, 0, 14, 0, "MODEL"],
+    [11, 9, 0, 14, 1, "CONDITIONING"],
+    [12, 12, 0, 13, 1, "LATENT"],
+    [13, 13, 0, 15, 1, "LATENT"],
+    [14, 5, 0, 17, 1, "LATENT_UPSCALE_MODEL"],
+    [15, 3, 0, 17, 2, "VAE"],
+    [16, 15, 0, 16, 0, "LATENT"],
+    [17, 16, 0, 17, 0, "LATENT"],
+    [18, 16, 1, 18, 1, "LATENT"],
+    [19, 1, 0, 19, 0, "MODEL"],
+    [20, 9, 0, 19, 1, "CONDITIONING"],
+    [21, 17, 0, 18, 0, "LATENT"],
+    [22, 3, 0, 22, 1, "VAE"],
+    [23, 18, 0, 20, 1, "LATENT"],
+    [24, 4, 0, 23, 1, "VAE"],
+    [25, 19, 0, 20, 0, "GUIDER"],
+    [26, 20, 0, 21, 0, "LATENT"],
+    [27, 14, 0, 15, 0, "GUIDER"],
+    [28, 21, 0, 22, 0, "LATENT"],
+    [29, 21, 1, 23, 0, "LATENT"]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {"ds": {"scale": 0.55, "offset": [40, 40]}},
+  "version": 0.4
+}
