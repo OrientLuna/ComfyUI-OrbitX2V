@@ -102,7 +102,8 @@ jobs:
           REPORT="${{ runner.temp }}/reports/compat-${{ matrix.channel }}-${{ matrix.os }}-py${{ matrix.python }}.json"
           rm -rf "$NODE_DST"
           mkdir -p "$NODE_DST"
-          git archive HEAD | tar -x -C "$NODE_DST"
+          git archive --format=zip -o "${{ runner.temp }}/node-src.zip" HEAD
+          "$PY" -m zipfile -e "${{ runner.temp }}/node-src.zip" "$NODE_DST"
           "$PY" ci/verify_real_comfyui.py \
             --comfyui-dir "$COMFY_DIR" \
             --node-dir "$NODE_DST" \
