@@ -9,6 +9,7 @@ import types
 from pathlib import Path
 
 import numpy as np
+import pytest
 import torch
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -276,17 +277,16 @@ def test_load_h3_unet_node_mocked_cpu(monkeypatch) -> None:
         def model_size(self):
             return 999
 
-        def is_dynamic(self):
-            return True
-
         def unpatch_model(self, *a, **kw):
             streamer_events.append(("orig_unpatch",))
 
-    def _fake_loader(unet_path, model_options=None, parallel_workers=8):
+    def _fake_loader(unet_path, model_options=None, parallel_workers=8, disable_dynamic=False):
         called["unet_path"] = unet_path
         called["model_options"] = dict(model_options or {})
         called["parallel_workers"] = parallel_workers
-        return _FakePatcher()
+        patcher = _FakePatcher()
+        patcher.is_dynamic = lambda: not disable_dynamic
+        return patcher
 
     def _fake_install_chunked(_patcher, chunk_size=16384):
         chunked_calls.append(chunk_size)
@@ -393,7 +393,7 @@ def test_streamer_finalize_no_strong_ref_leak_and_probe_gpu_index(monkeypatch) -
             return 1000
 
         def is_dynamic(self):
-            return True
+            return False
 
     mp = _MP()
     mp_wref = weakref.ref(mp)
@@ -478,7 +478,7 @@ def test_round3_clone_preserves_streamer_and_uma_vram_accounting(monkeypatch) ->
             return 1000
 
         def is_dynamic(self):
-            return True
+            return False
 
         def clone(self):
             c = _CloneableMP(dm=self.model.diffusion_model)
@@ -1660,7 +1660,7 @@ def test_streamed_weight_hook_updates_streamed_block_forward_and_clears_on_none(
 
 
 def test_streamed_dynamic_patcher_hooks_and_deep_clone_size_and_opts(monkeypatch, tmp_path: Path) -> None:
-    """Round-10 P2 regressions: dynamic hook method rebinding + deep clone preserves parent size (no double discount) and H3 opts."""
+    """Round-10 P2 regressions: dynamic ownership guard + deep clone preserves parent size (no double discount) and H3 opts."""
     import copy
     import orbit_x2v.dense.loader as dense_loader
     import orbit_x2v.plugins.model_registry as model_reg
@@ -1733,7 +1733,7 @@ def test_streamed_dynamic_patcher_hooks_and_deep_clone_size_and_opts(monkeypatch
     assert deep_cloned.model.diffusion_model.blocks[0].mlp.chunk_size == 128
     assert hasattr(deep_cloned.model.diffusion_model, "_orbit_step_cache_orig_run_blocks")
 
-    # Also verify ModelPatcherDynamic hook method rebinding when ComfyUI is on PYTHONPATH
+    # Dynamic patchers must retain their own class and lifecycle methods.
     try:
         import comfy.model_patcher as comfy_mp  # type: ignore
         from nodes import _attach_h3_block_streamer
@@ -1743,10 +1743,9 @@ def test_streamed_dynamic_patcher_hooks_and_deep_clone_size_and_opts(monkeypatch
         dyn_mp.load_device = torch.device("cuda", 0)
         dyn_mp.offload_device = torch.device("cpu")
         dyn_mp.size = 1000
-        _attach_h3_block_streamer(dyn_mp, dyn_mp.model.diffusion_model, keep_gpu_blocks=5)
-        assert dyn_mp.is_dynamic() is False
-        assert dyn_mp.patch_hook_weight_to_device.__func__ is comfy_mp.ModelPatcher.patch_hook_weight_to_device
-        assert dyn_mp.patch_cached_hook_weights.__func__ is comfy_mp.ModelPatcher.patch_cached_hook_weights
+        with pytest.raises(RuntimeError, match="static ModelPatcher"):
+            _attach_h3_block_streamer(dyn_mp, dyn_mp.model.diffusion_model, keep_gpu_blocks=5)
+        assert dyn_mp.is_dynamic()
     except ImportError:
         pass
 
@@ -1946,7 +1945,7 @@ def test_streamed_dynamic_detach_step_cache_and_subclass_guards(monkeypatch) -> 
             return 1000
 
         def is_dynamic(self) -> bool:
-            return True
+            return False
 
         def partially_unload(self, *_a, **_kw):
             return 0
@@ -2030,7 +2029,8 @@ def test_real_comfyui_integration_lifecycle() -> None:
     comfy_hooks = pytest.importorskip("comfy.hooks")
     pytest.importorskip("comfy.ldm.minimax.model")
 
-    from nodes import _attach_h3_block_streamer
+    # ComfyUI also has a top-level nodes.py. Use the actual plugin module.
+    _attach_h3_block_streamer = sys.modules[OrbitX2VLoadH3UNET.__module__]._attach_h3_block_streamer
     from orbit_x2v.dense.step_cache import install_dense_step_cache
 
     class _ScaleBlk(torch.nn.Module):
@@ -2082,10 +2082,14 @@ def test_real_comfyui_integration_lifecycle() -> None:
     assert static_mp.unpatch_hooks() == "custom_unpatch_hooks"
     assert static_mp.patch_hook_weight_to_device() == "custom_patch_hook_weight"
 
-    # 2. Real ModelPatcherDynamic: CUDA load_device avoids CPU reroute, forced partial load + detach unpatch hooks
+    # Reject dynamic takeover, then exercise partial load and detach on a static patcher.
     dm_dyn = _DM()
     dyn_real = comfy_mp.ModelPatcherDynamic(_BaseModelWrap(dm_dyn), torch.device("cuda", 0), cpu, size=1000)
     assert type(dyn_real) is comfy_mp.ModelPatcherDynamic
+    with pytest.raises(RuntimeError, match="static ModelPatcher"):
+        _attach_h3_block_streamer(dyn_real, dm_dyn, keep_gpu_blocks=1)
+    assert dyn_real.is_dynamic()
+    dyn_real = comfy_mp.ModelPatcher(_BaseModelWrap(dm_dyn), cpu, cpu, size=1000)
     _attach_h3_block_streamer(dyn_real, dm_dyn, keep_gpu_blocks=1)
     assert dyn_real.is_dynamic() is False
     assert dyn_real.partially_load.__func__ is comfy_mp.ModelPatcher.partially_load
@@ -3914,7 +3918,7 @@ def test_streamed_load_oom_backoff_updates_all_owners_and_clones(monkeypatch) ->
         return types.SimpleNamespace(
             keep_gpu_blocks=keep_gpu_blocks,
             device=device,
-            unload=lambda: dm_cur.blocks,
+            close=lambda: None,
             restore_host_refs=lambda: None,
             refresh_offloaded_blocks=lambda: None,
         )

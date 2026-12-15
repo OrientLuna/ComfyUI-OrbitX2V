@@ -1,19 +1,20 @@
-name: Node Unit Tests & Engine Floor
+name: Test / Unit
 
 on:
   workflow_call:
+    inputs:
+      extended:
+        type: boolean
+        default: false
 
 jobs:
   pytest:
-    name: ${{ matrix.os }} / py${{ matrix.python }}
+    name: Unit / ${{ matrix.os }} / py${{ matrix.python }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
-      max-parallel: 6
-      matrix:
-        os: [ubuntu-24.04, windows-2025]
-        python: ["3.11", "3.12", "3.13"]
+      matrix: ${{ fromJSON(inputs.extended && '{"os":["ubuntu-24.04","windows-2025"],"python":["3.11","3.12","3.13"]}' || '{"include":[{"os":"ubuntu-24.04","python":"3.12"},{"os":"windows-2025","python":"3.13"}]}') }}
 
     steps:
       - name: Check out repository
@@ -29,6 +30,9 @@ jobs:
         uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
+          cache-dependency-glob: |
+            requirements.txt
+            pyproject.toml
 
       - name: Install CPU-only PyTorch and node dependencies
         shell: bash
@@ -43,18 +47,19 @@ jobs:
         run: |
           PY="${{ steps.setup-py.outputs.python-path }}"
           "$PY" ci/check_version.py
-          "$PY" -m pytest -q -rs tests/test_nodes_cpu.py tests/test_comfyui_contracts.py --junitxml=junit-nodes.xml
+          "$PY" -m pytest -q -rs tests/test_nodes_cpu.py tests/test_comfyui_contracts.py tests/test_lifecycle.py --junitxml=junit-nodes.xml
 
       - name: Upload JUnit report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: junit-nodes-${{ matrix.os }}-py${{ matrix.python }}
+          name: junit-unit-${{ matrix.os }}-py${{ matrix.python }}
           path: junit-nodes.xml
           if-no-files-found: ignore
 
   min-engine-floor:
-    name: Minimum orbit-x2v floor (${{ matrix.os }} / py${{ matrix.python }})
+    if: inputs.extended
+    name: Engine floor / ${{ matrix.os }} / py${{ matrix.python }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     strategy:
@@ -80,23 +85,22 @@ jobs:
         uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
+          cache-dependency-glob: |
+            requirements.txt
+            pyproject.toml
+
+      - name: Read engine floor
+        id: version
+        run: python ci/check_version.py
 
       - name: Install exact minimum orbit-x2v floor & test
         shell: bash
+        env:
+          ENGINE_FLOOR: ${{ steps.version.outputs.engine_floor }}
         run: |
           PY="${{ steps.setup-py.outputs.python-path }}"
-          eval "$("$PY" - <<'PY'
-          import re
-          from pathlib import Path
-          for line in Path("requirements.txt").read_text(encoding="utf-8").splitlines():
-              s = line.strip()
-              if s.startswith("orbit-x2v>="):
-                  print(f"ENGINE_FLOOR={s.split('>=', 1)[1].strip()}")
-                  break
-          PY
-          )"
           test -n "$ENGINE_FLOOR"
           uv pip install --python "$PY" --index-url https://download.pytorch.org/whl/cpu torch
           uv pip install --python "$PY" -r requirements.txt "orbit-x2v==${ENGINE_FLOOR}" pytest
           "$PY" -c "import importlib.metadata as m; assert m.version('orbit-x2v') == '${ENGINE_FLOOR}'"
-          "$PY" -m pytest -q -rs tests/test_nodes_cpu.py tests/test_comfyui_contracts.py
+          "$PY" -m pytest -q -rs tests/test_nodes_cpu.py tests/test_comfyui_contracts.py tests/test_lifecycle.py

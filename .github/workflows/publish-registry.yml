@@ -1,4 +1,4 @@
-name: Publish to Comfy Registry
+name: Publish / Comfy Registry
 
 on:
   push:
@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   check-version:
-    name: Verify 3-part SemVer & tag
+    name: Version / Tag
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -26,20 +26,24 @@ jobs:
       - name: Check version & dependency floor
         run: |
           if [[ "${{ github.ref_type }}" == "tag" ]]; then
-            python ci/check_version.py --tag "${{ github.ref_name }}"
+            python ci/check_version.py --tag "$GITHUB_REF_NAME"
           else
             python ci/check_version.py
           fi
 
-  gate-nodes:
-    uses: ./.github/workflows/test-nodes.yml
+  gate-unit:
+    uses: ./.github/workflows/test-unit.yml
+    with:
+      extended: true
 
   gate-comfyui:
     uses: ./.github/workflows/test-comfyui.yml
+    with:
+      portable: true
 
   publish-node:
     name: Publish Custom Node to Comfy Registry
-    needs: [check-version, gate-nodes, gate-comfyui]
+    needs: [check-version, gate-unit, gate-comfyui]
     runs-on: ubuntu-24.04
     if: github.repository_owner == 'OrientLuna'
     steps:

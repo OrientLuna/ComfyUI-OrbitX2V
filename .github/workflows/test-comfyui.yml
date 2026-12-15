@@ -1,26 +1,30 @@
-name: Real ComfyUI CPU Integration
+name: Test / ComfyUI
 
 on:
   workflow_call:
+    inputs:
+      watch:
+        type: boolean
+        default: false
+      portable:
+        type: boolean
+        default: false
 
 jobs:
-  comfyui-integration:
-    name: ComfyUI ${{ matrix.channel }} (${{ matrix.os }} / py${{ matrix.python }})
+  probe:
+    name: ComfyUI / ${{ matrix.channel }} / ${{ matrix.os }} / py${{ matrix.python }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
+        channel: ${{ fromJSON(inputs.watch && '["latest","master"]' || '["baseline"]') }}
+        os: [ubuntu-24.04, windows-2025]
         include:
-          - channel: v0.49.0
-            os: ubuntu-24.04
+          - os: ubuntu-24.04
             python: "3.12"
-          - channel: v0.49.0
-            os: windows-2025
+          - os: windows-2025
             python: "3.13"
-          - channel: v0.48.0
-            os: ubuntu-24.04
-            python: "3.12"
 
     steps:
       - name: Check out ComfyUI-OrbitX2V
@@ -36,8 +40,11 @@ jobs:
         uses: astral-sh/setup-uv@v5
         with:
           enable-cache: true
+          cache-dependency-glob: |
+            requirements.txt
+            pyproject.toml
 
-      - name: Resolve ComfyUI SHA & fetch upstream source
+      - name: Resolve ComfyUI revision
         id: resolve
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -45,12 +52,20 @@ jobs:
         run: |
           PY="${{ steps.setup-py.outputs.python-path }}"
           "$PY" ci/resolve_comfyui.py --channel "${{ matrix.channel }}"
+
+      - name: Fetch exact ComfyUI commit
+        shell: bash
+        env:
+          SHA: ${{ steps.resolve.outputs.sha }}
+        run: |
+          test -n "$SHA"
           COMFY_DIR="${{ runner.temp }}/ComfyUI"
           rm -rf "$COMFY_DIR"
           git init "$COMFY_DIR"
           git -C "$COMFY_DIR" remote add origin https://github.com/Comfy-Org/ComfyUI.git
-          git -C "$COMFY_DIR" fetch --depth 1 origin "${{ steps.resolve.outputs.sha }}"
+          git -C "$COMFY_DIR" fetch --depth 1 origin "$SHA"
           git -C "$COMFY_DIR" checkout --detach FETCH_HEAD
+          test "$(git -C "$COMFY_DIR" rev-parse HEAD)" = "$SHA"
 
       - name: Install CPU-only PyTorch, ComfyUI deps, and node deps
         shell: bash
@@ -73,33 +88,73 @@ jobs:
           dst.write_text("\n".join(out) + "\n", encoding="utf-8")
           PY
           uv pip install --python "$PY" -r "${{ runner.temp }}/comfyui-cpu-reqs.txt" -r requirements.txt pytest
-          "$PY" -m pip check
-          "$PY" -c "import torch; print(torch.__version__, torch.version.cuda); assert torch.version.cuda is None"
 
-      - name: Verify real ComfyUI node loading & upstream contract tests
+          "$PY" -m pip check
+
+      - name: Run real ComfyUI loader & contract tests
+        env:
+          TAG: ${{ steps.resolve.outputs.tag }}
         shell: bash
         run: |
           PY="${{ steps.setup-py.outputs.python-path }}"
           COMFY_DIR="${{ runner.temp }}/ComfyUI"
           NODE_DST="${COMFY_DIR}/custom_nodes/ComfyUI-OrbitX2V"
+          REPORT="${{ runner.temp }}/reports/compat-${{ matrix.channel }}-${{ matrix.os }}-py${{ matrix.python }}.json"
           rm -rf "$NODE_DST"
           mkdir -p "$NODE_DST"
-          cp -R . "$NODE_DST"
-          rm -rf "$NODE_DST/.git"
+          git archive HEAD | tar -x -C "$NODE_DST"
           "$PY" ci/verify_real_comfyui.py \
             --comfyui-dir "$COMFY_DIR" \
             --node-dir "$NODE_DST" \
-            --report-out "${{ runner.temp }}/compat-report.json" \
+            --report-out "$REPORT" \
             --channel "${{ matrix.channel }}" \
-            --tag "${{ steps.resolve.outputs.tag }}" \
+            --tag "$TAG" \
             --sha "${{ steps.resolve.outputs.sha }}" \
             --require-cpu-torch
-          PYTHONPATH="$COMFY_DIR" "$PY" -m pytest -q -rs tests/test_native_lora_bypass_regression.py tests/test_comfyui_contracts.py
+          PYTHONPATH="$COMFY_DIR" "$PY" -m pytest -q -rs tests/test_native_lora_bypass_regression.py tests/test_comfyui_contracts.py tests/test_lifecycle.py tests/test_nodes_cpu.py::test_real_comfyui_integration_lifecycle
 
-      - name: Upload compatibility report
-        if: always()
+      - name: Load nodes in Windows Embeddable Python 3.13
+        if: inputs.portable && runner.os == 'Windows' && matrix.channel != 'master'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $dir = Join-Path $env:RUNNER_TEMP "python_embeded"
+          $zip = "$dir.zip"
+          Invoke-WebRequest https://www.python.org/ftp/python/3.13.3/python-3.13.3-embed-amd64.zip -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $dir -Force
+          $site = python -c "import sysconfig; print(sysconfig.get_path('purelib'))"
+          @("python313.zip", ".", $site, "import site") | Set-Content "$dir\python313._pth" -Encoding utf8NoBOM
+          $env:PYTHONPATH = ""
+          & "$dir\python.exe" -c "import sys; assert sys.flags.isolated and sys.version_info[:2] == (3, 13)"
+          & "$dir\python.exe" ci/verify_real_comfyui.py --comfyui-dir "$env:RUNNER_TEMP\ComfyUI" --node-dir "$env:RUNNER_TEMP\ComfyUI\custom_nodes\ComfyUI-OrbitX2V" --report-out "$env:RUNNER_TEMP\portable.json" --channel "${{ matrix.channel }}" --sha "${{ steps.resolve.outputs.sha }}" --require-cpu-torch
+
+      - name: Record failed probe including setup and portable failures
+        if: failure()
+        shell: bash
+        env:
+          SHA: ${{ steps.resolve.outputs.sha }}
+          TAG: ${{ steps.resolve.outputs.tag }}
+        run: |
+          PY="${{ steps.setup-py.outputs.python-path || 'python3' }}"
+          "$PY" - <<'PY'
+          import json, os
+          from pathlib import Path
+          path = Path(os.environ["RUNNER_TEMP"]) / "reports" / "compat-${{ matrix.channel }}-${{ matrix.os }}-py${{ matrix.python }}.json"
+          path.parent.mkdir(exist_ok=True)
+          report = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+          report.update(status="failed", runner_os=os.environ["RUNNER_OS"], os="${{ matrix.os }}",
+                        channel="${{ matrix.channel }}", python="${{ matrix.python }}",
+                        tag=os.environ["TAG"], sha=os.environ["SHA"],
+                        error_type=report.get("error_type") or "ProbeFailure",
+                        error=report.get("error") or "See setup, contract and portable probe logs.")
+          path.write_text(json.dumps(report), encoding="utf-8")
+          PY
+
+      - name: Upload compatibility report artifact
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
         with:
-          name: compat-report-${{ matrix.channel }}-${{ matrix.os }}-py${{ matrix.python }}
-          path: ${{ runner.temp }}/compat-report.json
-          if-no-files-found: ignore
+          name: ${{ inputs.watch && 'upstream-watch-reports' || 'compat-reports' }}-${{ matrix.channel }}-${{ matrix.os }}-py${{ matrix.python }}
+          path: ${{ runner.temp }}/reports/*.json
+          if-no-files-found: error

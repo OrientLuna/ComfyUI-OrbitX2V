@@ -18,7 +18,7 @@ git push origin v0.5.0
 
 ## 2. Publish to Comfy Registry (`registry.comfy.org`)
 
-`pyproject.toml` and `.github/workflows/publish.yml` are already configured with:
+`pyproject.toml` and `.github/workflows/publish-registry.yml` are already configured with:
 - `PublisherId = "orientluna"`
 - `DisplayName = "OrbitX2V"`
 - `includes = ["example_workflows"]`
@@ -29,7 +29,7 @@ Steps to activate automatic publishing:
 3. Open `github.com/OrientLuna/ComfyUI-OrbitX2V/settings/secrets/actions` and create repository secret:
    - Name: `REGISTRY_ACCESS_TOKEN`
    - Value: `<your registry api key>`
-4. Either push a version bump commit modifying `pyproject.toml` on `main`, or trigger `.github/workflows/publish.yml` manually via **Actions -> Publish to Comfy Registry -> Run workflow**!
+4. Either push a matching version tag (`vX.Y.Z`), or trigger `.github/workflows/publish-registry.yml` manually via **Actions -> Publish / Comfy Registry -> Run workflow**!
 
 Users can then install cleanly via:
 ```bash

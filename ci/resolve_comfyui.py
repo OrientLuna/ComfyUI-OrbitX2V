@@ -36,6 +36,8 @@ def resolve_channel(channel: str) -> tuple[str, str]:
     cfg = json.loads(REFS_FILE.read_text(encoding="utf-8"))
     repo = cfg["repository"]
     baselines = cfg["baselines"]
+    if channel == "baseline":
+        channel = cfg["primary_baseline"]
     if channel in baselines:
         return channel, str(baselines[channel])
     if channel == "latest":

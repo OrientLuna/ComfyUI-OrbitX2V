@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-import ctypes
+from contextlib import contextmanager, nullcontext
+from functools import wraps
+import threading
 import gc
 import importlib
 import inspect
@@ -753,26 +755,55 @@ class OrbitX2VHardwareProbe:
         return (json.dumps(payload, indent=2),)
 
 
+_legacy_gate = threading.RLock()
+# free_memory can re-enter a different model's detach. Serialize admissions
+# before taking the per-model gate, while independent forwards stay concurrent.
+_admission_gate = threading.RLock()
+
+
+def _model_lock(dm):
+    # Older supported engines do not expose the streamer's forward lock.
+    from orbit_x2v.dense import streaming
+    factory = getattr(streaming, "model_lifecycle_lock", None)
+    return factory(dm) if factory and hasattr(dm, "__dict__") else _legacy_gate
+
+
+def _locked(lock):
+    def decorate(fn):
+        @wraps(fn)
+        def guarded(*args, **kwargs):
+            with lock:
+                return fn(*args, **kwargs)
+        return guarded
+    return decorate
+
+
+def _state_locked(fn):
+    @wraps(fn)
+    def guarded(state):
+        ref = state.get("dm_ref")
+        with _model_lock(ref() if ref else None):
+            return fn(state)
+    return guarded
+
+
+@_state_locked
 def _release_streamer_state(state: dict[str, Any]) -> bool:
     """Release streamer resources held in ``state`` without keeping strong references to ``model_patcher``."""
     from orbit_x2v.dense.streaming import _move_module_to_device
 
     streamer = state.get("streamer")
     dm_moved = True
-    if streamer is not None:
-        state["streamer"] = None
-        was_cuda = bool(getattr(streamer, "is_cuda", False))
-        try:
+    if streamer is not None or state.get("offload_failed"):
+        was_cuda = streamer is None or bool(getattr(streamer, "is_cuda", False))
+        if streamer is not None:
+            # Never publish a vacant slot until all outstanding copies have drained.
             streamer.close()
-        except Exception:
-            pass
+            state["streamer"] = None
         del streamer
         gc.collect()
-        if sys.platform.startswith("linux"):
-            try:
-                ctypes.CDLL("libc.so.6").malloc_trim(0)
-            except Exception:
-                pass
+        from orbit_x2v.pinned_memory import malloc_trim
+        malloc_trim()
         if was_cuda and torch.cuda.is_available():
             try:
                 torch.cuda.empty_cache()
@@ -796,14 +827,22 @@ def _release_streamer_state(state: dict[str, Any]) -> bool:
     return dm_moved
 
 
+@_state_locked
 def _release_if_last_owner(state: dict[str, Any]) -> None:
-    refs = state.get("owner_refs")
-    if refs is None or not any(r() is not None for r in refs):
-        _release_streamer_state(state)
-        dm_ref = state.get("dm_ref")
-        dm_obj = dm_ref() if dm_ref is not None else None
-        if dm_obj is not None and getattr(dm_obj, "_orbit_streamer_state", None) is state:
-            dm_obj._orbit_streamer_state = None
+    for key in ("owner_refs", "loaded_owner_refs"):
+        state[key] = [r for r in state.get(key, ()) if r() is not None]
+    dm_ref = state.get("dm_ref")
+    dm = dm_ref() if dm_ref else None
+    if dm is not None and getattr(dm, "_orbit_streamer_state", None) is not state:
+        return
+    if not state["loaded_owner_refs"]:
+        try:
+            released = _release_streamer_state(state)
+        except Exception:
+            logging.exception("Deferred streamer release failed")
+            return
+        if released and not state["owner_refs"] and dm is not None:
+            dm._orbit_streamer_state = None
 
 
 def _unwrap_method(obj: Any, attr: str) -> tuple[Any, bool]:
@@ -941,6 +980,10 @@ def _get_canonical_dm_state(dm_obj: Any) -> dict[str, Any] | None:
         dm_obj._orbit_streamer_state = None
     existing_blk_st = getattr(dm_obj, "_orbit_block_streamer", None)
     if existing_blk_st is not None:
+        if not isinstance(st, dict) or getattr(existing_blk_st, "dm", None) is not dm_obj:
+            raise RuntimeError("Cannot adopt a streamer owned by another caller")
+        if callable(getattr(existing_blk_st, "_remove_hooks", None)):
+            existing_blk_st._remove_hooks()
         try:
             existing_blk_st.restore_host_refs()
         except Exception:
@@ -1017,18 +1060,6 @@ def _isolate_fresh_clone_hook_state(source_mp: Any, cloned_mp: Any) -> None:
         cloned_mp.current_hooks = None
 
 
-def _make_weak_method_delegate(base_fn: Any, target_ref: Any) -> Any:
-    """Bind a class method weakly via weakref so instance overrides never create strong reference cycles."""
-    def _delegate(*dargs, **dkwargs):
-        target = target_ref()
-        if target is None:
-            return None
-        return base_fn(target, *dargs, **dkwargs)
-
-    _delegate.__func__ = base_fn  # type: ignore[attr-defined]
-    return _delegate
-
-
 def _compute_streamed_vram_bytes(dm: Any, keep_gpu_blocks: int, full_model_size: int) -> int:
     """Compute exact GPU VRAM footprint (fixed + resident prefix + 2-slot arenas) with proportional fallback for mocks."""
     from orbit_x2v.dense.streaming import find_block_containers, measure_model_block_bytes
@@ -1060,6 +1091,31 @@ def _load_lora_state_dict(lora_path: str) -> dict[str, torch.Tensor]:
         return st_load_file(lora_path, device="cpu")
 
 
+@contextmanager
+def _edit_streamed_weights(streamer):
+    edit = getattr(streamer, "edit_weights", None)
+    if callable(edit):
+        with edit():
+            yield
+    elif callable(getattr(streamer, "restore_host_refs", None)):
+        streamer.restore_host_refs()
+        try:
+            yield
+        finally:
+            streamer.refresh_offloaded_blocks()
+    else:
+        yield
+
+
+def _lock_patch_sync(fn):
+    @wraps(fn)
+    def guarded(mp, dm, *args, **kwargs):
+        with _model_lock(dm):
+            return fn(mp, dm, *args, **kwargs)
+    return guarded
+
+
+@_lock_patch_sync
 def _sync_svdquant_loras_to_dm(
     mp: Any,
     dm: Any,
@@ -1078,13 +1134,8 @@ def _sync_svdquant_loras_to_dm(
 
     from orbit_x2v.dense.loader import apply_lora_to_svdquant_model, clear_svdquant_lora_adapters
 
-    did_restore = False
-    cleared = 0
     last_report = None
-    if streamer is not None:
-        streamer.restore_host_refs()
-        did_restore = True
-    try:
+    with _edit_streamed_weights(streamer):
         cleared = int(clear_svdquant_lora_adapters(mp, source="orbit"))
         dm._orbit_applied_svdquant_loras = ()
         done_specs: list[tuple[str, float]] = []
@@ -1102,9 +1153,6 @@ def _sync_svdquant_loras_to_dm(
             )
             done_specs.append((lpath, float(lstrength)))
         dm._orbit_applied_svdquant_loras = tuple(done_specs)
-    finally:
-        if streamer is not None and did_restore:
-            streamer.refresh_offloaded_blocks()
         _bump_dm_weight_epoch(dm)
     return cleared, last_report
 
@@ -1390,6 +1438,7 @@ def _clear_native_comfy_bypass_adapters(mp: Any, dm: Any) -> int:
     return removed
 
 
+@_lock_patch_sync
 def _sync_native_comfy_patches_via_bypass(
     mp: Any,
     dm: Any,
@@ -1402,6 +1451,9 @@ def _sync_native_comfy_patches_via_bypass(
     Returns ``(intercepted_keys, remaining_keys, changed)``.
     """
     mp_patches = getattr(mp, "patches", None) or {}
+    if _is_dynamic_patcher(mp):
+        # Dynamic patchers own their low-VRAM functions and module pin lists.
+        return set(), list(mp_patches or ()), False
     if dm is None:
         return set(), list(mp_patches.keys()), False
 
@@ -1412,7 +1464,6 @@ def _sync_native_comfy_patches_via_bypass(
         remaining = [k for k in mp_patches.keys() if k not in prev_intercepted]
         return prev_intercepted, remaining, False
 
-    did_restore = False
     intercepted: set[str] = set()
     remaining: list[str] = []
     prior_intercepted = bool(getattr(dm, "_orbit_native_intercepted_keys", None))
@@ -1426,47 +1477,45 @@ def _sync_native_comfy_patches_via_bypass(
         dm._orbit_native_intercepted_keys = frozenset()
         return set(), list(mp_patches.keys()), False
 
-    if streamer is not None and callable(getattr(streamer, "restore_host_refs", None)):
-        streamer.restore_host_refs()
-        did_restore = True
-
-    try:
-        _clear_native_comfy_bypass_adapters(mp, dm)
-        for patch_key, patch_entries in mp_patches.items():
-            mod, mod_path, attr_tail = _resolve_dm_target_for_patch(dm, patch_key)
-            if mod is None or mod_path is None or attr_tail is None or not _is_quantized_or_bypass_target(mod):
-                remaining.append(patch_key)
-                continue
-            wrapped_mod = _ensure_bypass_wrapped_module(dm, mod_path, mod)
-            prev_len_l = len(wrapped_mod._lora_adapters)
-            prev_len_d = len(wrapped_mod._delta_adapters)
-            prev_wo = wrapped_mod._weight_override
-            prev_wo_src = wrapped_mod._weight_override_source
-            all_supported = True
-            for entry in patch_entries:
-                if not _attach_single_native_patch_entry(wrapped_mod, attr_tail, entry):
-                    all_supported = False
-                    break
-            if all_supported:
-                intercepted.add(patch_key)
-            else:
-                # Roll back only entries attached for this patch_key and fall back to ComfyUI native patcher
-                del wrapped_mod._lora_adapters[prev_len_l:]
-                del wrapped_mod._lora_sources[prev_len_l:]
-                del wrapped_mod._delta_adapters[prev_len_d:]
-                del wrapped_mod._delta_sources[prev_len_d:]
-                wrapped_mod._weight_override = prev_wo
-                wrapped_mod._weight_override_source = prev_wo_src
-                remaining.append(patch_key)
-        dm._orbit_native_bypass_sig = cur_sig
-        dm._orbit_native_intercepted_keys = frozenset(intercepted)
-        _bump_dm_weight_epoch(dm)
-    except Exception:
-        _clear_native_comfy_bypass_adapters(mp, dm)
-        raise
-    finally:
-        if streamer is not None and did_restore and callable(getattr(streamer, "refresh_offloaded_blocks", None)):
-            streamer.refresh_offloaded_blocks()
+    with _edit_streamed_weights(streamer):
+        try:
+            _clear_native_comfy_bypass_adapters(mp, dm)
+            for patch_key, patch_entries in mp_patches.items():
+                mod, mod_path, attr_tail = _resolve_dm_target_for_patch(dm, patch_key)
+                if mod is None or mod_path is None or attr_tail is None or not _is_quantized_or_bypass_target(mod):
+                    remaining.append(patch_key)
+                    continue
+                if (getattr(mod, "_combined_linear", None) is not None or getattr(mod, "_prefetch", None) is not None
+                        or getattr(mod, "_pins", None)):
+                    remaining.append(patch_key)
+                    continue
+                wrapped_mod = _ensure_bypass_wrapped_module(dm, mod_path, mod)
+                prev_len_l = len(wrapped_mod._lora_adapters)
+                prev_len_d = len(wrapped_mod._delta_adapters)
+                prev_wo = wrapped_mod._weight_override
+                prev_wo_src = wrapped_mod._weight_override_source
+                all_supported = True
+                for entry in patch_entries:
+                    if not _attach_single_native_patch_entry(wrapped_mod, attr_tail, entry):
+                        all_supported = False
+                        break
+                if all_supported:
+                    intercepted.add(patch_key)
+                else:
+                    # Roll back only entries attached for this patch_key and fall back to ComfyUI native patcher
+                    del wrapped_mod._lora_adapters[prev_len_l:]
+                    del wrapped_mod._lora_sources[prev_len_l:]
+                    del wrapped_mod._delta_adapters[prev_len_d:]
+                    del wrapped_mod._delta_sources[prev_len_d:]
+                    wrapped_mod._weight_override = prev_wo
+                    wrapped_mod._weight_override_source = prev_wo_src
+                    remaining.append(patch_key)
+            dm._orbit_native_bypass_sig = cur_sig
+            dm._orbit_native_intercepted_keys = frozenset(intercepted)
+            _bump_dm_weight_epoch(dm)
+        except Exception:
+            _clear_native_comfy_bypass_adapters(mp, dm)
+            raise
 
     return intercepted, remaining, True
 
@@ -1501,7 +1550,8 @@ def _record_orbit_raw_methods(mp: Any) -> None:
         return
     saved: dict[str, tuple[bool, Any]] = {}
     mp_dict = getattr(mp, "__dict__", {})
-    for attr in ("load", "unpatch_model", "detach", "clone"):
+    for attr in ("load", "unpatch_model", "detach", "clone", "partially_load", "partially_unload",
+                 "model_size", "is_dynamic", "patch_hooks", "unpatch_hooks", "apply_hooks"):
         if attr in mp_dict:
             saved[attr] = (True, mp_dict[attr])
         else:
@@ -1523,6 +1573,7 @@ def _restore_orbit_raw_methods(mp: Any) -> None:
             else:
                 mp_dict.pop(attr, None)
         mp_dict.pop("_orbit_nonstreamed_load_wrapped", None)
+        mp_dict.pop("_orbit_nonstreamed_hook_wrapped", None)
 
 
 def _admit_stage2_vram(
@@ -1559,27 +1610,24 @@ def _admit_stage2_vram(
     ]
     keep_ids = {id(lm) for lm in keep_self}
 
-    def _lm_bytes(lm: Any) -> int:
-        for attr in ("model_loaded_memory", "model_memory"):
-            fn = getattr(lm, attr, None)
-            if callable(fn):
-                try:
-                    val = int(fn())
-                    if val > 0:
-                        return val
-                except Exception:
-                    pass
-        inner = getattr(lm, "model", None)
-        for attr in ("loaded_size", "model_size"):
-            fn = getattr(inner, attr, None)
-            if callable(fn):
-                try:
-                    val = int(fn())
-                    if val > 0:
-                        return val
-                except Exception:
-                    pass
-        return 0
+    def _resident_bytes(entries):
+        sizes = {}
+        for lm in entries:
+            if not _same_dev(lm):
+                continue
+            mp = getattr(lm, "model", None)
+            model = getattr(mp, "model", None)
+            key = id(model if model is not None else mp if mp is not None else lm)
+            for obj, attr in ((lm, "model_loaded_memory"), (mp, "loaded_size"),
+                              (lm, "model_memory"), (mp, "model_size")):
+                fn = getattr(obj, attr, None)
+                if callable(fn):
+                    try:
+                        sizes[key] = max(sizes.get(key, 0), int(fn()))
+                        break  # zero resident bytes is meaningful
+                    except (TypeError, ValueError, RuntimeError, AttributeError):
+                        continue
+        return sum(sizes.values())
 
     def _same_dev(lm: Any) -> bool:
         lm_dev = getattr(lm, "device", None) or getattr(getattr(lm, "model", None), "load_device", None)
@@ -1589,8 +1637,8 @@ def _admit_stage2_vram(
             return True
         return getattr(lm_dev, "type", None) == dev_type and getattr(lm_dev, "index", None) == getattr(dev, "index", None)
 
-    loaded_self_bytes = sum(_lm_bytes(lm) for lm in keep_self)
-    loaded_other_bytes = sum(_lm_bytes(lm) for lm in cur_loaded if id(lm) not in keep_ids and _same_dev(lm))
+    loaded_self_bytes = _resident_bytes(keep_self)
+    loaded_other_bytes = _resident_bytes(lm for lm in cur_loaded if id(lm) not in keep_ids)
 
     free_b = 0
     total_b = 0
@@ -1606,6 +1654,13 @@ def _admit_stage2_vram(
             total_b = max(resident_bytes + loaded_other_bytes, 1)
         free_b = max(0, int(total_b) - int(loaded_self_bytes) - int(loaded_other_bytes))
 
+    # Use the same free-memory basis as Comfy (including allocator cache).
+    if callable(getattr(mm, "get_free_memory", None)):
+        try:
+            free_b = int(mm.get_free_memory(dev))
+        except (KeyError, RuntimeError, TypeError, ValueError, AttributeError):
+            # Some CPU builds/backends lack CUDA allocator statistics.
+            pass
     budget_meta = getattr(mp_cur, "_orbit_auto_budget", None) or {}
     is_uma = bool(budget_meta.get("paradigm") == "uma_resident")
     host_avail_bytes = int(max(0.0, _effective_host_available_gib()) * (1024**3))
@@ -1636,10 +1691,8 @@ def _admit_stage2_vram(
 
     if plan.needs_eviction and plan.target_free_bytes > 0:
         prev_count = len(cur_loaded)
-        try:
-            mm.free_memory(int(plan.target_free_bytes), dev, keep_loaded=keep_self)
-        except TypeError:
-            mm.free_memory(int(plan.target_free_bytes), dev)
+        target = int(plan.target_free_bytes)
+        mm.free_memory(target, dev, keep_loaded=keep_self)
         after_count = len(getattr(mm, "current_loaded_models", ()))
         if after_count < prev_count and callable(getattr(mm, "soft_empty_cache", None)):
             try:
@@ -1647,9 +1700,9 @@ def _admit_stage2_vram(
             except Exception:
                 pass
         logging.info(
-            "OrbitX2V Stage-2 admission evicted prior models (%s): target_free=%.2f GiB, self=%.2f GiB, prior_other=%.2f GiB.",
+            "OrbitX2V Stage-2 admission requested eviction (%s): target_free=%.2f GiB, self=%.2f GiB, prior_other=%.2f GiB.",
             plan.reason,
-            plan.target_free_bytes / (1024.0**3),
+            target / (1024.0**3),
             resident_bytes / (1024.0**3),
             loaded_other_bytes / (1024.0**3),
         )
@@ -1665,6 +1718,7 @@ def _wrap_h3_nonstreamed_clone(
     if model_patcher is None:
         return
     _record_orbit_raw_methods(model_patcher)
+    locked = _locked(_model_lock(getattr(getattr(model_patcher, "model", None), "diffusion_model", None)))
     mp_ref = weakref.ref(model_patcher)
     if _shared_owner_refs is not None:
         owner_refs = _shared_owner_refs
@@ -1685,6 +1739,7 @@ def _wrap_h3_nonstreamed_clone(
             if not callable(orig_hk):
                 return
 
+            @locked
             def _wrapped_epoch_hook(*hargs, **hkwargs):
                 mp_cur = mp_ref()
                 if hk_is_meth and mp_cur is None:
@@ -1721,6 +1776,7 @@ def _wrap_h3_nonstreamed_clone(
                 _wrap_nonstreamed_hook(_ns_hk)
             orig_apply_fn, apply_is_meth = _unwrap_method(model_patcher, "apply_hooks")
             if callable(orig_apply_fn):
+                @locked
                 def _guarded_nonstreamed_apply_hooks(*hargs, **hkwargs):
                     mp_cur = mp_ref()
                     if apply_is_meth and mp_cur is None:
@@ -1743,6 +1799,8 @@ def _wrap_h3_nonstreamed_clone(
         orig_ns_load_fn, ns_load_is_meth = _unwrap_method(model_patcher, "load")
         orig_ns_unpatch_fn, ns_unpatch_is_meth = _unwrap_method(model_patcher, "unpatch_model")
         if callable(orig_ns_load_fn):
+            @_locked(_admission_gate)
+            @locked
             def _nonstreamed_load(*largs, **lkwargs):
                 mp_cur = mp_ref()
                 dm_cur = getattr(getattr(mp_cur, "model", None), "diffusion_model", None) if mp_cur is not None else None
@@ -1802,6 +1860,7 @@ def _wrap_h3_nonstreamed_clone(
             model_patcher.load = _nonstreamed_load
             model_patcher._orbit_nonstreamed_load_wrapped = True
         if callable(orig_ns_unpatch_fn):
+            @locked
             def _nonstreamed_unpatch(*uargs, **ukwargs):
                 mp_cur = mp_ref()
                 unpatch_weights = bool(ukwargs["unpatch_weights"]) if "unpatch_weights" in ukwargs else (
@@ -1820,6 +1879,7 @@ def _wrap_h3_nonstreamed_clone(
         return
     opts_copy = dict(exec_opts) if exec_opts else None
 
+    @locked
     def _cloned_with_h3_opts(*args, **kwargs):
         mp_cur = mp_ref()
         cloned = _call_unwrapped(orig_clone_fn, clone_is_method, mp_cur, *args, **kwargs)
@@ -1941,8 +2001,18 @@ def _attach_h3_block_streamer(
     _exec_opts: dict[str, Any] | None = None,
 ) -> None:
     """Attach lazy 2-slot FixedSlotBlockStreamer that spins up on `.load()`, shares state across `.clone()`, and cleans up without cycles."""
-    from orbit_x2v.dense.streaming import FixedSlotBlockStreamer, _find_block_container
-
+    if _is_dynamic_patcher(model_patcher):
+        raise RuntimeError("Select a static ModelPatcher before attaching the block streamer")
+    if getattr(model_patcher, "_orbit_streamer_state", None) is not None:
+        attached = model_patcher._orbit_streamer_state
+        if any(ref() is model_patcher for ref in attached.get("owner_refs", ())):
+            if attached is getattr(dm, "_orbit_streamer_state", None):
+                return
+            raise RuntimeError("Patcher already attached to a different model")
+    if any(getattr(m, "_v", None) is not None or getattr(m, "_prefetch", None) is not None
+           for m in getattr(dm, "modules", lambda: ())()):
+        raise RuntimeError("Cannot take ownership of active DynamicVRAM allocations")
+    locked = _locked(_model_lock(dm))
     _record_orbit_raw_methods(model_patcher)
 
     model_obj = getattr(model_patcher, "model", None)
@@ -2104,6 +2174,8 @@ def _attach_h3_block_streamer(
         loaded_refs[:] = [r for r in loaded_refs if r() is not None and r() is not mp_cur]
         loaded_refs.append(mp_ref)
 
+    @_locked(_admission_gate)
+    @locked
     def _streamed_load(device_to=None, *args, **kwargs):
         mp_cur = mp_ref()
         if mp_cur is None:
@@ -2112,6 +2184,14 @@ def _attach_h3_block_streamer(
         mp_patches = getattr(mp_cur, "patches", None) if mp_cur is not None else None
         cur_uuid = getattr(mp_cur, "patches_uuid", None) if mp_cur is not None else None
 
+        requested = device_to if device_to is not None else state.get("default_device")
+        current = getattr(state["streamer"], "device", None)
+        if state.get("offload_failed") and not _release_streamer_state(state):
+            raise RuntimeError("Previous streamer offload has not completed")
+        if current is not None and requested is not None and torch.device(current) != torch.device(requested):
+            if not _release_streamer_state(state):
+                raise RuntimeError("Failed to offload streamer before device change")
+            state["loaded_owner_refs"] = []
         if state["streamer"] is not None:
             dm_live = dm_ref() if dm_ref is not None else (
                 getattr(getattr(mp_cur, "model", None), "diffusion_model", None) if mp_cur is not None else None
@@ -2128,7 +2208,8 @@ def _attach_h3_block_streamer(
                 and cur_uuid != state.get("patched_uuid")
             ) or (not native_remaining and state.get("patched_uuid") is not None)
             if weight_patches_differ:
-                _release_streamer_state(state)
+                if not _release_streamer_state(state):
+                    raise RuntimeError("Failed to offload before patch switch")
                 state["active_owner_ref"] = None
                 state["loaded_owner_refs"] = []
                 _unpatch_previous_cpu_patches(fallback_owner=mp_cur)
@@ -2141,6 +2222,11 @@ def _attach_h3_block_streamer(
                     _sync_svdquant_loras_to_dm(mp_cur, dm_live, streamer=state["streamer"])
 
         if state["streamer"] is None:
+            if state.get("patched_uuid") is not None and cur_uuid != state["patched_uuid"]:
+                _unpatch_previous_cpu_patches(fallback_owner=mp_cur)
+                _reapply_object_patches(mp_cur)
+            if getattr(_resolve_dm_cur(mp_cur), "_orbit_block_streamer", None) is not None:
+                raise RuntimeError("Another streamer already owns the diffusion model")
             dev = device_to if device_to is not None else state.get("default_device")
             if dev is None and torch.cuda.is_available():
                 dev = torch.device("cuda", torch.cuda.current_device())
@@ -2148,7 +2234,7 @@ def _attach_h3_block_streamer(
                 _admit_stage2_vram(
                     mp_cur,
                     dev,
-                    resident_bytes=max(0, int(streamed_vram_bytes)),
+                    resident_bytes=max(0, int(state["streamed_vram_bytes"])),
                     owner_refs=state.get("owner_refs"),
                     is_streamed=True,
                 )
@@ -2233,17 +2319,8 @@ def _attach_h3_block_streamer(
                         _reapply_object_patches(mp_cur)
                     if getattr(mp_cur, "_orbit_svdquant_loras", None) is not None or getattr(dm_cur, "_orbit_applied_svdquant_loras", None) is not None:
                         _sync_svdquant_loras_to_dm(mp_cur, dm_cur, streamer=None)
-                    existing = getattr(dm_cur, "_orbit_block_streamer", None)
-                    state["streamer"] = (
-                        existing
-                        if existing is not None
-                        else _init_streamer_with_cuda_checkpoint(
-                            dm_cur,
-                            int(state.get("keep_gpu_blocks", keep_gpu_blocks)),
-                            dev,
-                            state=state,
-                            mp_cur=mp_cur,
-                        )
+                    state["streamer"] = _init_streamer_with_cuda_checkpoint(
+                        dm_cur, int(state["keep_gpu_blocks"]), dev, state=state, mp_cur=mp_cur,
                     )
                 if did_apply_patches:
                     state["patched_uuid"] = cur_uuid
@@ -2272,6 +2349,7 @@ def _attach_h3_block_streamer(
                     _unpatch_previous_cpu_patches(fallback_owner=mp_cur)
                 raise
         state["offload_failed"] = False
+        state["load_epoch"] = state.get("load_epoch", 0) + 1
         _register_loaded_owner(mp_cur)
         if m_cur is not None:
             dev_eff = device_to if device_to is not None else state.get("default_device")
@@ -2306,11 +2384,20 @@ def _attach_h3_block_streamer(
     def _release_loaded_owner(mp_cur: Any) -> bool:
         loaded_refs = [r for r in state.get("loaded_owner_refs", ()) if r() is not None and r() is not mp_cur]
         state["loaded_owner_refs"] = loaded_refs
+        active = state.get("active_owner_ref")
+        if active is None or active() is None or active() is mp_cur:
+            state["active_owner_ref"] = loaded_refs[-1] if loaded_refs else None
         return len(loaded_refs) == 0
 
     def _finish_unload(mp_cur: Any, should_release: bool, orig_fn: Any, is_method: bool, *args: Any, **kwargs: Any) -> Any:
+        if state.get("unloading") is mp_ref or (not should_release and orig_fn is orig_unpatch_fn):
+            return _call_unwrapped(orig_fn, is_method, mp_cur, *args, **kwargs)
         remaining_empty = _release_loaded_owner(mp_cur)
         if not remaining_empty:
+            # detach(False) still delivers Comfy callbacks, without touching
+            # weights that the remaining sibling uses.
+            if not should_release:
+                return _call_unwrapped(orig_fn, is_method, mp_cur, *args, **kwargs)
             return None
         m_cur = getattr(mp_cur, "model", None) if mp_cur is not None else None
         had_failed_offload = bool(state.get("offload_failed"))
@@ -2320,8 +2407,13 @@ def _attach_h3_block_streamer(
         released_cleanly = True
         try:
             if should_release:
-                released_cleanly = _release_streamer_state(state)
-                had_failed_offload = had_failed_offload or (not released_cleanly)
+                try:
+                    released_cleanly = _release_streamer_state(state)
+                except Exception:
+                    if mp_cur is not None:
+                        _register_loaded_owner(mp_cur)
+                    raise
+                had_failed_offload = not released_cleanly
                 state["active_owner_ref"] = None
                 _unpatch_owner_hooks(mp_cur)
                 dm_rel = _resolve_dm_cur(mp_cur)
@@ -2340,7 +2432,11 @@ def _attach_h3_block_streamer(
                         state["patched_unpatch"] = None
                 if m_cur is not None and not had_failed_offload:
                     m_cur.current_weight_patches_uuid = None
-            return _call_unwrapped(orig_fn, is_method, mp_cur, *args, **kwargs)
+            state["unloading"] = mp_ref
+            try:
+                return _call_unwrapped(orig_fn, is_method, mp_cur, *args, **kwargs)
+            finally:
+                state["unloading"] = None
         finally:
             if had_failed_offload and m_cur is not None:
                 if prev_dev is not None:
@@ -2350,6 +2446,7 @@ def _attach_h3_block_streamer(
                 if prev_offload_mem is not None:
                     m_cur.model_offload_buffer_memory = prev_offload_mem
 
+    @locked
     def _streamed_unpatch(*args, **kwargs):
         unpatch_weights = bool(kwargs["unpatch_weights"]) if "unpatch_weights" in kwargs else (
             bool(args[1]) if len(args) > 1 else True
@@ -2362,15 +2459,20 @@ def _attach_h3_block_streamer(
                 args = (cpu_dev,) + args[1:]
         return _finish_unload(mp_ref(), unpatch_weights, orig_unpatch_fn, unpatch_is_method, *args, **kwargs)
 
+    @locked
     def _streamed_detach(*args, **kwargs):
         unpatch_all = bool(kwargs["unpatch_all"]) if "unpatch_all" in kwargs else (
             bool(args[0]) if len(args) > 0 else True
         )
         return _finish_unload(mp_ref(), unpatch_all, orig_detach_fn, detach_is_method, *args, **kwargs)
 
+    @locked
     def _streamed_clone(*args, **kwargs):
         mp_cur = mp_ref()
-        cloned = _call_unwrapped(orig_clone_fn, clone_is_method, mp_cur, *args, **kwargs)
+        copying = bool(args or kwargs.get("force_deepcopy") or kwargs.get("model_override") is not None)
+        cloning = getattr(state["streamer"], "cloning", nullcontext)
+        with cloning() if copying else nullcontext():
+            cloned = _call_unwrapped(orig_clone_fn, clone_is_method, mp_cur, *args, **kwargs)
         if cloned is not None:
             if mp_cur is not None and hasattr(mp_cur, "_orbit_svdquant_loras"):
                 cloned._orbit_svdquant_loras = tuple(getattr(mp_cur, "_orbit_svdquant_loras", ()))
@@ -2401,42 +2503,20 @@ def _attach_h3_block_streamer(
             )
         return cloned
 
-    # Delegate ModelPatcherDynamic hook/load overrides via weakref delegates (no strong reference cycles)
-    try:
-        import comfy.model_patcher as _comfy_mp_mod  # type: ignore
-
-        _ComfyMP = getattr(_comfy_mp_mod, "ModelPatcher", None)
-        _ComfyDynMP = getattr(_comfy_mp_mod, "ModelPatcherDynamic", None)
-        if _ComfyMP is not None and _ComfyDynMP is not None and isinstance(model_patcher, _ComfyDynMP):
-            mp_cls = type(model_patcher)
-            for _dyn_attr in (
-                "patch_hook_weight_to_device",
-                "patch_cached_hook_weights",
-                "unpatch_hooks",
-                "partially_load",
-            ):
-                if getattr(mp_cls, _dyn_attr, None) is getattr(_ComfyDynMP, _dyn_attr, None):
-                    _base_fn = getattr(_ComfyMP, _dyn_attr, None)
-                    if callable(_base_fn):
-                        setattr(model_patcher, _dyn_attr, _make_weak_method_delegate(_base_fn, mp_ref))
-    except ImportError:
-        pass
-
     orig_partially_load_fn, pl_is_method = _unwrap_method(model_patcher, "partially_load")
     if callable(orig_partially_load_fn):
+        @_locked(_admission_gate)
+        @locked
         def _streamed_partially_load(*pargs, **pkwargs):
             mp_cur = mp_ref()
             if mp_cur is None:
                 return None
+            epoch = state.get("load_epoch", 0)
             res = _call_unwrapped(orig_partially_load_fn, pl_is_method, mp_cur, *pargs, **pkwargs)
-            if state.get("streamer") is not None:
-                cur_uuid = getattr(mp_cur, "patches_uuid", None)
-                mp_patches = getattr(mp_cur, "patches", None)
-                if cur_uuid != state.get("patched_uuid") and (bool(mp_patches) or state.get("patched_uuid") is not None):
-                    dev_arg = pkwargs.get("device_to", pargs[0] if len(pargs) > 0 else None)
-                    _streamed_load(dev_arg)
-                else:
-                    _register_loaded_owner(mp_cur)
+            if state.get("streamer") is not None and state.get("load_epoch", 0) == epoch:
+                # Already resident: Comfy may skip load() even across sibling changes.
+                _reapply_object_patches(mp_cur)
+                _streamed_load(pkwargs.get("device_to", pargs[0] if pargs else None))
             return res
 
         _streamed_partially_load.__func__ = getattr(orig_partially_load_fn, "__func__", orig_partially_load_fn)
@@ -2447,6 +2527,7 @@ def _attach_h3_block_streamer(
         if not callable(orig_hook_fn):
             return
 
+        @locked
         def _synced_hook(*hargs, **hkwargs):
             mp_cur = mp_ref()
             if attr_name == "unpatch_hooks":
@@ -2468,9 +2549,11 @@ def _attach_h3_block_streamer(
             is_outer = not state.get("in_hook_sync")
             if is_outer:
                 state["in_hook_sync"] = True
-                if streamer is not None:
-                    streamer.restore_host_refs()
+            restored = False
             try:
+                if is_outer and streamer is not None:
+                    streamer.restore_host_refs()
+                    restored = True
                 res = _call_unwrapped(orig_hook_fn, hook_is_meth, mp_cur, *hargs, **hkwargs)
                 if is_outer and (
                     attr_name == "patch_hooks"
@@ -2482,7 +2565,7 @@ def _attach_h3_block_streamer(
                 if is_outer:
                     try:
                         cur_streamer = state.get("streamer")
-                        if cur_streamer is not None:
+                        if cur_streamer is streamer and restored:
                             cur_streamer.refresh_offloaded_blocks()
                         else:
                             _bump_dm_weight_epoch(_resolve_dm_cur(mp_cur))
@@ -2496,6 +2579,7 @@ def _attach_h3_block_streamer(
             _wrap_hook_sync(_hk_attr)
         orig_apply_fn, apply_is_meth = _unwrap_method(model_patcher, "apply_hooks")
         if callable(orig_apply_fn):
+            @locked
             def _guarded_apply_hooks(*hargs, **hkwargs):
                 mp_cur = mp_ref()
                 hooks_arg = hkwargs.get("hooks", hargs[0] if len(hargs) > 0 else None)
@@ -2516,8 +2600,6 @@ def _attach_h3_block_streamer(
         model_patcher.offload_device = torch.device("cpu")
     model_patcher.load = _streamed_load
     model_patcher.model_size = lambda: int(state.get("streamed_vram_bytes", 0))
-    if hasattr(model_patcher, "is_dynamic"):
-        model_patcher.is_dynamic = lambda: False
     if hasattr(model_patcher, "partially_unload"):
         model_patcher.partially_unload = lambda *args, **kwargs: 0
     if callable(orig_unpatch_fn):
@@ -2527,7 +2609,13 @@ def _attach_h3_block_streamer(
         model_patcher.detach = _streamed_detach
     if callable(orig_clone_fn):
         model_patcher.clone = _streamed_clone
-    weakref.finalize(model_patcher, _release_if_last_owner, state)
+    weakref.finalize(model_patcher, _release_if_last_owner, state).atexit = False
+
+
+def _is_dynamic_patcher(mp):
+    # Never infer ownership of this model from the process-wide aimdo flag.
+    check = getattr(mp, "is_dynamic", None)
+    return callable(check) and bool(check())
 
 
 def _detect_comfy_aimdo_active(model_patcher: Any = None) -> bool:
@@ -2678,6 +2766,9 @@ def _load_dit_model_common(
         unet_path,
         model_options=model_options,
         parallel_workers=int(parallel_workers),
+        **({"disable_dynamic": True} if policy.offload and (
+            int(keep_gpu_blocks) >= 0 or runtime_paradigm != "auto"
+        ) else {}),
     )
     if int(mlp_chunk_size) > 0 and policy.paradigm != "uma_resident":
         install_sequence_chunked_mlp(model_patcher, chunk_size=int(mlp_chunk_size))
@@ -2784,6 +2875,21 @@ def _load_dit_model_common(
         auto_decision_reason = "resident_or_explicit_keep"
 
     if will_stream:
+        if _is_dynamic_patcher(model_patcher):
+            # Auto policy is decided only after measuring the actual blocks.
+            # This fresh patcher has no user patches. Reload without retaining
+            # a second checkpoint via clone.parent on low-RAM machines.
+            del dm_blocks, dm, model_patcher
+            gc.collect()
+            static = load_pruned_diffusion_model(
+                unet_path, model_options=model_options, parallel_workers=int(parallel_workers), disable_dynamic=True,
+            )
+            if _is_dynamic_patcher(static):
+                raise RuntimeError("ComfyUI did not provide an independent static model")
+            model_patcher = static
+            dm = static.model.diffusion_model
+            if int(mlp_chunk_size) > 0:
+                install_sequence_chunked_mlp(static, chunk_size=int(mlp_chunk_size))
         _attach_h3_block_streamer(
             model_patcher,
             dm,
@@ -3065,7 +3171,13 @@ def _apply_orbit_runtime_lora_to_model(
     strength_model: float,
     clear_existing: bool,
 ) -> tuple[Any, Any | None, int, tuple[tuple[str, float], ...], bool]:
-    mp_out = model.clone() if hasattr(model, "clone") else model
+    if _is_dynamic_patcher(model):
+        # Explicit runtime LoRA needs stable leaf identities across VBAR faults.
+        mp_out = model.clone(disable_dynamic=True)
+        if mp_out.model is model.model or _is_dynamic_patcher(mp_out):
+            raise RuntimeError("Runtime LoRA requires an independent static patcher")
+    else:
+        mp_out = model.clone() if hasattr(model, "clone") else model
     prev_stack = () if bool(clear_existing) else tuple(getattr(model, "_orbit_svdquant_loras", ()) or ())
     new_stack = prev_stack if float(strength_model) == 0.0 else (prev_stack + ((lora_path, float(strength_model)),))
     mp_out._orbit_svdquant_loras = new_stack
@@ -3076,15 +3188,12 @@ def _apply_orbit_runtime_lora_to_model(
     if dm is None and hasattr(mp_out, "diffusion_model"):
         dm = mp_out.diffusion_model
 
-    state = _get_canonical_dm_state(dm)
-    streamer = state.get("streamer") if isinstance(state, dict) else getattr(dm, "_orbit_block_streamer", None)
-    cleared, report = _sync_svdquant_loras_to_dm(
-        mp_out,
-        dm,
-        streamer=streamer,
-        preloaded_loras={lora_path: lora_sd},
-        force=False,
-    )
+    with _model_lock(dm):
+        state = _get_canonical_dm_state(dm)
+        streamer = state.get("streamer") if isinstance(state, dict) else None
+        cleared, report = _sync_svdquant_loras_to_dm(
+            mp_out, dm, streamer=streamer, preloaded_loras={lora_path: lora_sd}, force=False,
+        )
     return mp_out, report, cleared, new_stack, bool(streamer is not None)
 
 
@@ -3716,20 +3825,26 @@ def _rebalance_model_for_extra_vram(
     if new_keep >= cur_keep or new_keep >= n_blocks:
         return None
 
-    existing_state = getattr(dm, "_orbit_streamer_state", None)
-    if isinstance(existing_state, dict):
-        _release_streamer_state(existing_state)
-        dm._orbit_streamer_state = None
-    _restore_orbit_raw_methods(model_patcher)
-
-    exec_opts = dict(budget.get("exec_opts") or {})
-    _attach_h3_block_streamer(
-        model_patcher,
-        dm,
-        keep_gpu_blocks=new_keep,
-        _shared_state=None,
-        _exec_opts=exec_opts,
-    )
+    with _model_lock(dm):
+        existing_state = _get_canonical_dm_state(dm)
+        if existing_state is not None:
+            if not _release_streamer_state(existing_state):
+                raise RuntimeError("Failed to offload before changing the block budget")
+            existing_state.update(keep_gpu_blocks=new_keep, loaded_owner_refs=[], active_owner_ref=None,
+                                  streamed_vram_bytes=_compute_streamed_vram_bytes(
+                                      dm, new_keep, existing_state["full_model_size"]))
+            for ref in existing_state["owner_refs"]:
+                sibling = ref()
+                meta = getattr(sibling, "_orbit_auto_budget", None)
+                if isinstance(meta, dict):
+                    meta["keep_gpu_blocks"] = new_keep
+        elif _is_dynamic_patcher(model_patcher):
+            # A live DynamicVRAM model cannot be converted in place.
+            return None
+        else:
+            _restore_orbit_raw_methods(model_patcher)
+            _attach_h3_block_streamer(model_patcher, dm, keep_gpu_blocks=new_keep,
+                                      _exec_opts=dict(budget.get("exec_opts") or {}))
     budget["keep_gpu_blocks"] = new_keep
     logging.info(
         "OrbitX2VApplyPiH3Adapter eff_base=%.2f GiB (ext_pressure=%.2f GiB), "
@@ -4109,32 +4224,30 @@ class OrbitX2VApplyFastH3Preset:
 
 def _offload_comfy_clip_vram(clip_obj: Any) -> None:
     """Release ComfyUI CLIP GPU allocations after Stage-1 encode so Video VAE has full headroom."""
+    patcher = getattr(clip_obj, "patcher", None)
+    if patcher is None:
+        return
+    mm = sys.modules.get("comfy.model_management")
+    registry = getattr(mm, "current_loaded_models", [])
     try:
-        patcher = getattr(clip_obj, "patcher", None)
-        off_dev = getattr(patcher, "offload_device", torch.device("cpu")) if patcher is not None else torch.device("cpu")
-        if patcher is not None and callable(getattr(patcher, "unpatch_model", None)):
-            patcher.unpatch_model(off_dev, unpatch_weights=True)
+        underlying = getattr(patcher, "model", None)
+        if underlying is not None and any(
+            getattr(lm, "model", None) is not patcher
+            and getattr(getattr(lm, "model", None), "model", None) is underlying
+            for lm in registry
+        ):
+            return
+        matches = [lm for lm in registry if getattr(lm, "model", None) is patcher]
+        if matches:
+            for lm in matches:
+                if any(item is lm for item in registry) and lm.model_unload() is not False:
+                    registry[:] = [item for item in registry if item is not lm]
+        elif callable(getattr(patcher, "unpatch_model", None)):
+            patcher.unpatch_model(getattr(patcher, "offload_device", torch.device("cpu")), unpatch_weights=True)
+        if mm is not None:
+            mm.soft_empty_cache()
     except Exception:
-        pass
-    try:
-        import comfy.model_management as mm  # type: ignore
-
-        patcher = getattr(clip_obj, "patcher", None)
-        cur_loaded = getattr(mm, "current_loaded_models", None)
-        if patcher is not None and isinstance(cur_loaded, list):
-            for idx in range(len(cur_loaded) - 1, -1, -1):
-                lm = cur_loaded[idx]
-                if getattr(lm, "model", None) is patcher:
-                    try:
-                        lm.model_unload()
-                    except Exception:
-                        pass
-                    cur_loaded.pop(idx)
-        mm.soft_empty_cache()
-    except Exception:
-        pass
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+        logging.warning("CLIP offload failed", exc_info=True)
 
 
 class _AutoUnloadClipProxy:
@@ -4151,14 +4264,18 @@ class _AutoUnloadClipProxy:
         return _AutoUnloadClipProxy(cloned)
 
     def encode_from_tokens_scheduled(self, tokens: Any, **kwargs: Any) -> Any:
-        cond = self._clip.encode_from_tokens_scheduled(tokens, **kwargs)
-        _offload_comfy_clip_vram(self._clip)
-        return cond
+        with _model_lock(getattr(getattr(self._clip, "patcher", None), "model", self._clip)):
+            try:
+                return self._clip.encode_from_tokens_scheduled(tokens, **kwargs)
+            finally:
+                _offload_comfy_clip_vram(self._clip)
 
     def encode_from_tokens(self, tokens: Any, **kwargs: Any) -> Any:
-        cond = self._clip.encode_from_tokens(tokens, **kwargs)
-        _offload_comfy_clip_vram(self._clip)
-        return cond
+        with _model_lock(getattr(getattr(self._clip, "patcher", None), "model", self._clip)):
+            try:
+                return self._clip.encode_from_tokens(tokens, **kwargs)
+            finally:
+                _offload_comfy_clip_vram(self._clip)
 
 
 def _text_encoder_input_files() -> list[str]:
