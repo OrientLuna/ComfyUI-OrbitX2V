@@ -338,7 +338,7 @@ class OrbitX2VLingBotLoader:
             raise RuntimeError(
                 "Missing 'orbit-x2v' package or LingBot runtime dependency / 未检测到 orbit-x2v 引擎包或 LingBot 依赖。\n"
                 "请在当前 ComfyUI Python 环境中安装：\n"
-                "  pip install \"orbit-x2v>=0.5.4\"  （或运行 pip install -r requirements.txt）\n"
+                "  pip install \"orbit-x2v>=0.5.4.1\"  （或运行 pip install -r requirements.txt）\n"
                 f"原始错误 / Underlying error: {exc}"
             ) from exc
 
@@ -1618,7 +1618,7 @@ def _admit_stage2_vram(
         loaded_other_bytes=int(loaded_other_bytes),
         host_available_bytes=int(host_avail_bytes),
         is_unified_memory=is_uma,
-        aimdo_active=_detect_comfy_aimdo_active(),
+        aimdo_active=_detect_comfy_aimdo_active(mp_cur),
     )
     dm_cur = getattr(m_cur, "diffusion_model", None)
     plan = plan_stage2_admission(
@@ -2530,8 +2530,14 @@ def _attach_h3_block_streamer(
     weakref.finalize(model_patcher, _release_if_last_owner, state)
 
 
-def _detect_comfy_aimdo_active() -> bool:
-    """Return True when ComfyUI `comfy_aimdo` dynamic VRAM management is active in this process."""
+def _detect_comfy_aimdo_active(model_patcher: Any = None) -> bool:
+    """Prefer the actual patcher and initialized device state over library presence."""
+    is_dynamic = getattr(model_patcher, "is_dynamic", None)
+    if callable(is_dynamic):
+        return bool(is_dynamic())
+    memory = sys.modules.get("comfy.memory_management")
+    if hasattr(memory, "aimdo_enabled"):
+        return bool(memory.aimdo_enabled)
     try:
         aimdo_ctrl = sys.modules.get("comfy_aimdo.control")
         if aimdo_ctrl is not None and getattr(aimdo_ctrl, "lib", None) is not None:
@@ -2618,7 +2624,7 @@ def _load_dit_model_common(
         from orbit_x2v.uma import install_uma_mem_info_patch, resolve_runtime_policy
     except ImportError as exc:
         raise RuntimeError(
-            "Missing 'orbit-x2v>=0.5.4' dense loader runtime / 缺少 orbit-x2v>=0.5.4 引擎包。\n"
+            "Missing 'orbit-x2v>=0.5.4.1' dense loader runtime / 缺少 orbit-x2v>=0.5.4.1 引擎包。\n"
             "请在当前 ComfyUI Python 环境中执行：\n"
             "  pip install -r custom_nodes/ComfyUI-OrbitX2V/requirements.txt\n"
             f"原始错误 / Underlying error: {exc}"
@@ -2752,7 +2758,7 @@ def _load_dit_model_common(
         loaded_other_bytes=0,
         host_available_bytes=int(max(0.0, host_avail_gib) * (1024**3)),
         is_unified_memory=(policy.paradigm == "uma_resident"),
-        aimdo_active=_detect_comfy_aimdo_active(),
+        aimdo_active=_detect_comfy_aimdo_active(model_patcher),
     )
     _adm_plan = plan_stage2_admission(
         _adm_snap,
@@ -3155,7 +3161,7 @@ class OrbitX2VApplySVDQuantLoRA:
             from orbit_x2v.dense.loader import SVDQuantLoRAReport, apply_lora_to_svdquant_model  # noqa: F401
         except ImportError as exc:
             raise RuntimeError(
-                "Missing 'orbit-x2v>=0.5.4' dense LoRA runtime / 缺少 orbit-x2v>=0.5.4 LoRA 运行时。"
+                "Missing 'orbit-x2v>=0.5.4.1' dense LoRA runtime / 缺少 orbit-x2v>=0.5.4.1 LoRA 运行时。"
             ) from exc
 
         lora_path = folder_paths.get_full_path_or_raise("loras", lora_name)
@@ -3221,7 +3227,7 @@ class OrbitX2VLoRALoader:
             from orbit_x2v.dense.loader import apply_lora_to_svdquant_model  # noqa: F401
         except ImportError as exc:
             raise RuntimeError(
-                "Missing 'orbit-x2v>=0.5.4' dense LoRA runtime / 缺少 orbit-x2v>=0.5.4 LoRA 运行时。"
+                "Missing 'orbit-x2v>=0.5.4.1' dense LoRA runtime / 缺少 orbit-x2v>=0.5.4.1 LoRA 运行时。"
             ) from exc
 
         lora_path = folder_paths.get_full_path_or_raise("loras", lora_name)

@@ -32,7 +32,10 @@ spec.loader.exec_module(nodes_mod)
 from orbit_x2v.dense.loader import SVDQuantBypassLinear  # noqa: E402
 
 try:
-    from comfy.weight_adapter.lora import LoRAAdapter  # noqa: E402
+    from comfy.cli_args import args
+    from unittest.mock import patch
+    with patch.object(args, "cpu", True):
+        from comfy.weight_adapter.lora import LoRAAdapter  # noqa: E402
 except ImportError:
     class LoRAAdapter:  # type: ignore[no-redef]
         name = "lora"
@@ -429,6 +432,37 @@ def test_swap_scale_shift_and_dtype_setters() -> None:
     expected = F.linear(x.float(), swapped_delta)
     assert torch.allclose(dm.blocks[0].attn.qkv_proj(x).float() - y_base, expected, atol=2e-2, rtol=2e-2)
     mp.unpatch_model(torch.device("cpu"), unpatch_weights=True)
+
+
+def test_real_comfy_prefetch_late_lora(monkeypatch):
+    """Exercise the installed ComfyUI ops. Only hardware fault and unpin are simulated."""
+    import pytest
+    ops = pytest.importorskip("comfy.ops")
+    if not hasattr(ops, "cast_modules_with_vbar"):
+        pytest.skip("ComfyUI predates VBAR")
+    import comfy.model_management as mm
+    import comfy_aimdo.model_vbar as vb
+
+    base = ops.manual_cast.Linear(4, 4, bias=False)
+    base._v = slot = object()
+    base._v_signature = 1
+    base._v_weight = torch.eye(4)
+    base._v_bias = None
+    s = SVDQuantBypassLinear(base)
+    s.add_lora_adapter(torch.ones(1, 4), torch.ones(4, 1))
+    released = []
+    monkeypatch.setattr(vb, "vbar_fault", lambda v: 1 if v is slot else None)
+    monkeypatch.setattr(vb, "vbar_signature_compare", lambda a, b: a == b)
+    monkeypatch.setattr(vb, "vbar_unpin", released.append)
+    device = torch.device("cpu")
+    for _ in range(2):
+        _, hit = ops.cast_modules_with_vbar([s], None, device, None, True, return_faulted=True)
+        assert hit and base._prefetch is s._prefetch
+        weight, bias = ops.resolve_cast_module_with_vbar(base, torch.float32, device, torch.float32, None, False)
+        assert weight is base._v_weight and bias is None
+        mm.cleanup_cast_module(s)
+        assert not hasattr(base, "_prefetch") and not hasattr(s, "_prefetch")
+    assert released == [slot, slot]
 
 
 if __name__ == "__main__":

@@ -3272,7 +3272,14 @@ def test_text_encoder_node_auto_defer_aimdo_and_workflows(tmp_path: Path, monkey
 
     # Simulate active comfy_aimdo dynamic VRAM & verify _detect_comfy_aimdo_active responds cleanly
     monkeypatch.setitem(sys.modules, "comfy_aimdo.control", types.SimpleNamespace(lib=object()))
+    monkeypatch.delitem(sys.modules, "comfy.memory_management", raising=False)
     assert nodes_mod._detect_comfy_aimdo_active() is True
+    memory = types.SimpleNamespace(aimdo_enabled=False)
+    monkeypatch.setitem(sys.modules, "comfy.memory_management", memory)
+    assert not nodes_mod._detect_comfy_aimdo_active()
+    memory.aimdo_enabled = True
+    assert nodes_mod._detect_comfy_aimdo_active()
+    assert not nodes_mod._detect_comfy_aimdo_active(types.SimpleNamespace(is_dynamic=lambda: False))
 
     # 4. probe --backend cpu --human carries non-CUDA roadmap notice cleanly
     import io
