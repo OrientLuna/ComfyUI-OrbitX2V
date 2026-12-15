@@ -1,6 +1,6 @@
 [project]
 name = "comfyui-orbitx2v"
-version = "0.5.4.1"
+version = "0.5.5"
 description = "Native ComfyUI nodes for OrbitX2V: run MiniMini-H3 (+ pi-H3 DWD), FastH3-Omni, TriPrism, NVFP4, Wan2.2 14B/VACE, LTX-2.5 22B, HunyuanVideo 1.5, and LingBot-30B on 10–20 GB+ GPUs and UMA, plus MAGI-2 planning."
 license = { file = "LICENSE" }
 readme = "README.md"

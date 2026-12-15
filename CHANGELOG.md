@@ -1,6 +1,6 @@
 # ComfyUI-OrbitX2V
 
-## v0.5.4.1 — 2026-12-15
+## v0.5.5 — 2026-12-15
 
 - The loaders now check whether Dynamic VRAM is active for the current model before delegating memory management to ComfyUI.
 - Pair with `orbit-x2v 0.5.4.1` for the Windows loading and SVDQuant prefetch fixes. Restart ComfyUI after updating both components. On 10 GB GPUs, keep `keep_gpu_blocks = -1` (automatic).
