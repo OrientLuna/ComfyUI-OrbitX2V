@@ -1,0 +1,105 @@
+name: Real ComfyUI CPU Integration
+
+on:
+  workflow_call:
+
+jobs:
+  comfyui-integration:
+    name: ComfyUI ${{ matrix.channel }} (${{ matrix.os }} / py${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - channel: v0.49.0
+            os: ubuntu-24.04
+            python: "3.12"
+          - channel: v0.49.0
+            os: windows-2025
+            python: "3.13"
+          - channel: v0.48.0
+            os: ubuntu-24.04
+            python: "3.12"
+
+    steps:
+      - name: Check out ComfyUI-OrbitX2V
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python }}
+        id: setup-py
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Resolve ComfyUI SHA & fetch upstream source
+        id: resolve
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          PY="${{ steps.setup-py.outputs.python-path }}"
+          "$PY" ci/resolve_comfyui.py --channel "${{ matrix.channel }}"
+          COMFY_DIR="${{ runner.temp }}/ComfyUI"
+          rm -rf "$COMFY_DIR"
+          git init "$COMFY_DIR"
+          git -C "$COMFY_DIR" remote add origin https://github.com/Comfy-Org/ComfyUI.git
+          git -C "$COMFY_DIR" fetch --depth 1 origin "${{ steps.resolve.outputs.sha }}"
+          git -C "$COMFY_DIR" checkout --detach FETCH_HEAD
+
+      - name: Install CPU-only PyTorch, ComfyUI deps, and node deps
+        shell: bash
+        run: |
+          PY="${{ steps.setup-py.outputs.python-path }}"
+          COMFY_DIR="${{ runner.temp }}/ComfyUI"
+          uv pip install --python "$PY" --index-url https://download.pytorch.org/whl/cpu torch torchvision
+          "$PY" - <<'PY' "${COMFY_DIR}/requirements.txt" "${{ runner.temp }}/comfyui-cpu-reqs.txt"
+          import re, sys
+          from pathlib import Path
+          src, dst = Path(sys.argv[1]), Path(sys.argv[2])
+          out = []
+          for line in src.read_text(encoding="utf-8").splitlines():
+              s = line.strip()
+              if not s or s.startswith("#"):
+                  continue
+              if re.match(r"^(torch|torchvision|torchaudio)([<>=!~\s\[]|$)", s, re.I):
+                  continue
+              out.append(s)
+          dst.write_text("\n".join(out) + "\n", encoding="utf-8")
+          PY
+          uv pip install --python "$PY" -r "${{ runner.temp }}/comfyui-cpu-reqs.txt" -r requirements.txt pytest
+          "$PY" -m pip check
+          "$PY" -c "import torch; print(torch.__version__, torch.version.cuda); assert torch.version.cuda is None"
+
+      - name: Verify real ComfyUI node loading & upstream contract tests
+        shell: bash
+        run: |
+          PY="${{ steps.setup-py.outputs.python-path }}"
+          COMFY_DIR="${{ runner.temp }}/ComfyUI"
+          NODE_DST="${COMFY_DIR}/custom_nodes/ComfyUI-OrbitX2V"
+          rm -rf "$NODE_DST"
+          mkdir -p "$NODE_DST"
+          cp -R . "$NODE_DST"
+          rm -rf "$NODE_DST/.git"
+          "$PY" ci/verify_real_comfyui.py \
+            --comfyui-dir "$COMFY_DIR" \
+            --node-dir "$NODE_DST" \
+            --report-out "${{ runner.temp }}/compat-report.json" \
+            --channel "${{ matrix.channel }}" \
+            --tag "${{ steps.resolve.outputs.tag }}" \
+            --sha "${{ steps.resolve.outputs.sha }}" \
+            --require-cpu-torch
+          PYTHONPATH="$COMFY_DIR" "$PY" -m pytest -q -rs tests/test_native_lora_bypass_regression.py tests/test_comfyui_contracts.py
+
+      - name: Upload compatibility report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: compat-report-${{ matrix.channel }}-${{ matrix.os }}-py${{ matrix.python }}
+          path: ${{ runner.temp }}/compat-report.json
+          if-no-files-found: ignore

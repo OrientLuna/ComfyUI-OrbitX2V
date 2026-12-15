@@ -1,0 +1,200 @@
+name: ComfyUI Upstream Watch
+
+on:
+  schedule:
+    - cron: "23 19 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: comfyui-upstream-watch
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    name: ${{ matrix.channel }} (${{ matrix.os }} / py${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        channel: [v0.49.0, latest, master]
+        os: [ubuntu-24.04, windows-2025]
+        include:
+          - os: ubuntu-24.04
+            python: "3.12"
+          - os: windows-2025
+            python: "3.13"
+
+    steps:
+      - name: Check out ComfyUI-OrbitX2V
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python }}
+        id: setup-py
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Resolve ComfyUI channel & fetch source
+        id: resolve
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          PY="${{ steps.setup-py.outputs.python-path }}"
+          "$PY" ci/resolve_comfyui.py --channel "${{ matrix.channel }}"
+          COMFY_DIR="${{ runner.temp }}/ComfyUI"
+          rm -rf "$COMFY_DIR"
+          git init "$COMFY_DIR"
+          git -C "$COMFY_DIR" remote add origin https://github.com/Comfy-Org/ComfyUI.git
+          git -C "$COMFY_DIR" fetch --depth 1 origin "${{ steps.resolve.outputs.sha }}"
+          git -C "$COMFY_DIR" checkout --detach FETCH_HEAD
+
+      - name: Install CPU-only PyTorch, ComfyUI deps, and node deps
+        shell: bash
+        run: |
+          PY="${{ steps.setup-py.outputs.python-path }}"
+          COMFY_DIR="${{ runner.temp }}/ComfyUI"
+          uv pip install --python "$PY" --index-url https://download.pytorch.org/whl/cpu torch torchvision
+          "$PY" - <<'PY' "${COMFY_DIR}/requirements.txt" "${{ runner.temp }}/comfyui-cpu-reqs.txt"
+          import re, sys
+          from pathlib import Path
+          src, dst = Path(sys.argv[1]), Path(sys.argv[2])
+          out = []
+          for line in src.read_text(encoding="utf-8").splitlines():
+              s = line.strip()
+              if not s or s.startswith("#"):
+                  continue
+              if re.match(r"^(torch|torchvision|torchaudio)([<>=!~\s\[]|$)", s, re.I):
+                  continue
+              out.append(s)
+          dst.write_text("\n".join(out) + "\n", encoding="utf-8")
+          PY
+          uv pip install --python "$PY" -r "${{ runner.temp }}/comfyui-cpu-reqs.txt" -r requirements.txt pytest
+
+      - name: Run real ComfyUI loader & contract tests
+        id: run-verify
+        shell: bash
+        run: |
+          PY="${{ steps.setup-py.outputs.python-path }}"
+          COMFY_DIR="${{ runner.temp }}/ComfyUI"
+          NODE_DST="${COMFY_DIR}/custom_nodes/ComfyUI-OrbitX2V"
+          REPORT="${{ runner.temp }}/reports/compat-${{ matrix.channel }}-${{ matrix.os }}-py${{ matrix.python }}.json"
+          rm -rf "$NODE_DST"
+          mkdir -p "$NODE_DST"
+          cp -R . "$NODE_DST"
+          rm -rf "$NODE_DST/.git"
+          "$PY" ci/verify_real_comfyui.py \
+            --comfyui-dir "$COMFY_DIR" \
+            --node-dir "$NODE_DST" \
+            --report-out "$REPORT" \
+            --channel "${{ matrix.channel }}" \
+            --tag "${{ steps.resolve.outputs.tag }}" \
+            --sha "${{ steps.resolve.outputs.sha }}" \
+            --require-cpu-torch
+          set +e
+          PYTHONPATH="$COMFY_DIR" "$PY" -m pytest -q -rs tests/test_native_lora_bypass_regression.py tests/test_comfyui_contracts.py
+          RC=$?
+          set -e
+          if [ "$RC" -ne 0 ]; then
+            "$PY" - <<'PY' "$REPORT"
+            import json, sys
+            from pathlib import Path
+            p = Path(sys.argv[1])
+            d = json.loads(p.read_text(encoding="utf-8"))
+            d["status"] = "failed"
+            d["error_type"] = d.get("error_type") or "PytestContractFailure"
+            d["error"] = d.get("error") or "Contract pytest suite failed against upstream ComfyUI."
+            p.write_text(json.dumps(d, indent=2, ensure_ascii=False), encoding="utf-8")
+            PY
+            exit "$RC"
+          fi
+
+      - name: Upload compatibility report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: upstream-watch-reports
+          path: ${{ runner.temp }}/reports/*.json
+          if-no-files-found: ignore
+
+  alert:
+    name: Deduplicated Upstream Compatibility Alert
+    needs: probe
+    if: always() && github.repository_owner == 'OrientLuna'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Download probe reports
+        uses: actions/download-artifact@v4
+        with:
+          name: upstream-watch-reports
+          path: reports
+          merge-multiple: true
+
+      - name: Create, update, or close compatibility issues
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            const { owner, repo } = context.repo;
+            const files = fs.existsSync('reports') ? fs.readdirSync('reports').filter(f => f.endsWith('.json')) : [];
+            if (files.length === 0) {
+              core.warning('No compatibility report JSONs produced.');
+              return;
+            }
+            const reports = files.map(f => JSON.parse(fs.readFileSync(path.join('reports', f), 'utf8')));
+            const openIssues = await github.paginate(github.rest.issues.listForRepo, {
+              owner, repo, state: 'open', labels: 'upstream-compat', per_page: 100
+            });
+
+            for (const r of reports) {
+              if (r.channel !== 'latest' && r.channel !== 'master') continue;
+              const compatKey = `comfyui-${r.channel}-${r.runner_os}`;
+              const marker = `<!-- compat-key: ${compatKey} -->`;
+              const existing = openIssues.find(i => (i.body || '').includes(marker));
+              const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+
+              if (r.status === 'failed') {
+                const title = `[compat][ComfyUI ${r.channel}][${r.runner_os} py${r.python}] ${r.error_type || 'CompatibilityFailure'}`;
+                const body = [
+                  marker,
+                  `Upstream compatibility probe failed for **ComfyUI \`${r.channel}\`** (\`${r.tag}\`, SHA \`${r.sha}\`).`,
+                  '',
+                  `- **OS / Python**: ${r.os} (${r.runner_os}) / Python ${r.python}`,
+                  `- **Versions**: \`orbit-x2v=${r.versions?.orbit_x2v}\`, \`comfy-aimdo=${r.versions?.comfy_aimdo}\`, \`comfy-kitchen=${r.versions?.comfy_kitchen}\`, \`torch=${r.versions?.torch}\``,
+                  `- **Error**: \`${r.error_type}\`: ${r.error}`,
+                  `- **Run URL**: ${runUrl}`,
+                ].join('\n');
+
+                if (existing) {
+                  await github.rest.issues.createComment({
+                    owner, repo, issue_number: existing.number,
+                    body: `Still failing on \`${r.tag}\` (\`${r.sha}\`): \`${r.error_type}\` — ${r.error}\n\nRun: ${runUrl}`,
+                  });
+                } else {
+                  await github.rest.issues.create({
+                    owner, repo, title, body, labels: ['upstream-compat'],
+                  });
+                }
+              } else if (r.status === 'passed' && existing) {
+                await github.rest.issues.createComment({
+                  owner, repo, issue_number: existing.number,
+                  body: `Recovered on \`${r.tag}\` (\`${r.sha}\`). Closing automatically.\n\nRun: ${runUrl}`,
+                });
+                await github.rest.issues.update({
+                  owner, repo, issue_number: existing.number, state: 'closed',
+                });
+              }
+            }

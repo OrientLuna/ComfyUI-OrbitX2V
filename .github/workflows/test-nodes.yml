@@ -1,0 +1,102 @@
+name: Node Unit Tests & Engine Floor
+
+on:
+  workflow_call:
+
+jobs:
+  pytest:
+    name: ${{ matrix.os }} / py${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+        python: ["3.11", "3.12", "3.13"]
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python }}
+        id: setup-py
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install CPU-only PyTorch and node dependencies
+        shell: bash
+        run: |
+          PY="${{ steps.setup-py.outputs.python-path }}"
+          uv pip install --python "$PY" --index-url https://download.pytorch.org/whl/cpu torch
+          uv pip install --python "$PY" -r requirements.txt pytest
+          "$PY" -c "import torch; assert torch.version.cuda is None"
+
+      - name: Run version & node unit tests
+        shell: bash
+        run: |
+          PY="${{ steps.setup-py.outputs.python-path }}"
+          "$PY" ci/check_version.py
+          "$PY" -m pytest -q -rs tests/test_nodes_cpu.py tests/test_comfyui_contracts.py --junitxml=junit-nodes.xml
+
+      - name: Upload JUnit report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-nodes-${{ matrix.os }}-py${{ matrix.python }}
+          path: junit-nodes.xml
+          if-no-files-found: ignore
+
+  min-engine-floor:
+    name: Minimum orbit-x2v floor (${{ matrix.os }} / py${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            python: "3.12"
+          - os: windows-2025
+            python: "3.13"
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python }}
+        id: setup-py
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install exact minimum orbit-x2v floor & test
+        shell: bash
+        run: |
+          PY="${{ steps.setup-py.outputs.python-path }}"
+          eval "$("$PY" - <<'PY'
+          import re
+          from pathlib import Path
+          for line in Path("requirements.txt").read_text(encoding="utf-8").splitlines():
+              s = line.strip()
+              if s.startswith("orbit-x2v>="):
+                  print(f"ENGINE_FLOOR={s.split('>=', 1)[1].strip()}")
+                  break
+          PY
+          )"
+          test -n "$ENGINE_FLOOR"
+          uv pip install --python "$PY" --index-url https://download.pytorch.org/whl/cpu torch
+          uv pip install --python "$PY" -r requirements.txt "orbit-x2v==${ENGINE_FLOOR}" pytest
+          "$PY" -c "import importlib.metadata as m; assert m.version('orbit-x2v') == '${ENGINE_FLOOR}'"
+          "$PY" -m pytest -q -rs tests/test_nodes_cpu.py tests/test_comfyui_contracts.py

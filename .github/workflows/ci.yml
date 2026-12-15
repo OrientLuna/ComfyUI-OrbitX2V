@@ -1,0 +1,21 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: comfyui-orbitx2v-ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test-nodes:
+    uses: ./.github/workflows/test-nodes.yml
+
+  test-comfyui:
+    uses: ./.github/workflows/test-comfyui.yml
