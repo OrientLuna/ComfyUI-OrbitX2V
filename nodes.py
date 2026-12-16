@@ -836,6 +836,12 @@ def _release_streamer_state(state: dict[str, Any]) -> bool:
                     should_evict = False
                 else:
                     should_evict, evict_diag = should_evict_weights_on_unload(dm_obj)
+            logging.info(
+                "OrbitX2V unload eviction check: can_rehydrate=%s should_evict=%s diag=%s",
+                can_rehydrate,
+                should_evict,
+                evict_diag,
+            )
 
             if should_evict:
                 try:
@@ -857,7 +863,12 @@ def _release_streamer_state(state: dict[str, Any]) -> bool:
                         freed_bytes / (1024.0**3),
                         float(evict_diag.get("host_avail_bytes", 0)) / (1024.0**3),
                     )
-                except Exception:
+                except Exception as exc:
+                    logging.warning(
+                        "OrbitX2V meta eviction failed (%s: %s); falling back to CPU offload",
+                        type(exc).__name__,
+                        exc,
+                    )
                     evicted_to_meta = False
 
             if not evicted_to_meta:
