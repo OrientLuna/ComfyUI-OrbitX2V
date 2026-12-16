@@ -1,4 +1,4 @@
-# ComfyUI-OrbitX2V (`v0.5.5`)
+# ComfyUI-OrbitX2V (`v0.5.7`)
 
 > **[中文安装与使用指南 / Chinese Guide](README_zh.md)** · [Release notes](CHANGELOG.md)
 
@@ -50,7 +50,7 @@ pip install git+https://github.com/Disty0/sdnq.git
 
 ### Runtime Requirements
 
-- Core engine dependency: **`orbit-x2v >= 0.5.4.1`** (with `comfy-kitchen >= 0.2.42`).
+- Core engine dependency: **`orbit-x2v >= 0.5.7`** recommended for full `0.5.7` features (minimum compatibility floor: `>= 0.5.4.1`, with `comfy-kitchen >= 0.2.42`).
 - MiniMini-H3 checkpoints containing `w3a8_int8` layers require a ComfyUI build that supports that format.
 - On 10 GB GPUs, leave `keep_gpu_blocks = -1` (automatic) to reserve VRAM for sampling.
 - Primary accelerator execution targets **CUDA**; non-CUDA accelerator backends (`ROCm` / `NPU` / `MPS` / `XPU`) are currently unavailable (abstraction contracts only).

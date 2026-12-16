@@ -1,4 +1,4 @@
-# ComfyUI-OrbitX2V（中文安装与使用指南 · `v0.5.5`）
+# ComfyUI-OrbitX2V（中文安装与使用指南 · `v0.5.7`）
 
 [English](README.md) | **简体中文** · [更新说明](CHANGELOG.md)
 
@@ -85,7 +85,7 @@ pip install git+https://github.com/Disty0/sdnq.git
 
 ### 运行环境提醒
 
-- 核心依赖为 **`orbit-x2v >= 0.5.4.1`** 和 **`comfy-kitchen >= 0.2.42`**。含 `w3a8_int8` 的 MiniMini-H3 权重需要 ComfyUI 支持该量化格式。
+- 核心依赖建议升级至 **`orbit-x2v >= 0.5.7`**（完整支持 0.5.7 新特性，最低兼容下限 **`>= 0.5.4.1`**），并搭配 **`comfy-kitchen >= 0.2.42`**。含 `w3a8_int8` 的 MiniMini-H3 权重需要 ComfyUI 支持该量化格式。
 - 10 GB 显卡建议保留 `keep_gpu_blocks = -1`（自动），为采样留出显存。
 - 当前主运行时面向 **CUDA**；非 CUDA 加速卡（`ROCm` / `NPU` / `MPS` / `XPU`）**暂不可用**（仅保留抽象接口）。
 - 一站式双 UNET `Regen2K` 工作流建议 **`>32 GB` 宿主内存**；`≤32 GB` 内存请拆为两段或使用 `orbit-x2v dense` CLI。
