@@ -4688,6 +4688,40 @@ def test_pkgD_multilora_auto_concat_and_budget_keep_downshift(monkeypatch) -> No
     assert mp._orbit_streamer_state["streamed_vram_bytes"] > base_bytes
 
 
+def test_pkgE_diagnostics_v2_optional_multilora_section() -> None:
+    """Package E: build_model_info_v2 omits multilora when None and includes it when provided."""
+    from diagnostics import build_model_info_v2
+
+    common_kw = dict(
+        unet_name="hy15_480p_svdq.safetensors",
+        weight_dtype="default",
+        family_id="hunyuan_video_dense",
+        family_confidence=0.99,
+        paradigm="discrete_offload",
+        num_blocks=54,
+        keep_gpu_blocks=14,
+        will_stream=True,
+        auto_decision_reason="orbit_x2v_2slot_streamer",
+        mlp_chunk_size=16384,
+        sage_fp8_applied=False,
+        step_cache_thresh=0.0,
+        step_cache_mode="disabled",
+        dense_hook_active=False,
+        vace_cache_active=False,
+        compat_hints=[],
+        strict_audit={"audit_status": "verified", "strict_ok": True},
+    )
+    without_lora = build_model_info_v2(**common_kw)
+    assert without_lora["schema_version"] == 2
+    assert "multilora" not in without_lora
+
+    ov = {"total_adapter_bytes": 123456, "total_lora_branches": 10}
+    with_lora = build_model_info_v2(**common_kw, multilora_overhead=ov)
+    assert with_lora["schema_version"] == 2
+    assert with_lora["multilora"] == ov
+
+
+
 
 
 

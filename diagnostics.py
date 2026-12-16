@@ -124,6 +124,7 @@ def build_model_info_v2(
     structure: dict[str, Any] | None = None,
     quantization: dict[str, Any] | None = None,
     memory: dict[str, Any] | None = None,
+    multilora_overhead: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble backwards-compatible v1 + structured schema_version=2 model_info payload."""
     step_cache_requested = float(step_cache_thresh) > 0.0
@@ -134,7 +135,7 @@ def build_model_info_v2(
     else:
         dense_status = "unsupported_no_trunk_hook"
 
-    return {
+    payload: dict[str, Any] = {
         # Backwards-compatible v1 top-level keys
         "unet_name": unet_name,
         "weight_dtype": weight_dtype,
@@ -173,3 +174,6 @@ def build_model_info_v2(
             "legacy_mode": step_cache_mode,
         },
     }
+    if multilora_overhead is not None:
+        payload["multilora"] = dict(multilora_overhead)
+    return payload
