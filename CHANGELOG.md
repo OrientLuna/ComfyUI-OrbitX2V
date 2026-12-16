@@ -5,12 +5,12 @@
 - **Schema v2 Diagnostics & Strict Load Audit**: Upgraded `model_info_json` to `schema_version = 2` with backwards-compatible v1 keys, honest `step_cache` activation reporting, and `strict_audit.load_verified` propagation across streamed/non-streamed clones and disk re-hydration.
 - **Tight-RAM Unload & Re-Entrancy Fix**: Removed synchronous `gc.collect()` inside `_release_streamer_state` (fixing `IndexError`/`TypeError` re-entrancy crashes inside ComfyUI `free_memory()`), added meta weight eviction + transparent disk re-hydration on tight-RAM hosts, and added `ImportError` fallbacks for `orbit-x2v >= 0.5.4.1` floor compatibility.
 - **Native Multi-LoRA Compile & Budget Rebalance**: Automatically compiles stacked native `mp.patches` LoRA branches via `exact_concat`, recalculates streamed adapter overhead, and rebalances `keep_gpu_blocks` to prevent unexpected VRAM overruns.
-- **Verified Compatibility**: Passed paired Ubuntu 24.04 / Windows 2025 CI and real ComfyUI `v0.47.0` / `v0.49.0` / `master`. Pair with **`orbit-x2v >= 0.5.7`** for all v0.5.7 features (minimum floor remains `>= 0.5.4.1`).
+- **Verified Compatibility**: Passed paired Ubuntu 24.04 / Windows 2025 CI (including `min-engine-floor` `orbit-x2v==0.5.4.1` and ComfyUI `v0.49.0` contract tests) plus RTX 5060 Ti 16 GB lifecycle/compatibility checks on ComfyUI `v0.47.0`, `v0.49.0`, and `master` (`d01a947`). Pair with **`orbit-x2v >= 0.5.7`** for all v0.5.7 features (minimum floor remains `>= 0.5.4.1`).
 
 - **v2 诊断输出与严格加载审计**：将 `model_info_json` 升级至 `schema_version = 2`（向后兼容 v1 字段），如实汇报 `step_cache` 启用状态并透传 `strict_audit.load_verified`；修复流式/非流式 `clone()` 与紧内存重建后的审计属性归属边界。
 - **紧宿主内存卸载与 ComfyUI 卸载重入修复**：移除 `_release_streamer_state` 内会打乱 ComfyUI `free_memory()` 遍历的同步 `gc.collect()`，支持紧宿主内存下的 `meta` 权重驱逐与磁盘无感重载，并为旧版引擎（`>= 0.5.4.1`）提供安全降级。
 - **原生多 LoRA 自动合并编译与显存预算重平衡**：挂载多个原生 `mp.patches` LoRA 时自动触发 `exact_concat` 编译并重算适配层显存占用、下调 `keep_gpu_blocks`。
-- **兼容验证**：已通过 Ubuntu 24.04 / Windows 2025 双仓 CI 及 ComfyUI `v0.47.0` / `v0.49.0` / `master` 实机验证；建议搭配 **`orbit-x2v >= 0.5.7`**（最低兼容下限保持 `>= 0.5.4.1`）。
+- **兼容验证**：已通过 Ubuntu 24.04 / Windows 2025 双仓 CI（含 `min-engine-floor` `0.5.4.1` 与 ComfyUI `v0.49.0` 契约测试）以及 RTX 5060 Ti 16 GB 上 ComfyUI `v0.47.0` / `v0.49.0` / `master`（`d01a947`）生命周期/兼容验证；建议搭配 **`orbit-x2v >= 0.5.7`**（最低兼容下限保持 `>= 0.5.4.1`）。
 
 ## v0.5.5 — 2026-12-15
 
