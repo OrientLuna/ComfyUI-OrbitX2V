@@ -1872,6 +1872,20 @@ def _admit_stage2_vram(
     return plan
 
 
+def _sync_cloned_load_audit(mp_cur: Any, cloned: Any, cloned_dm: Any, *, same_dm: bool) -> None:
+    """Propagate ``_orbit_load_audit`` only when sharing the same DM; otherwise sync from ``cloned_dm`` or clear stale audit."""
+    if same_dm:
+        audit = getattr(mp_cur, "_orbit_load_audit", None) if mp_cur is not None else None
+        if audit is None and cloned_dm is not None:
+            audit = getattr(cloned_dm, "_orbit_load_audit", None)
+    else:
+        audit = getattr(cloned_dm, "_orbit_load_audit", None) if cloned_dm is not None else None
+    if audit is not None:
+        cloned._orbit_load_audit = audit
+    elif hasattr(cloned, "_orbit_load_audit"):
+        delattr(cloned, "_orbit_load_audit")
+
+
 def _wrap_h3_nonstreamed_clone(
     model_patcher: Any,
     exec_opts: dict[str, Any] | None = None,
@@ -2051,11 +2065,10 @@ def _wrap_h3_nonstreamed_clone(
                 cloned._orbit_svdquant_loras = tuple(getattr(mp_cur, "_orbit_svdquant_loras", ()))
             if mp_cur is not None and isinstance(getattr(mp_cur, "_orbit_auto_budget", None), dict):
                 cloned._orbit_auto_budget = dict(mp_cur._orbit_auto_budget)
-            if mp_cur is not None and hasattr(mp_cur, "_orbit_load_audit"):
-                cloned._orbit_load_audit = getattr(mp_cur, "_orbit_load_audit", None)
             cur_dm = getattr(getattr(mp_cur, "model", None), "diffusion_model", None) if mp_cur is not None else None
             cloned_dm = getattr(getattr(cloned, "model", None), "diffusion_model", None)
             same_dm = cloned_dm is not None and cloned_dm is cur_dm
+            _sync_cloned_load_audit(mp_cur, cloned, cloned_dm, same_dm=same_dm)
             if not same_dm:
                 if cloned_dm is not None:
                     _get_canonical_dm_state(cloned_dm)
@@ -2283,16 +2296,23 @@ def _attach_h3_block_streamer(
         state["patched_unpatch"] = None
         state["offload_failed"] = False
         new_dm._orbit_streamer_state = state
+        reloaded_audit = getattr(reloaded_mp, "_orbit_load_audit", None)
+        if reloaded_audit is None and new_dm is not None:
+            reloaded_audit = getattr(new_dm, "_orbit_load_audit", None)
         for r in state.get("owner_refs", ()):
             sib = r() if callable(r) else None
             if sib is not None:
                 sib.model = new_model
-                if hasattr(reloaded_mp, "_orbit_load_audit"):
-                    sib._orbit_load_audit = reloaded_mp._orbit_load_audit
+                if reloaded_audit is not None:
+                    sib._orbit_load_audit = reloaded_audit
+                elif hasattr(sib, "_orbit_load_audit"):
+                    delattr(sib, "_orbit_load_audit")
         if mp_cur is not None:
             mp_cur.model = new_model
-            if hasattr(reloaded_mp, "_orbit_load_audit"):
-                mp_cur._orbit_load_audit = reloaded_mp._orbit_load_audit
+            if reloaded_audit is not None:
+                mp_cur._orbit_load_audit = reloaded_audit
+            elif hasattr(mp_cur, "_orbit_load_audit"):
+                delattr(mp_cur, "_orbit_load_audit")
             if state.get("exec_opts"):
                 _apply_h3_exec_options(mp_cur, state.get("exec_opts"))
         logging.info(
@@ -2725,11 +2745,10 @@ def _attach_h3_block_streamer(
                 cloned._orbit_svdquant_loras = tuple(getattr(mp_cur, "_orbit_svdquant_loras", ()))
             if mp_cur is not None and isinstance(getattr(mp_cur, "_orbit_auto_budget", None), dict):
                 cloned._orbit_auto_budget = dict(mp_cur._orbit_auto_budget)
-            if mp_cur is not None and hasattr(mp_cur, "_orbit_load_audit"):
-                cloned._orbit_load_audit = getattr(mp_cur, "_orbit_load_audit", None)
             cur_dm = dm_ref() if dm_ref is not None else (getattr(getattr(mp_cur, "model", None), "diffusion_model", None) if mp_cur is not None else None)
             cloned_dm = getattr(getattr(cloned, "model", None), "diffusion_model", None)
             same_dm = cloned_dm is not None and cloned_dm is cur_dm
+            _sync_cloned_load_audit(mp_cur, cloned, cloned_dm, same_dm=same_dm)
             existing_dm_state = (
                 _get_canonical_dm_state(cloned_dm)
                 if (not same_dm and cloned_dm is not None)

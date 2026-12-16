@@ -9,6 +9,9 @@ on:
       portable:
         type: boolean
         default: false
+      orbit_x2v_ref:
+        type: string
+        default: ""
 
 jobs:
   probe:
@@ -68,6 +71,9 @@ jobs:
           test "$(git -C "$COMFY_DIR" rev-parse HEAD)" = "$SHA"
 
       - name: Install CPU-only PyTorch, ComfyUI deps, and node deps
+        env:
+          ORBIT_X2V_REF: ${{ inputs.orbit_x2v_ref }}
+          PLUGIN_SHA: ${{ github.sha }}
         shell: bash
         run: |
           PY="${{ steps.setup-py.outputs.python-path }}"
@@ -88,12 +94,17 @@ jobs:
           dst.write_text("\n".join(out) + "\n", encoding="utf-8")
           PY
           uv pip install --python "$PY" -r "${{ runner.temp }}/comfyui-cpu-reqs.txt" -r requirements.txt pytest
+          if [ -n "${ORBIT_X2V_REF}" ]; then
+            uv pip install --python "$PY" --no-deps --reinstall "orbit-x2v @ git+https://github.com/OrientLuna/OrbitX2V.git@${ORBIT_X2V_REF}"
+          fi
+          "$PY" -c "import importlib.metadata as m, orbit_x2v, torch; assert torch.version.cuda is None; print('PROVENANCE plugin_sha=${PLUGIN_SHA} orbit_ref=${ORBIT_X2V_REF:-pypi} orbit_ver=' + m.version('orbit-x2v') + ' orbit_file=' + orbit_x2v.__file__)"
 
           "$PY" -m pip check
 
       - name: Run real ComfyUI loader & contract tests
         env:
           TAG: ${{ steps.resolve.outputs.tag }}
+          ORBIT_X2V_REF: ${{ inputs.orbit_x2v_ref }}
         shell: bash
         run: |
           PY="${{ steps.setup-py.outputs.python-path }}"
@@ -112,7 +123,16 @@ jobs:
             --tag "$TAG" \
             --sha "${{ steps.resolve.outputs.sha }}" \
             --require-cpu-torch
-          PYTHONPATH="$COMFY_DIR" "$PY" -m pytest -q -rs tests/test_native_lora_bypass_regression.py tests/test_comfyui_contracts.py tests/test_lifecycle.py tests/test_nodes_cpu.py::test_real_comfyui_integration_lifecycle
+          PYTHONPATH="$COMFY_DIR" "$PY" -m pytest -q -rs \
+            tests/test_native_lora_bypass_regression.py \
+            tests/test_comfyui_contracts.py \
+            tests/test_lifecycle.py \
+            tests/test_nodes_cpu.py::test_real_comfyui_integration_lifecycle \
+            tests/test_nodes_cpu.py::test_clone_load_audit_attribution_streamed_and_nonstreamed \
+            tests/test_nodes_cpu.py::test_release_streamer_state_legacy_engine_fallback
+          if [ -n "${ORBIT_X2V_REF}" ]; then
+            PYTHONPATH="$COMFY_DIR" "$PY" -m pytest -q -rs -m requires_orbit_v057 tests/test_nodes_cpu.py
+          fi
 
       - name: Load nodes in Windows Embeddable Python 3.13
         if: inputs.portable && runner.os == 'Windows' && matrix.channel != 'master'

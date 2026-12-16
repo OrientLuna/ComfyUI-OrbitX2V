@@ -4360,13 +4360,11 @@ def test_v053_platos_key_vace_cache_fasth3_meta_and_workflows(tmp_path: Path, mo
         assert "/path/to/" not in (ui_dir / wf_name).read_text(encoding="utf-8")
 
 
+@pytest.mark.requires_orbit_v057
 def test_diagnostics_v2_schema_honest_step_cache_and_load_verified(monkeypatch, tmp_path: Path) -> None:
     """Verify schema_version=2, backwards-compat v1 keys, honest step_cache status, and load_verified propagation."""
     if str(ROOT) not in sys.path:
         monkeypatch.syspath_prepend(str(ROOT))
-    orbit_root = ROOT.parent / "orbit-x2v"
-    if orbit_root.is_dir() and str(orbit_root) not in sys.path:
-        monkeypatch.syspath_prepend(str(orbit_root))
     import nodes as nodes_mod
     from orbit_x2v.dense.checkpoint_audit import LoadConsumptionAudit, audit_checkpoint_header, finalize_load_audit
 
@@ -4459,6 +4457,7 @@ def test_diagnostics_v2_schema_honest_step_cache_and_load_verified(monkeypatch, 
     assert not any("<=32 GB" in h or "`ComfyUI Free`" in h for h in hints_a14b)
 
 
+@pytest.mark.requires_orbit_v057
 def test_pkgB_streamer_evict_to_meta_on_tight_ram_unload_and_rehydrate(monkeypatch) -> None:
     """Verify tight-RAM unload evicts streamed weights to meta (no CPU OOM spike) and reloads seamlessly."""
     import orbit_x2v.dense.streaming as dense_streaming
@@ -4574,6 +4573,7 @@ def test_pkgB_streamer_evict_to_meta_on_tight_ram_unload_and_rehydrate(monkeypat
     assert float(mp.model.diffusion_model.blocks[0].weight[0, 0].item()) == 2.0
 
 
+@pytest.mark.requires_orbit_v057
 def test_pkgD_multilora_auto_concat_and_budget_keep_downshift(monkeypatch) -> None:
     """Package D: native stacked bypass LoRAs auto-compile via exact_concat and downshift keep_gpu_blocks."""
     from nodes import _attach_h3_block_streamer
@@ -4719,6 +4719,213 @@ def test_pkgE_diagnostics_v2_optional_multilora_section() -> None:
     with_lora = build_model_info_v2(**common_kw, multilora_overhead=ov)
     assert with_lora["schema_version"] == 2
     assert with_lora["multilora"] == ov
+
+
+def test_clone_load_audit_attribution_streamed_and_nonstreamed(monkeypatch) -> None:
+    """Clone propagates _orbit_load_audit only when sharing the DM, syncs new DM audit, and clears stale audit."""
+    if str(ROOT) not in sys.path:
+        monkeypatch.syspath_prepend(str(ROOT))
+    from nodes import _attach_h3_block_streamer, _wrap_h3_nonstreamed_clone
+
+    def _make_dm(audit=None):
+        dm = torch.nn.Module()
+        dm.blocks = torch.nn.ModuleList([torch.nn.Linear(4, 4), torch.nn.Linear(4, 4)])
+        if audit is not None:
+            dm._orbit_load_audit = audit
+        return dm
+
+    class _CloneableMP:
+        def __init__(self, dm, *, copy_stale_audit_on_override: bool = False):
+            self.model = types.SimpleNamespace(
+                diffusion_model=dm,
+                device=torch.device("cpu"),
+                current_weight_patches_uuid=None,
+            )
+            self.load_device = torch.device("cpu")
+            self.offload_device = torch.device("cpu")
+            self.patches = {}
+            self.patches_uuid = None
+            self.backup = {}
+            self.object_patches = {}
+            self.object_patches_backup = {}
+            self.hook_backup = {}
+            self._copy_stale = copy_stale_audit_on_override
+
+        def is_dynamic(self):
+            return False
+
+        def model_size(self):
+            return 1024
+
+        def clone(self, model_override=None):
+            c = _CloneableMP(
+                getattr(model_override, "diffusion_model", self.model.diffusion_model),
+                copy_stale_audit_on_override=self._copy_stale,
+            )
+            c.model = model_override if model_override is not None else self.model
+            if self._copy_stale and hasattr(self, "_orbit_load_audit"):
+                c._orbit_load_audit = self._orbit_load_audit
+            return c
+
+    parent_audit = {"audit_status": "verified", "tag": "parent"}
+    other_audit = {"audit_status": "unverified", "tag": "other"}
+
+    for mode in ("nonstreamed", "streamed"):
+        dm_parent = _make_dm(audit=parent_audit)
+        mp = _CloneableMP(dm_parent, copy_stale_audit_on_override=True)
+        mp._orbit_load_audit = parent_audit
+        if mode == "nonstreamed":
+            _wrap_h3_nonstreamed_clone(mp, exec_opts={"paradigm": "off"})
+        else:
+            _attach_h3_block_streamer(mp, dm_parent, keep_gpu_blocks=1, _full_model_size=1024)
+
+        same_clone = mp.clone()
+        assert getattr(same_clone, "_orbit_load_audit", None) is parent_audit
+
+        dm_clean_other = _make_dm(audit=None)
+        override_clean = types.SimpleNamespace(
+            diffusion_model=dm_clean_other,
+            device=torch.device("cpu"),
+            current_weight_patches_uuid=None,
+        )
+        clean_clone = mp.clone(model_override=override_clean)
+        assert not hasattr(clean_clone, "_orbit_load_audit")
+
+        dm_audited_other = _make_dm(audit=other_audit)
+        override_audited = types.SimpleNamespace(
+            diffusion_model=dm_audited_other,
+            device=torch.device("cpu"),
+            current_weight_patches_uuid=None,
+        )
+        audited_clone = mp.clone(model_override=override_audited)
+        assert getattr(audited_clone, "_orbit_load_audit", None) is other_audit
+
+
+@pytest.mark.requires_orbit_v057
+def test_rehydration_clears_stale_load_audit_when_reloaded_has_none(monkeypatch) -> None:
+    """Re-hydrating an evicted model clears stale _orbit_load_audit when the reloaded patcher/DM has none."""
+    if str(ROOT) not in sys.path:
+        monkeypatch.syspath_prepend(str(ROOT))
+    import orbit_x2v.dense.streaming as dense_streaming
+    from nodes import _attach_h3_block_streamer
+
+    class _EvictStreamer:
+        is_cuda = True
+
+        def __init__(self, dm, keep_gpu_blocks=2, device=None, auto_rebind=True):
+            self.dm = dm
+            self.device = torch.device("cpu")
+            dm._orbit_block_streamer = self
+
+        def close(self):
+            if getattr(self.dm, "_orbit_block_streamer", None) is self:
+                delattr(self.dm, "_orbit_block_streamer")
+
+    def _make_dm() -> torch.nn.Module:
+        dm = torch.nn.Module()
+        dm.blocks = torch.nn.ModuleList([torch.nn.Linear(8, 8), torch.nn.Linear(8, 8)])
+        return dm
+
+    class _RehydMP:
+        def __init__(self, has_audit: bool):
+            self.model = types.SimpleNamespace(
+                diffusion_model=_make_dm(),
+                device=torch.device("cpu"),
+                model_loaded_weight_memory=0,
+                model_offload_buffer_memory=0,
+                current_weight_patches_uuid=None,
+            )
+            if has_audit:
+                self._orbit_load_audit = {"audit_status": "verified"}
+            self.load_device = torch.device("cpu")
+            self.offload_device = torch.device("cpu")
+            self.patches = {}
+            self.patches_uuid = None
+            self.backup = {}
+            self.object_patches = {}
+            self.object_patches_backup = {}
+            self.hook_backup = {}
+            self.cached_patcher_init = (lambda: _RehydMP(has_audit=False), ())
+
+        def is_dynamic(self):
+            return False
+
+        def model_size(self):
+            return 1024
+
+        def load(self, *a, **kw):
+            pass
+
+        def unpatch_model(self, device_to=None, unpatch_weights=True):
+            pass
+
+        def clone(self):
+            c = _RehydMP.__new__(_RehydMP)
+            c.model = self.model
+            c.load_device = self.load_device
+            c.offload_device = self.offload_device
+            c.patches = {}
+            c.patches_uuid = None
+            c.backup = {}
+            c.object_patches = {}
+            c.object_patches_backup = {}
+            c.hook_backup = {}
+            c.cached_patcher_init = self.cached_patcher_init
+            return c
+
+    monkeypatch.setattr(dense_streaming, "FixedSlotBlockStreamer", _EvictStreamer)
+    monkeypatch.setattr(
+        dense_streaming,
+        "should_evict_weights_on_unload",
+        lambda _dm: (True, {"host_avail_bytes": 4 * (1024**3)}),
+    )
+
+    mp = _RehydMP(has_audit=True)
+    _attach_h3_block_streamer(mp, mp.model.diffusion_model, keep_gpu_blocks=1)
+    mp2 = mp.clone()
+    assert getattr(mp2, "_orbit_load_audit", None) == {"audit_status": "verified"}
+
+    mp.load(torch.device("cpu"))
+    mp.unpatch_model(torch.device("cpu"), unpatch_weights=True)
+    assert mp._orbit_streamer_state["weights_evicted"] is True
+
+    mp2.load(torch.device("cpu"))
+    assert mp._orbit_streamer_state["weights_evicted"] is False
+    assert not hasattr(mp, "_orbit_load_audit")
+    assert not hasattr(mp2, "_orbit_load_audit")
+
+
+def test_release_streamer_state_legacy_engine_fallback(monkeypatch) -> None:
+    """_release_streamer_state closes streamer cleanly and skips meta eviction when v0.5.7 symbols are absent."""
+    if str(ROOT) not in sys.path:
+        monkeypatch.syspath_prepend(str(ROOT))
+    import orbit_x2v.dense as dense_pkg
+    from nodes import _release_streamer_state
+
+    stub_streaming = types.ModuleType("orbit_x2v.dense.streaming")
+    stub_streaming._move_module_to_device = lambda mod, dev: True
+    monkeypatch.setitem(sys.modules, "orbit_x2v.dense.streaming", stub_streaming)
+    monkeypatch.setattr(dense_pkg, "streaming", stub_streaming, raising=False)
+
+    closed: list[bool] = []
+
+    class _FakeStreamer:
+        is_cuda = False
+
+        def close(self) -> None:
+            closed.append(True)
+
+    dm = torch.nn.Linear(4, 4)
+    state = {
+        "streamer": _FakeStreamer(),
+        "offload_failed": False,
+        "dm_ref": lambda: dm,
+    }
+    moved = _release_streamer_state(state)
+    assert moved is True
+    assert closed == [True]
+    assert state["streamer"] is None
+    assert not state.get("weights_evicted")
 
 
 

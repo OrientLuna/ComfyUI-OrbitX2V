@@ -6,6 +6,9 @@ on:
       extended:
         type: boolean
         default: false
+      orbit_x2v_ref:
+        type: string
+        default: ""
 
 jobs:
   pytest:
@@ -35,19 +38,34 @@ jobs:
             pyproject.toml
 
       - name: Install CPU-only PyTorch and node dependencies
+        env:
+          ORBIT_X2V_REF: ${{ inputs.orbit_x2v_ref }}
+          PLUGIN_SHA: ${{ github.sha }}
         shell: bash
         run: |
           PY="${{ steps.setup-py.outputs.python-path }}"
           uv pip install --python "$PY" --index-url https://download.pytorch.org/whl/cpu torch
           uv pip install --python "$PY" -r requirements.txt pytest
-          "$PY" -c "import torch; assert torch.version.cuda is None"
+          if [ -n "${ORBIT_X2V_REF}" ]; then
+            uv pip install --python "$PY" --no-deps --reinstall "orbit-x2v @ git+https://github.com/OrientLuna/OrbitX2V.git@${ORBIT_X2V_REF}"
+          fi
+          "$PY" -c "import importlib.metadata as m, orbit_x2v, torch; assert torch.version.cuda is None; print('PROVENANCE plugin_sha=${PLUGIN_SHA} orbit_ref=${ORBIT_X2V_REF:-pypi} orbit_ver=' + m.version('orbit-x2v') + ' orbit_file=' + orbit_x2v.__file__)"
 
       - name: Run version & node unit tests
+        env:
+          ORBIT_X2V_REF: ${{ inputs.orbit_x2v_ref }}
         shell: bash
         run: |
           PY="${{ steps.setup-py.outputs.python-path }}"
           "$PY" ci/check_version.py
-          "$PY" -m pytest -q -rs tests/test_nodes_cpu.py tests/test_comfyui_contracts.py tests/test_lifecycle.py --junitxml=junit-nodes.xml
+          MARKER_ARGS=()
+          if [ -z "${ORBIT_X2V_REF}" ]; then
+            NEED_FILTER=$("$PY" -c "import importlib.metadata as m; from packaging.version import Version; print('1' if Version(m.version('orbit-x2v')) < Version('0.5.7') else '0')")
+            if [ "$NEED_FILTER" = "1" ]; then
+              MARKER_ARGS=(-m "not requires_orbit_v057")
+            fi
+          fi
+          "$PY" -m pytest -q -rs "${MARKER_ARGS[@]}" tests/test_nodes_cpu.py tests/test_comfyui_contracts.py tests/test_lifecycle.py --junitxml=junit-nodes.xml
 
       - name: Upload JUnit report
         if: always()
@@ -103,4 +121,4 @@ jobs:
           uv pip install --python "$PY" --index-url https://download.pytorch.org/whl/cpu torch
           uv pip install --python "$PY" -r requirements.txt "orbit-x2v==${ENGINE_FLOOR}" pytest
           "$PY" -c "import importlib.metadata as m; assert m.version('orbit-x2v') == '${ENGINE_FLOOR}'"
-          "$PY" -m pytest -q -rs tests/test_nodes_cpu.py tests/test_comfyui_contracts.py tests/test_lifecycle.py
+          "$PY" -m pytest -q -rs -m "not requires_orbit_v057" tests/test_nodes_cpu.py tests/test_comfyui_contracts.py tests/test_lifecycle.py

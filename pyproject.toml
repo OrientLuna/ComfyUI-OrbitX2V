@@ -32,3 +32,6 @@ includes = ["example_workflows"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 norecursedirs = [".git", "example_workflows", ".github"]
+markers = [
+    "requires_orbit_v057: tests that require orbit-x2v >= 0.5.7 engine APIs",
+]

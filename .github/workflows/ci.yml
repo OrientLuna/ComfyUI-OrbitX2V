@@ -17,6 +17,12 @@ on:
       - 'assets/**'
       - 'LICENSE'
   workflow_dispatch:
+    inputs:
+      orbit_x2v_ref:
+        description: "Optional orbit-x2v git ref or SHA to pair-test instead of PyPI"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -28,6 +34,10 @@ concurrency:
 jobs:
   test-unit:
     uses: ./.github/workflows/test-unit.yml
+    with:
+      orbit_x2v_ref: ${{ inputs.orbit_x2v_ref || '' }}
 
   test-comfyui:
     uses: ./.github/workflows/test-comfyui.yml
+    with:
+      orbit_x2v_ref: ${{ inputs.orbit_x2v_ref || '' }}
