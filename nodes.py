@@ -2996,12 +2996,8 @@ def _load_dit_model_common(
     for hint_msg in compat_hints:
         logging.info("%s compatibility hint: %s", caller_name, hint_msg)
 
-    try:
-        from .diagnostics import build_model_info_v2
-    except ImportError:
-        from diagnostics import build_model_info_v2  # type: ignore
-
-    info = build_model_info_v2(
+    diag_mod = _load_diagnostics_module()
+    info = diag_mod.build_model_info_v2(
         unet_name=unet_name,
         weight_dtype=weight_dtype,
         family_id=detected_family,
@@ -3026,6 +3022,32 @@ def _load_dit_model_common(
     return model_patcher, info
 
 
+def _load_diagnostics_module() -> Any:
+    try:
+        from . import diagnostics as diag_mod  # type: ignore
+
+        return diag_mod
+    except ImportError:
+        try:
+            import diagnostics as diag_mod  # type: ignore
+
+            return diag_mod
+        except ImportError:
+            import importlib.util
+
+            diag_path = Path(__file__).resolve().parent / "diagnostics.py"
+            mod_name = "_orbitx2v_diagnostics_local"
+            if mod_name in sys.modules:
+                return sys.modules[mod_name]
+            spec = importlib.util.spec_from_file_location(mod_name, str(diag_path))
+            if spec is None or spec.loader is None:
+                raise ImportError(f"Cannot load diagnostics module from {diag_path}")
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[mod_name] = mod
+            spec.loader.exec_module(mod)
+            return mod
+
+
 def _build_dit_compatibility_hints(
     family_id: str,
     unet_name: str,
@@ -3039,12 +3061,8 @@ def _build_dit_compatibility_hints(
     strict_audit: dict[str, Any] | None = None,
 ) -> list[str]:
     """Return practical ComfyUI workflow compatibility hints for the detected DiT family & VRAM."""
-    try:
-        from .diagnostics import build_dit_compatibility_hints
-    except ImportError:
-        from diagnostics import build_dit_compatibility_hints  # type: ignore
-
-    return build_dit_compatibility_hints(
+    diag_mod = _load_diagnostics_module()
+    return diag_mod.build_dit_compatibility_hints(
         family_id=family_id,
         unet_name=unet_name,
         vram_gib=vram_gib,
