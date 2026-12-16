@@ -790,11 +790,18 @@ def _state_locked(fn):
 @_state_locked
 def _release_streamer_state(state: dict[str, Any]) -> bool:
     """Release streamer resources held in ``state`` without keeping strong references to ``model_patcher``."""
-    from orbit_x2v.dense.streaming import (
-        _move_module_to_device,
-        evict_module_weights_to_meta,
-        should_evict_weights_on_unload,
-    )
+    from orbit_x2v.dense.streaming import _move_module_to_device
+
+    try:
+        from orbit_x2v.dense.streaming import (
+            evict_module_weights_to_meta,
+            should_evict_weights_on_unload,
+        )
+    except ImportError:
+        evict_module_weights_to_meta = None
+
+        def should_evict_weights_on_unload(_dm: Any) -> tuple[bool, dict[str, Any]]:
+            return False, {"reason": "unsupported_engine_version"}
 
     streamer = state.get("streamer")
     dm_moved = True
@@ -805,7 +812,9 @@ def _release_streamer_state(state: dict[str, Any]) -> bool:
             streamer.close()
             state["streamer"] = None
         del streamer
-        gc.collect()
+        # Do not invoke gc.collect() synchronously inside ModelPatcher.detach() /
+        # LoadedModel.model_unload(): collecting dereferenced LoadedModel instances
+        # triggers cleanup_models() mid-iteration inside ComfyUI free_memory().
         from orbit_x2v.pinned_memory import malloc_trim
         malloc_trim()
         if was_cuda and torch.cuda.is_available():
@@ -850,7 +859,6 @@ def _release_streamer_state(state: dict[str, Any]) -> bool:
                     dm_moved = True
                     state["weights_evicted"] = True
                     state["last_evicted_bytes"] = int(freed_bytes)
-                    gc.collect()
                     malloc_trim()
                     if torch.cuda.is_available():
                         try:
@@ -1152,7 +1160,10 @@ def _compile_dm_multilora_if_needed(dm: Any) -> Any | None:
             break
     if not needs_compile:
         return None
-    from orbit_x2v.dense.loader import _compile_model_multilora_unlocked
+    try:
+        from orbit_x2v.dense.loader import _compile_model_multilora_unlocked
+    except ImportError:
+        return None
 
     return _compile_model_multilora_unlocked(dm, mode="exact_concat")
 
@@ -1162,7 +1173,13 @@ def _rebalance_streamer_for_adapters(state: dict[str, Any], dm: Any) -> bool:
     if dm is None:
         return False
     from orbit_x2v.dense.runner import resolve_keep_gpu_blocks
-    from orbit_x2v.dense.streaming import measure_model_block_bytes, measure_multilora_overhead_bytes
+    from orbit_x2v.dense.streaming import measure_model_block_bytes
+
+    try:
+        from orbit_x2v.dense.streaming import measure_multilora_overhead_bytes
+    except ImportError:
+        def measure_multilora_overhead_bytes(_dm: Any) -> dict[str, int]:
+            return {"total_adapter_bytes": 0}
 
     full_sz = int(state.get("full_model_size", 0) or 0)
     cur_keep = int(state.get("keep_gpu_blocks", 0) or 0)

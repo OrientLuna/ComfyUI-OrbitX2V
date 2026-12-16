@@ -4366,7 +4366,7 @@ def test_diagnostics_v2_schema_honest_step_cache_and_load_verified(monkeypatch, 
         monkeypatch.syspath_prepend(str(ROOT))
     orbit_root = ROOT.parent / "orbit-x2v"
     if orbit_root.is_dir() and str(orbit_root) not in sys.path:
-        monkeypatch.syspath.prepend(str(orbit_root))
+        monkeypatch.syspath_prepend(str(orbit_root))
     import nodes as nodes_mod
     from orbit_x2v.dense.checkpoint_audit import LoadConsumptionAudit, audit_checkpoint_header, finalize_load_audit
 
