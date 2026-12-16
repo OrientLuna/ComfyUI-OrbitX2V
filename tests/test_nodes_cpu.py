@@ -4574,6 +4574,121 @@ def test_pkgB_streamer_evict_to_meta_on_tight_ram_unload_and_rehydrate(monkeypat
     assert float(mp.model.diffusion_model.blocks[0].weight[0, 0].item()) == 2.0
 
 
+def test_pkgD_multilora_auto_concat_and_budget_keep_downshift(monkeypatch) -> None:
+    """Package D: native stacked bypass LoRAs auto-compile via exact_concat and downshift keep_gpu_blocks."""
+    from nodes import _attach_h3_block_streamer
+    import orbit_x2v.dense.runner as dense_runner
+    import orbit_x2v.dense.streaming as dense_streaming
+    from orbit_x2v.dense.loader import SVDQuantBypassLinear
+
+    class _FakeQBase(torch.nn.Module):
+        def __init__(self, dim: int = 32) -> None:
+            super().__init__()
+            self.in_features = dim
+            self.out_features = dim
+            self.weight = torch.nn.Parameter(torch.ones((dim, dim), dtype=torch.bfloat16) * 0.1, requires_grad=False)
+            self.lora_A = torch.nn.Parameter(torch.zeros((4, dim), dtype=torch.bfloat16), requires_grad=False)
+            self.lora_B = torch.nn.Parameter(torch.zeros((dim, 4), dtype=torch.bfloat16), requires_grad=False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x @ self.weight.t()
+
+    class _MultiloraDM(torch.nn.Module):
+        def __init__(self, n_blocks: int = 6, dim: int = 32) -> None:
+            super().__init__()
+            self.blocks = torch.nn.ModuleList(
+                [SVDQuantBypassLinear(_FakeQBase(dim)) for _ in range(n_blocks)]
+            )
+
+    built_keeps: list[int] = []
+
+    class _FakeStreamer:
+        def __init__(self, dm, keep_gpu_blocks, device=None, pin_host=False, **_kw) -> None:
+            self.dm = dm
+            self.keep = int(keep_gpu_blocks)
+            self.device = device or torch.device("cpu")
+            built_keeps.append(self.keep)
+
+        def close(self) -> None:
+            pass
+
+    class _MultiMP:
+        def __init__(self, dm: torch.nn.Module) -> None:
+            self.model = types.SimpleNamespace(diffusion_model=dm, device=torch.device("cpu"), current_weight_patches_uuid=None)
+            self.load_device = torch.device("cpu")
+            self.offload_device = torch.device("cpu")
+            self.patches: dict[str, list[Any]] = {}
+            self.patches_uuid = "p0"
+            self.backup = {}
+            self.object_patches = {}
+            self.object_patches_backup = {}
+            self.hook_backup = {}
+
+        def is_dynamic(self):
+            return False
+
+        def model_size(self):
+            return 1024
+
+        def load(self, *a, **kw):
+            pass
+
+        def unpatch_model(self, *a, **kw):
+            pass
+
+        def detach(self, *a, **kw):
+            return self.model
+
+    monkeypatch.setattr(dense_streaming, "FixedSlotBlockStreamer", _FakeStreamer)
+    monkeypatch.setattr(
+        dense_streaming,
+        "should_evict_weights_on_unload",
+        lambda _dm: (False, {}),
+    )
+    monkeypatch.setattr(
+        dense_runner,
+        "resolve_keep_gpu_blocks",
+        lambda vram_gb, n_blocks, *_a, unet_size_gib=None, **_kw: 2 if (unet_size_gib or 0.0) > 2.5e-5 else 5,
+    )
+
+    dm = _MultiloraDM(n_blocks=6, dim=32)
+    base_bytes = sum(dense_streaming.measure_model_block_bytes(dm)[1])
+    mp = _MultiMP(dm)
+    _attach_h3_block_streamer(
+        mp,
+        dm,
+        keep_gpu_blocks=5,
+        _full_model_size=base_bytes,
+        _exec_opts={"vram_gb": 12.0, "keep_was_auto": True},
+    )
+
+    # First load with no LoRAs: keeps 5 blocks
+    mp.load(torch.device("cpu"))
+    assert built_keeps[-1] == 5
+
+    # Attach 8 native stacked LoRAs via mp.patches -> total_measured > 1.25 * base_bytes, u_gib > 1e-4
+    for b_idx in range(6):
+        entries = []
+        for l_idx in range(8):
+            up = torch.ones((32, 4), dtype=torch.float32) * (0.01 * (l_idx + 1))
+            down = torch.ones((4, 32), dtype=torch.float32) * 0.01
+            entries.append((1.0, ("lora", (up, down, 4.0, None, None)), 1.0, None, None))
+        mp.patches[f"blocks.{b_idx}.weight"] = entries
+    mp.patches_uuid = "p_8loras"
+
+    mp.load(torch.device("cpu"))
+    # Must auto-compile all 8 branches into 1 concatenated branch of rank 32 per layer
+    for blk in dm.blocks:
+        assert len(blk._lora_adapters) == 1
+        assert blk._lora_adapters[0][0].shape == (32, 32)
+        assert blk._lora_adapters[0][1].shape == (32, 32)
+    # Must downshift keep_gpu_blocks 5 -> 2 and rebuild streamer with streamed_vram_bytes reflecting adapters
+    assert built_keeps[-1] == 2
+    assert mp._orbit_streamer_state["keep_gpu_blocks"] == 2
+    assert mp._orbit_streamer_state["streamed_vram_bytes"] > base_bytes
+
+
+
 
 
 

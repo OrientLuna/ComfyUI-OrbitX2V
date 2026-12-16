@@ -1130,14 +1130,81 @@ def _compute_streamed_vram_bytes(dm: Any, keep_gpu_blocks: int, full_model_size:
     if dm is not None and blk_container:
         fixed_b, block_b = measure_model_block_bytes(dm)
         total_measured = fixed_b + sum(block_b)
+        # Keep proportional fallback strictly for undersized mock modules; never discard LoRA/delta growth above full_model_size
         if total_measured > 0 and (
-            full_model_size <= 0 or abs(int(full_model_size) - total_measured) <= max(1024, int(0.25 * full_model_size))
+            full_model_size <= 0 or total_measured >= int(0.75 * full_model_size)
         ):
             arena_b = 2 * max(block_b[k:]) if k < len(block_b) else 0
             return int(fixed_b + sum(block_b[:k]) + arena_b)
     if full_model_size > 0:
         return int(full_model_size * min(1.0, (k + 3.0) / n_blocks))
     return 0
+
+
+def _compile_dm_multilora_if_needed(dm: Any) -> Any | None:
+    """Compile stacked LoRAs on any SVDQuantBypassLinear with >=2 branches (call inside weight-edit/lock)."""
+    if dm is None or not hasattr(dm, "modules"):
+        return None
+    needs_compile = False
+    for mod in dm.modules():
+        if len(getattr(mod, "_lora_adapters", ()) or ()) >= 2:
+            needs_compile = True
+            break
+    if not needs_compile:
+        return None
+    from orbit_x2v.dense.loader import _compile_model_multilora_unlocked
+
+    return _compile_model_multilora_unlocked(dm, mode="exact_concat")
+
+
+def _rebalance_streamer_for_adapters(state: dict[str, Any], dm: Any) -> bool:
+    """Recompute streamed VRAM footprint including stacked adapters and downshift ``keep_gpu_blocks`` if needed."""
+    if dm is None:
+        return False
+    from orbit_x2v.dense.runner import resolve_keep_gpu_blocks
+    from orbit_x2v.dense.streaming import measure_model_block_bytes, measure_multilora_overhead_bytes
+
+    full_sz = int(state.get("full_model_size", 0) or 0)
+    cur_keep = int(state.get("keep_gpu_blocks", 0) or 0)
+    state["streamed_vram_bytes"] = _compute_streamed_vram_bytes(dm, cur_keep, full_sz)
+
+    budget_gb = state.get("auto_keep_budget_gb")
+    if budget_gb is None:
+        return False
+    fixed_b, blk_b = measure_model_block_bytes(dm)
+    if not blk_b or (fixed_b + sum(blk_b)) <= 0:
+        return False
+    exec_opts = state.get("exec_opts") or {}
+    mlp_chunk_size = int(exec_opts.get("mlp_chunk_size", 0) or 0)
+    safe_keep = int(
+        resolve_keep_gpu_blocks(
+            float(budget_gb),
+            len(blk_b),
+            None,
+            runtime_paradigm=str(exec_opts.get("paradigm") or "discrete_offload"),
+            unet_size_gib=float(fixed_b + sum(blk_b)) / (1024.0**3),
+            chunked_mlp=(mlp_chunk_size > 0),
+            block_bytes=blk_b,
+            fixed_bytes=fixed_b,
+        )
+    )
+    if safe_keep >= cur_keep:
+        return False
+    overhead = measure_multilora_overhead_bytes(dm)
+    state["keep_gpu_blocks"] = safe_keep
+    state["streamed_vram_bytes"] = _compute_streamed_vram_bytes(dm, safe_keep, full_sz)
+    for ref in state.get("owner_refs", ()):
+        sib = ref() if callable(ref) else None
+        meta = getattr(sib, "_orbit_auto_budget", None) if sib is not None else None
+        if isinstance(meta, dict):
+            meta["keep_gpu_blocks"] = safe_keep
+    logging.info(
+        "OrbitX2V Multi-LoRA budget rebalance: downshifted keep_gpu_blocks %d -> %d (adapter_overhead=%.2f MiB)",
+        cur_keep,
+        safe_keep,
+        float(overhead.get("total_adapter_bytes", 0)) / (1024.0**2),
+    )
+    return True
 
 
 def _load_lora_state_dict(lora_path: str) -> dict[str, torch.Tensor]:
@@ -1213,6 +1280,7 @@ def _sync_svdquant_loras_to_dm(
             )
             done_specs.append((lpath, float(lstrength)))
         dm._orbit_applied_svdquant_loras = tuple(done_specs)
+        _compile_dm_multilora_if_needed(dm)
         _bump_dm_weight_epoch(dm)
     return cleared, last_report
 
@@ -1570,6 +1638,7 @@ def _sync_native_comfy_patches_via_bypass(
                     wrapped_mod._weight_override = prev_wo
                     wrapped_mod._weight_override_source = prev_wo_src
                     remaining.append(patch_key)
+            _compile_dm_multilora_if_needed(dm)
             dm._orbit_native_bypass_sig = cur_sig
             dm._orbit_native_intercepted_keys = frozenset(intercepted)
             _bump_dm_weight_epoch(dm)
@@ -2137,6 +2206,12 @@ def _attach_h3_block_streamer(
             "streamed_vram_bytes": streamed_vram_bytes,
             "keep_gpu_blocks": int(keep_gpu_blocks),
             "exec_opts": dict(_exec_opts) if _exec_opts else None,
+            "auto_keep_budget_gb": (
+                float(_exec_opts["vram_gb"])
+                if isinstance(_exec_opts, dict) and _exec_opts.get("vram_gb") is not None
+                else None
+            ),
+            "keep_was_auto": bool(_exec_opts.get("keep_was_auto", False)) if isinstance(_exec_opts, dict) else False,
             "in_hook_sync": False,
             "patched_uuid": None,
             "patched_owner_ref": None,
@@ -2329,10 +2404,11 @@ def _attach_h3_block_streamer(
                 getattr(getattr(mp_cur, "model", None), "diffusion_model", None) if mp_cur is not None else None
             )
             native_remaining = list(mp_patches.keys()) if mp_patches else []
+            native_changed = False
             if dm_live is not None and (
                 mp_patches or getattr(dm_live, "_orbit_native_bypass_sig", None) is not None
             ):
-                _, native_remaining, _ = _sync_native_comfy_patches_via_bypass(
+                _, native_remaining, native_changed = _sync_native_comfy_patches_via_bypass(
                     mp_cur, dm_live, streamer=state["streamer"]
                 )
             weight_patches_differ = (
@@ -2347,11 +2423,19 @@ def _attach_h3_block_streamer(
                 _unpatch_previous_cpu_patches(fallback_owner=mp_cur)
                 _reapply_object_patches(mp_cur)
             else:
+                svdq_changed = False
                 if dm_live is not None and (
                     getattr(mp_cur, "_orbit_svdquant_loras", None) is not None
                     or getattr(dm_live, "_orbit_applied_svdquant_loras", None) is not None
                 ):
-                    _sync_svdquant_loras_to_dm(mp_cur, dm_live, streamer=state["streamer"])
+                    cleared_svdq, rep_svdq = _sync_svdquant_loras_to_dm(mp_cur, dm_live, streamer=state["streamer"])
+                    svdq_changed = bool(cleared_svdq or rep_svdq is not None)
+                if dm_live is not None and (native_changed or svdq_changed):
+                    if _rebalance_streamer_for_adapters(state, dm_live):
+                        if not _release_streamer_state(state):
+                            raise RuntimeError("Failed to offload streamer for Multi-LoRA budget rebalance")
+                        state["active_owner_ref"] = None
+                        state["loaded_owner_refs"] = []
 
         if state["streamer"] is None:
             dm_pre = _resolve_dm_cur(mp_cur)
@@ -2454,6 +2538,7 @@ def _attach_h3_block_streamer(
                         _reapply_object_patches(mp_cur)
                     if getattr(mp_cur, "_orbit_svdquant_loras", None) is not None or getattr(dm_cur, "_orbit_applied_svdquant_loras", None) is not None:
                         _sync_svdquant_loras_to_dm(mp_cur, dm_cur, streamer=None)
+                    _rebalance_streamer_for_adapters(state, dm_cur)
                     state["streamer"] = _init_streamer_with_cuda_checkpoint(
                         dm_cur, int(state["keep_gpu_blocks"]), dev, state=state, mp_cur=mp_cur,
                     )
@@ -2990,6 +3075,7 @@ def _load_dit_model_common(
         "sage_fp8_attention": will_apply_sage,
         "step_cache_thresh": float(step_cache_thresh),
         "vram_gb": float(vram_gb),
+        "keep_was_auto": bool(req_keep == "auto"),
     }
     is_quantized_dm = _model_has_quantized_or_svdquant_layers(dm)
     host_avail_gib = _effective_host_available_gib()
