@@ -4459,6 +4459,121 @@ def test_diagnostics_v2_schema_honest_step_cache_and_load_verified(monkeypatch, 
     assert not any("<=32 GB" in h or "`ComfyUI Free`" in h for h in hints_a14b)
 
 
+def test_pkgB_streamer_evict_to_meta_on_tight_ram_unload_and_rehydrate(monkeypatch) -> None:
+    """Verify tight-RAM unload evicts streamed weights to meta (no CPU OOM spike) and reloads seamlessly."""
+    import orbit_x2v.dense.streaming as dense_streaming
+    from nodes import _attach_h3_block_streamer
+
+    class _EvictStreamer:
+        is_cuda = True
+
+        def __init__(self, dm, keep_gpu_blocks=2, device=None, auto_rebind=True):
+            self.dm = dm
+            self.device = torch.device("cpu")
+            dm._orbit_block_streamer = self
+
+        def close(self):
+            if getattr(self.dm, "_orbit_block_streamer", None) is self:
+                delattr(self.dm, "_orbit_block_streamer")
+
+    def _make_dm(tag: int) -> torch.nn.Module:
+        dm = torch.nn.Module()
+        dm.blocks = torch.nn.ModuleList([torch.nn.Linear(8, 8), torch.nn.Linear(8, 8)])
+        with torch.no_grad():
+            dm.blocks[0].weight.fill_(float(tag))
+        return dm
+
+    rehydrate_calls: list[int] = []
+    unpatch_devices: list[object] = []
+
+    class _FakeMP:
+        def __init__(self, tag: int = 1):
+            self.model = types.SimpleNamespace(
+                diffusion_model=_make_dm(tag),
+                device=torch.device("cpu"),
+                model_loaded_weight_memory=0,
+                model_offload_buffer_memory=0,
+                current_weight_patches_uuid=None,
+            )
+            self.load_device = torch.device("cpu")
+            self.offload_device = torch.device("cpu")
+            self.patches = {}
+            self.patches_uuid = None
+            self.backup = {"dummy": types.SimpleNamespace(inplace_update=False, weight=torch.zeros(1))}
+            self.object_patches = {}
+            self.object_patches_backup = {}
+            self.hook_backup = {}
+            self.cached_patcher_init = (self._reinit, (tag + 1,))
+
+        @staticmethod
+        def _reinit(next_tag: int):
+            rehydrate_calls.append(next_tag)
+            return _FakeMP(next_tag)
+
+        def is_dynamic(self):
+            return False
+
+        def model_size(self):
+            return 1024
+
+        def load(self, *a, **kw):
+            pass
+
+        def unpatch_model(self, device_to=None, unpatch_weights=True):
+            unpatch_devices.append((device_to, unpatch_weights))
+            if device_to is not None:
+                # Simulate Comfy calling model.to(cpu) — must NOT be triggered when weights are meta!
+                for p in self.model.diffusion_model.parameters():
+                    assert p.device.type != "meta"
+
+        def detach(self, unpatch_all=True):
+            self.unpatch_model(self.offload_device, unpatch_weights=unpatch_all)
+
+        def clone(self):
+            c = _FakeMP.__new__(_FakeMP)
+            c.model = self.model
+            c.load_device = self.load_device
+            c.offload_device = self.offload_device
+            c.patches = {}
+            c.patches_uuid = None
+            c.backup = {}
+            c.object_patches = {}
+            c.object_patches_backup = {}
+            c.hook_backup = {}
+            c.cached_patcher_init = self.cached_patcher_init
+            return c
+
+    monkeypatch.setattr(dense_streaming, "FixedSlotBlockStreamer", _EvictStreamer)
+    monkeypatch.setattr(
+        dense_streaming,
+        "should_evict_weights_on_unload",
+        lambda _dm: (True, {"host_avail_bytes": 4 * (1024**3)}),
+    )
+
+    mp = _FakeMP(tag=1)
+    _attach_h3_block_streamer(mp, mp.model.diffusion_model, keep_gpu_blocks=1)
+    mp2 = mp.clone()
+
+    mp.load(torch.device("cpu"))
+    assert mp.model.diffusion_model.blocks[0].weight.device.type == "cpu"
+
+    # Unload must evict weights to meta cleanly and pass device_to=None to orig_unpatch
+    mp.unpatch_model(torch.device("cpu"), unpatch_weights=True)
+    state = mp._orbit_streamer_state
+    assert state["weights_evicted"] is True
+    assert mp.model.diffusion_model.blocks[0].weight.device.type == "meta"
+    assert mp.backup == {}
+    assert unpatch_devices[-1] == (None, True)
+
+    # Subsequent load seamlessly re-hydrates model across BOTH mp and sibling clone mp2
+    mp2.load(torch.device("cpu"))
+    assert rehydrate_calls == [2]
+    assert state["weights_evicted"] is False
+    assert mp.model is mp2.model
+    assert mp.model.diffusion_model.blocks[0].weight.device.type == "cpu"
+    assert float(mp.model.diffusion_model.blocks[0].weight[0, 0].item()) == 2.0
+
+
 
 
 

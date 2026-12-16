@@ -790,7 +790,11 @@ def _state_locked(fn):
 @_state_locked
 def _release_streamer_state(state: dict[str, Any]) -> bool:
     """Release streamer resources held in ``state`` without keeping strong references to ``model_patcher``."""
-    from orbit_x2v.dense.streaming import _move_module_to_device
+    from orbit_x2v.dense.streaming import (
+        _move_module_to_device,
+        evict_module_weights_to_meta,
+        should_evict_weights_on_unload,
+    )
 
     streamer = state.get("streamer")
     dm_moved = True
@@ -812,11 +816,56 @@ def _release_streamer_state(state: dict[str, Any]) -> bool:
         offload_dev = torch.device("cpu")
         dm_ref = state.get("dm_ref")
         dm_obj = dm_ref() if dm_ref is not None else None
+        evicted_to_meta = False
         if was_cuda and dm_obj is not None:
-            try:
-                _move_module_to_device(dm_obj, offload_dev)
-            except Exception:
-                dm_moved = False
+            can_rehydrate = False
+            for r in state.get("owner_refs", ()):
+                owner = r() if callable(r) else None
+                init_info = getattr(owner, "cached_patcher_init", None) if owner is not None else None
+                if isinstance(init_info, tuple) and len(init_info) >= 2 and callable(init_info[0]):
+                    can_rehydrate = True
+                    break
+
+            force_evict = state.get("evict_on_unload")
+            should_evict = False
+            evict_diag: dict[str, Any] = {}
+            if can_rehydrate:
+                if force_evict is True:
+                    should_evict = True
+                elif force_evict is False:
+                    should_evict = False
+                else:
+                    should_evict, evict_diag = should_evict_weights_on_unload(dm_obj)
+
+            if should_evict:
+                try:
+                    freed_bytes = evict_module_weights_to_meta(dm_obj)
+                    evicted_to_meta = True
+                    dm_moved = True
+                    state["weights_evicted"] = True
+                    state["last_evicted_bytes"] = int(freed_bytes)
+                    gc.collect()
+                    malloc_trim()
+                    if torch.cuda.is_available():
+                        try:
+                            torch.cuda.empty_cache()
+                        except Exception:
+                            pass
+                    logging.info(
+                        "OrbitX2V evicted %.2f GiB streamed weights to meta on tight-RAM unload "
+                        "(host_avail=%.2f GiB; will re-hydrate on next load)",
+                        freed_bytes / (1024.0**3),
+                        float(evict_diag.get("host_avail_bytes", 0)) / (1024.0**3),
+                    )
+                except Exception:
+                    evicted_to_meta = False
+
+            if not evicted_to_meta:
+                state["weights_evicted"] = False
+                try:
+                    _move_module_to_device(dm_obj, offload_dev)
+                except Exception:
+                    dm_moved = False
         state["offload_failed"] = not dm_moved
         model_ref = state.get("model_ref")
         model_obj = model_ref() if model_ref is not None else None
@@ -1548,10 +1597,16 @@ def _apply_h3_exec_options(
             from orbit_x2v.adapters.wan22 import VaceHintStepCache
 
             vram_gb_opt = float(exec_opts.get("vram_gb", 16.0) or 16.0)
-            vace_cache = VaceHintStepCache(
-                threshold=step_cache_thresh,
-                cpu_offload=(vram_gb_opt < 32.0),
-            )
+            if "storage_mode" in inspect.signature(VaceHintStepCache).parameters:
+                vace_cache = VaceHintStepCache(
+                    threshold=step_cache_thresh,
+                    storage_mode="auto",
+                )
+            else:
+                vace_cache = VaceHintStepCache(
+                    threshold=step_cache_thresh,
+                    cpu_offload=(vram_gb_opt < 32.0),
+                )
             if vace_cache.wrap_vace_forward(dm):
                 model_patcher._orbit_vace_step_cache = vace_cache
 
@@ -2081,10 +2136,65 @@ def _attach_h3_block_streamer(
             dm._orbit_streamer_state = state
 
     def _resolve_dm_cur(mp_cur: Any = None) -> Any:
-        dm_cur = dm_ref() if dm_ref is not None else None
+        st_dm_ref = state.get("dm_ref")
+        dm_cur = st_dm_ref() if st_dm_ref is not None else None
+        if dm_cur is None and dm_ref is not None:
+            dm_cur = dm_ref()
         if dm_cur is None and mp_cur is not None:
             dm_cur = getattr(getattr(mp_cur, "model", None), "diffusion_model", None)
         return dm_cur
+
+    def _rehydrate_evicted_model(mp_cur: Any) -> tuple[Any, Any]:
+        nonlocal dm_ref, model_ref
+        init_info = getattr(mp_cur, "cached_patcher_init", None) if mp_cur is not None else None
+        if not (isinstance(init_info, tuple) and len(init_info) >= 2 and callable(init_info[0])):
+            for r in state.get("owner_refs", ()):
+                cand = r() if callable(r) else None
+                cand_init = getattr(cand, "cached_patcher_init", None) if cand is not None else None
+                if isinstance(cand_init, tuple) and len(cand_init) >= 2 and callable(cand_init[0]):
+                    init_info = cand_init
+                    break
+        if not (isinstance(init_info, tuple) and len(init_info) >= 2 and callable(init_info[0])):
+            raise RuntimeError("Evicted model cannot be re-hydrated because cached_patcher_init is missing")
+        init_fn, init_args = init_info[0], init_info[1]
+        reloaded_mp = init_fn(*init_args)
+        new_model = getattr(reloaded_mp, "model", None)
+        new_dm = getattr(new_model, "diffusion_model", None)
+        if new_model is None or new_dm is None:
+            raise RuntimeError("Re-hydration loader returned a model without diffusion_model")
+        try:
+            model_ref = weakref.ref(new_model)
+        except TypeError:
+            model_ref = None
+        try:
+            dm_ref = weakref.ref(new_dm)
+        except TypeError:
+            dm_ref = None
+        state["model_ref"] = model_ref
+        state["dm_ref"] = dm_ref
+        state["weights_evicted"] = False
+        state["patched_uuid"] = None
+        state["patched_owner_ref"] = None
+        state["patched_unpatch"] = None
+        state["offload_failed"] = False
+        new_dm._orbit_streamer_state = state
+        for r in state.get("owner_refs", ()):
+            sib = r() if callable(r) else None
+            if sib is not None:
+                sib.model = new_model
+                if hasattr(reloaded_mp, "_orbit_load_audit"):
+                    sib._orbit_load_audit = reloaded_mp._orbit_load_audit
+        if mp_cur is not None:
+            mp_cur.model = new_model
+            if hasattr(reloaded_mp, "_orbit_load_audit"):
+                mp_cur._orbit_load_audit = reloaded_mp._orbit_load_audit
+            if state.get("exec_opts"):
+                _apply_h3_exec_options(mp_cur, state.get("exec_opts"))
+        logging.info(
+            "OrbitX2V re-hydrated evicted model from disk (previous eviction=%.2f GiB)",
+            float(state.get("last_evicted_bytes", 0)) / (1024.0**3),
+        )
+        return new_model, new_dm
 
     def _clear_sibling_current_hooks(exclude_mp: Any = None) -> None:
         for r in state.get("owner_refs", ()):
@@ -2233,6 +2343,9 @@ def _attach_h3_block_streamer(
                     _sync_svdquant_loras_to_dm(mp_cur, dm_live, streamer=state["streamer"])
 
         if state["streamer"] is None:
+            dm_pre = _resolve_dm_cur(mp_cur)
+            if state.get("weights_evicted") or getattr(dm_pre, "_orbit_weights_evicted", False):
+                m_cur, dm_pre = _rehydrate_evicted_model(mp_cur)
             if state.get("patched_uuid") is not None and cur_uuid != state["patched_uuid"]:
                 _unpatch_previous_cpu_patches(fallback_owner=mp_cur)
                 _reapply_object_patches(mp_cur)
@@ -2435,6 +2548,14 @@ def _attach_h3_block_streamer(
                     patched_owner is None and state.get("patched_uuid") is not None
                 ):
                     _unpatch_previous_cpu_patches(fallback_owner=mp_cur)
+                if state.get("weights_evicted"):
+                    if getattr(mp_cur, "backup", None):
+                        mp_cur.backup.clear()
+                    if orig_fn is orig_unpatch_fn:
+                        if "device_to" in kwargs:
+                            kwargs = dict(kwargs, device_to=None)
+                        elif len(args) >= 1 and args[0] is not None:
+                            args = (None,) + args[1:]
                 else:
                     _restore_owner_backups(mp_cur)
                     if patched_owner is None or patched_owner is mp_cur:
@@ -2463,11 +2584,11 @@ def _attach_h3_block_streamer(
             bool(args[1]) if len(args) > 1 else True
         )
         if unpatch_weights:
-            cpu_dev = torch.device("cpu")
+            target_dev = None if state.get("weights_evicted") else torch.device("cpu")
             if "device_to" in kwargs and kwargs["device_to"] is not None:
-                kwargs = dict(kwargs, device_to=cpu_dev)
+                kwargs = dict(kwargs, device_to=target_dev)
             elif len(args) >= 1 and args[0] is not None:
-                args = (cpu_dev,) + args[1:]
+                args = (target_dev,) + args[1:]
         return _finish_unload(mp_ref(), unpatch_weights, orig_unpatch_fn, unpatch_is_method, *args, **kwargs)
 
     @locked
@@ -2967,10 +3088,16 @@ def _load_dit_model_common(
         if dm is not None and (callable(getattr(dm, "forward_vace", None)) or bool(getattr(dm, "vace_blocks", None))):
             from orbit_x2v.adapters.wan22 import VaceHintStepCache
 
-            vace_cache = VaceHintStepCache(
-                threshold=float(step_cache_thresh),
-                cpu_offload=(float(vram_gb) < 32.0),
-            )
+            if "storage_mode" in inspect.signature(VaceHintStepCache).parameters:
+                vace_cache = VaceHintStepCache(
+                    threshold=float(step_cache_thresh),
+                    storage_mode="auto",
+                )
+            else:
+                vace_cache = VaceHintStepCache(
+                    threshold=float(step_cache_thresh),
+                    cpu_offload=(float(vram_gb) < 32.0),
+                )
             if vace_cache.wrap_vace_forward(dm):
                 model_patcher._orbit_vace_step_cache = vace_cache
                 vace_cache_active = True
