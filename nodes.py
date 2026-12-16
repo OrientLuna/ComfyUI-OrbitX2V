@@ -2051,6 +2051,8 @@ def _wrap_h3_nonstreamed_clone(
                 cloned._orbit_svdquant_loras = tuple(getattr(mp_cur, "_orbit_svdquant_loras", ()))
             if mp_cur is not None and isinstance(getattr(mp_cur, "_orbit_auto_budget", None), dict):
                 cloned._orbit_auto_budget = dict(mp_cur._orbit_auto_budget)
+            if mp_cur is not None and hasattr(mp_cur, "_orbit_load_audit"):
+                cloned._orbit_load_audit = getattr(mp_cur, "_orbit_load_audit", None)
             cur_dm = getattr(getattr(mp_cur, "model", None), "diffusion_model", None) if mp_cur is not None else None
             cloned_dm = getattr(getattr(cloned, "model", None), "diffusion_model", None)
             same_dm = cloned_dm is not None and cloned_dm is cur_dm
@@ -2723,6 +2725,8 @@ def _attach_h3_block_streamer(
                 cloned._orbit_svdquant_loras = tuple(getattr(mp_cur, "_orbit_svdquant_loras", ()))
             if mp_cur is not None and isinstance(getattr(mp_cur, "_orbit_auto_budget", None), dict):
                 cloned._orbit_auto_budget = dict(mp_cur._orbit_auto_budget)
+            if mp_cur is not None and hasattr(mp_cur, "_orbit_load_audit"):
+                cloned._orbit_load_audit = getattr(mp_cur, "_orbit_load_audit", None)
             cur_dm = dm_ref() if dm_ref is not None else (getattr(getattr(mp_cur, "model", None), "diffusion_model", None) if mp_cur is not None else None)
             cloned_dm = getattr(getattr(cloned, "model", None), "diffusion_model", None)
             same_dm = cloned_dm is not None and cloned_dm is cur_dm
