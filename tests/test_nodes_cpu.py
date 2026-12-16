@@ -4360,6 +4360,92 @@ def test_v053_platos_key_vace_cache_fasth3_meta_and_workflows(tmp_path: Path, mo
         assert "/path/to/" not in (ui_dir / wf_name).read_text(encoding="utf-8")
 
 
+def test_diagnostics_v2_schema_honest_step_cache_and_load_verified(monkeypatch, tmp_path: Path) -> None:
+    """Verify schema_version=2, backwards-compat v1 keys, honest step_cache status, and load_verified propagation."""
+    if str(ROOT) not in sys.path:
+        monkeypatch.syspath_prepend(str(ROOT))
+    orbit_root = ROOT.parent / "orbit-x2v"
+    if orbit_root.is_dir() and str(orbit_root) not in sys.path:
+        monkeypatch.syspath.prepend(str(orbit_root))
+    import nodes as nodes_mod
+    from orbit_x2v.dense.checkpoint_audit import LoadConsumptionAudit, audit_checkpoint_header, finalize_load_audit
+
+    ckpt = tmp_path / "hy15_mock.safetensors"
+    ckpt.write_bytes(b"mock")
+
+    hdr = {
+        "__metadata__": {"model_type": "hunyuanvideo1.5_480p_t2v_distilled"},
+        "double_blocks.0.img_attn_proj.weight": {"dtype": "F8_E4M3", "shape": [16, 16], "data_offsets": [0, 256]},
+        "double_blocks.0.img_in.proj.weight": {"dtype": "F16", "shape": [16, 16, 1, 1, 1], "data_offsets": [256, 768]},
+        "img_in.proj.weight": {"dtype": "F16", "shape": [16, 16, 1, 1, 1], "data_offsets": [768, 1280]},
+        "cond_type_embedding.weight": {"dtype": "F16", "shape": [2, 16], "data_offsets": [1280, 1344]},
+        "scaled_fp8": {"dtype": "F8_E4M3", "shape": [2], "data_offsets": [1344, 1346]},
+    }
+    hdr_audit = audit_checkpoint_header(hdr, hdr["__metadata__"], ckpt, family_id="hunyuan_video_dense")
+    full_audit = finalize_load_audit(
+        hdr_audit,
+        consumption=LoadConsumptionAudit(load_verified=True, missing_keys=(), unexpected_keys=(), attached_bypasses=0),
+    )
+
+    class _DummyHYDM(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.double_blocks = torch.nn.ModuleList([torch.nn.Linear(8, 8)])
+
+    dummy_dm = _DummyHYDM()
+    dummy_mp = types.SimpleNamespace(
+        model=types.SimpleNamespace(diffusion_model=dummy_dm),
+        load_device=torch.device("cpu"),
+        model_size=lambda: 1024,
+        _orbit_load_audit=full_audit,
+    )
+
+    from orbit_x2v.plugins.model_registry import CheckpointSignature, HunyuanVideoFamilyPlugin
+
+    fake_sig = CheckpointSignature(
+        keys=frozenset({"double_blocks.0.img_attn_proj.weight", "img_in.proj.weight", "cond_type_embedding.weight", "scaled_fp8"}),
+        shapes={"img_in.proj.weight": (16, 16, 1, 1, 1)},
+        dtypes={"double_blocks.0.img_attn_proj.weight": "F8_E4M3"},
+        metadata={"model_type": "hunyuanvideo1.5_480p_t2v_distilled"},
+        total_bytes=1346,
+        num_blocks=1,
+        quant_formats=("fp8",),
+        has_svdquant_bypass=False,
+        has_heterogeneous_blocks=False,
+        block_layout=hdr_audit.block_layout,
+        quantization=hdr_audit.quantization,
+    )
+
+    fake_folder_paths = types.SimpleNamespace(get_full_path_or_raise=lambda *_a, **_k: str(ckpt))
+    monkeypatch.setitem(sys.modules, "folder_paths", fake_folder_paths)
+    monkeypatch.setattr("orbit_x2v.plugins.model_registry.inspect_safetensors_signature", lambda _p: fake_sig)
+    monkeypatch.setattr("orbit_x2v.plugins.model_registry.detect_model_family", lambda _s: (HunyuanVideoFamilyPlugin(), 0.94))
+    monkeypatch.setattr("orbit_x2v.dense.parallel_loader.read_safetensors_header", lambda _p: (dict(hdr), 0))
+    monkeypatch.setattr("orbit_x2v.dense.loader.load_pruned_diffusion_model", lambda *_a, **_k: dummy_mp)
+    monkeypatch.setattr("orbit_x2v.dense.step_cache.install_dense_step_cache", lambda *_a, **_k: object())
+    monkeypatch.setattr(nodes_mod, "_wrap_h3_nonstreamed_clone", lambda *_a, **_k: None)
+
+    _mp, info = nodes_mod._load_dit_model_common(
+        unet_name="hy15_mock.safetensors",
+        step_cache_thresh=0.08,
+        runtime_paradigm="uma_resident",
+        expect_h3=False,
+    )
+    assert info["schema_version"] == 2
+    assert info["family_id"] == "hunyuan_video_dense"
+    assert info["identity"]["generation"] == "hunyuan_1.5"
+    assert info["identity"]["task"] == "t2v"
+    assert info["identity"]["resolution_profile"] == "480p"
+    assert info["quantization"]["formats"] == ["fp8_e4m3fn"]
+    assert info["strict_audit"]["load_verified"] is True
+    assert info["step_cache_mode"] == "adapter_helper"
+    assert info["step_cache"]["requested"] is True
+    assert info["step_cache"]["dense_hook_active"] is False
+    assert info["step_cache"]["dense_mode"] == "unsupported_no_trunk_hook"
+    assert any("DenseStepCache automatic trunk hook is not enabled" in h for h in info["compatibility_hints"])
+
+
+
 
 
 

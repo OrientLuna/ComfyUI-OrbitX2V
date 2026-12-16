@@ -1543,6 +1543,17 @@ def _apply_h3_exec_options(
 
         handle = install_dense_step_cache(model_patcher, thresh=step_cache_thresh)
         model_patcher._orbit_step_cache = handle
+        dm = getattr(getattr(model_patcher, "model", None), "diffusion_model", None)
+        if dm is not None and (callable(getattr(dm, "forward_vace", None)) or bool(getattr(dm, "vace_blocks", None))):
+            from orbit_x2v.adapters.wan22 import VaceHintStepCache
+
+            vram_gb_opt = float(exec_opts.get("vram_gb", 16.0) or 16.0)
+            vace_cache = VaceHintStepCache(
+                threshold=step_cache_thresh,
+                cpu_offload=(vram_gb_opt < 32.0),
+            )
+            if vace_cache.wrap_vace_forward(dm):
+                model_patcher._orbit_vace_step_cache = vace_cache
 
 
 def _record_orbit_raw_methods(mp: Any) -> None:
@@ -2738,12 +2749,21 @@ def _load_dit_model_common(
     detected_family = "unknown"
     detected_confidence = 0.0
     strict_audit_dict: dict[str, Any] | None = None
+    detected_identity_dict: dict[str, Any] | None = None
+    detected_structure_dict: dict[str, Any] | None = None
+    detected_quant_dict: dict[str, Any] | None = None
     try:
         if str(unet_path).endswith(".safetensors") and os.path.isfile(unet_path):
             sig = inspect_safetensors_signature(unet_path)
             fam, fam_conf = detect_model_family(sig)
             detected_family = fam.family_id
             detected_confidence = float(fam_conf)
+            if hasattr(fam, "detect_identity"):
+                detected_identity_dict = fam.detect_identity(sig).to_dict()
+            if getattr(sig, "block_layout", None) is not None:
+                detected_structure_dict = sig.block_layout.to_dict()
+            if getattr(sig, "quantization", None) is not None:
+                detected_quant_dict = sig.quantization.to_dict()
             hdr, _ = read_safetensors_header(unet_path)
             strict_audit_dict = audit_h3_state_dict_compatibility(hdr, hdr.get("__metadata__"), unet_path).to_dict()
             if expect_h3 and not detected_family.startswith("minimax_h3"):
@@ -2837,6 +2857,7 @@ def _load_dit_model_common(
         "paradigm": policy.paradigm,
         "sage_fp8_attention": will_apply_sage,
         "step_cache_thresh": float(step_cache_thresh),
+        "vram_gb": float(vram_gb),
     }
     is_quantized_dm = _model_has_quantized_or_svdquant_layers(dm)
     host_avail_gib = _effective_host_available_gib()
@@ -2934,12 +2955,15 @@ def _load_dit_model_common(
             )
 
     step_cache_mode = "disabled"
+    dense_hook_active = False
+    vace_cache_active = False
     if float(step_cache_thresh) > 0.0:
         from orbit_x2v.dense.step_cache import install_dense_step_cache
 
         sc_handle = install_dense_step_cache(model_patcher, thresh=float(step_cache_thresh))
         model_patcher._orbit_step_cache = sc_handle
-        step_cache_mode = "hook" if callable(getattr(dm, "_run_blocks", None)) else "adapter_helper"
+        dense_hook_active = callable(getattr(dm, "_run_blocks", None))
+        step_cache_mode = "hook" if dense_hook_active else "adapter_helper"
         if dm is not None and (callable(getattr(dm, "forward_vace", None)) or bool(getattr(dm, "vace_blocks", None))):
             from orbit_x2v.adapters.wan22 import VaceHintStepCache
 
@@ -2949,33 +2973,56 @@ def _load_dit_model_common(
             )
             if vace_cache.wrap_vace_forward(dm):
                 model_patcher._orbit_vace_step_cache = vace_cache
-                step_cache_mode = "hook+vace_hint_cache" if callable(getattr(dm, "_run_blocks", None)) else "vace_hint_cache"
+                vace_cache_active = True
+                step_cache_mode = "hook+vace_hint_cache" if dense_hook_active else "vace_hint_cache"
+
+    patcher_audit = getattr(model_patcher, "_orbit_load_audit", None)
+    if patcher_audit is not None and hasattr(patcher_audit, "to_dict"):
+        strict_audit_dict = patcher_audit.to_dict()
+    elif strict_audit_dict is not None:
+        strict_audit_dict = {**strict_audit_dict, "load_verified": bool(strict_audit_dict.get("load_verified", False))}
 
     compat_hints = _build_dit_compatibility_hints(
         family_id=detected_family,
         unet_name=unet_name,
         vram_gib=float(vram_gb),
+        identity=detected_identity_dict,
+        host_avail_gib=host_avail_gib,
+        step_cache_requested=(float(step_cache_thresh) > 0.0),
+        dense_hook_active=dense_hook_active,
+        vace_cache_active=vace_cache_active,
+        strict_audit=strict_audit_dict,
     )
     for hint_msg in compat_hints:
         logging.info("%s compatibility hint: %s", caller_name, hint_msg)
 
-    info = {
-        "unet_name": unet_name,
-        "weight_dtype": weight_dtype,
-        "family_id": detected_family,
-        "family_confidence": round(detected_confidence, 4),
-        "paradigm": policy.paradigm,
-        "num_blocks": n_blocks,
-        "keep_gpu_blocks": resolved_keep,
-        "will_stream": will_stream,
-        "auto_decision_reason": auto_decision_reason,
-        "mlp_chunk_size": int(mlp_chunk_size),
-        "sage_fp8_applied": sage_applied,
-        "step_cache_thresh": float(step_cache_thresh),
-        "step_cache_mode": step_cache_mode,
-        "compatibility_hints": compat_hints,
-        "strict_audit": strict_audit_dict,
-    }
+    try:
+        from .diagnostics import build_model_info_v2
+    except ImportError:
+        from diagnostics import build_model_info_v2  # type: ignore
+
+    info = build_model_info_v2(
+        unet_name=unet_name,
+        weight_dtype=weight_dtype,
+        family_id=detected_family,
+        family_confidence=detected_confidence,
+        paradigm=policy.paradigm,
+        num_blocks=n_blocks,
+        keep_gpu_blocks=resolved_keep,
+        will_stream=will_stream,
+        auto_decision_reason=auto_decision_reason,
+        mlp_chunk_size=int(mlp_chunk_size),
+        sage_fp8_applied=sage_applied,
+        step_cache_thresh=float(step_cache_thresh),
+        step_cache_mode=step_cache_mode,
+        dense_hook_active=dense_hook_active,
+        vace_cache_active=vace_cache_active,
+        compat_hints=compat_hints,
+        strict_audit=strict_audit_dict,
+        identity=detected_identity_dict,
+        structure=detected_structure_dict,
+        quantization=detected_quant_dict,
+    )
     return model_patcher, info
 
 
@@ -2983,63 +3030,31 @@ def _build_dit_compatibility_hints(
     family_id: str,
     unet_name: str,
     vram_gib: float,
+    *,
+    identity: dict[str, Any] | None = None,
+    host_avail_gib: float | None = None,
+    step_cache_requested: bool = False,
+    dense_hook_active: bool = False,
+    vace_cache_active: bool = False,
+    strict_audit: dict[str, Any] | None = None,
 ) -> list[str]:
     """Return practical ComfyUI workflow compatibility hints for the detected DiT family & VRAM."""
-    fam = str(family_id or "").strip().lower()
-    uname = str(unet_name or "").strip().lower()
-    vram = float(vram_gib or 0.0)
-    hints: list[str] = []
+    try:
+        from .diagnostics import build_dit_compatibility_hints
+    except ImportError:
+        from diagnostics import build_dit_compatibility_hints  # type: ignore
 
-    if fam == "wan22_dense" or "wan2.2" in uname or "wan22" in uname:
-        hints.append(
-            "Wan2.2 A14B outputs 16-channel latents: pair Stage-3 VAELoader with `wan_2.1_vae.safetensors` "
-            "(do NOT use 48-channel `wan2.2_vae.safetensors`, which is only for Wan2.2 5B). "
-            "/ Wan2.2 14B 须搭配 16 通道 `wan_2.1_vae.safetensors` 解码（48 通道 `wan2.2_vae.safetensors` 仅用于 5B）。"
-        )
-        if 0.0 < vram <= 12.5:
-            hints.append(
-                "On <=12 GB GPUs / <=32 GB RAM hosts, run Wan2.2 A14B `high_noise` and `low_noise` experts in sequential stages "
-                "or unload between stages (`ComfyUI Free`). "
-                "/ 10–12 GB 显存或紧内存建议分步接力高/低噪双专家并及时释放缓存。"
-            )
-    elif fam == "hunyuan_video_dense" or "hunyuan" in uname:
-        if 0.0 < vram <= 12.5:
-            hints.append(
-                "On 10 GB GPUs, HunyuanVideo 1.5 Stage-1 encoders (~9.3 GiB) and untiled Stage-3 VAE (~9.4 GiB) run near the VRAM ceiling: "
-                "unload Stage-1 before sampling and enable `VAEDecodeTiled` for >33 frames. "
-                "/ 10 GB 显卡运行混元 1.5 时，请先释放编码器再采样；超过 33 帧建议改用 `VAEDecodeTiled`。"
-            )
-    elif fam == "ltx2_av_dit" or "ltx-2" in uname or "ltx2" in uname:
-        if 0.0 < vram < 24.0:
-            hints.append(
-                "LTX-2.5 22B (`mixed_w6_w4_svdq32` + Gemma-4-12B INT8-ConvRot + x2 Spatial Upscaler) is verified E2E on 16 GB GPUs "
-                "with stage isolation and tiled VAE decode (`48 GB` supports resident E2E). "
-                "/ LTX-2.5 22B 已在 16 GB 独显通过分阶段 + x2 超分 + 分块 VAE 完整闭环（48 GB 支持全常驻）。"
-            )
-    elif fam.startswith("minimax_h3") or "minimax" in uname or "minimini" in uname or "fasth3" in uname:
-        if "fasth3" in uname:
-            hints.append(
-                "FastH3 / FastH3-Omni detected: connect `OrbitX2VApplyFastH3Preset` (`video_sigmas` -> `SamplerCustomAdvanced`, `BasicGuider` CFG=1.0). "
-                "/ 检测到 FastH3 / FastH3-Omni：请连接 `OrbitX2VApplyFastH3Preset`（`video_sigmas` 接入采样器，配合 `BasicGuider` CFG=1.0）。"
-            )
-        if "triprism" in uname:
-            hints.append(
-                "TriPrism detected: run 8 steps with `BasicScheduler(simple, 8)` + `KSamplerSelect(euler)` + `BasicGuider` (CFG=1.0); "
-                "on 12 GB GPUs pair with `Plato's Key` Stage-1 (`Qwen3.5-9B INT8`). "
-                "/ 检测到 TriPrism 8 步版：请用 `BasicScheduler(simple, 8)` + `euler` + `BasicGuider`（CFG=1.0）；12 GB 显卡请搭配 `Plato's Key` Stage-1。"
-            )
-        if "nvfp4" in uname:
-            hints.append(
-                "NVFP4 checkpoint detected: native FP4 execution targets Blackwell (`sm_120/121`) with `comfy-kitchen >= 0.2.42` (20 steps `euler`/`simple`). "
-                "/ 检测到 NVFP4 权重：原生 FP4 算子面向 Blackwell（`sm_120/121`）+ `comfy-kitchen >= 0.2.42`（20 步 `euler`/`simple`）。"
-            )
-        if 0.0 < vram <= 12.5:
-            hints.append(
-                "On 10–12 GB GPUs, use `OrbitX2VLoadTextEncoder` (`Plato's Key` `Qwen3.5-9B INT8` / `Qwen3.5-2B BF16` or `Qwen3-VL-8B + ClipProj`) "
-                "paired with `pi-H3 4-Step DWD` for T2V short clips; use 16 GB+ GPUs with the 32B encoder for 5s (124f) or I2V/FL2V workflows. "
-                "/ 10–12 GB 档推荐使用 `OrbitX2VLoadTextEncoder`（`Plato's Key Qwen3.5-9B INT8` / `Qwen3.5-2B` 或 `Qwen3-VL-8B + ClipProj`）搭配 `pi-H3 4 步 DWD`；5 秒长片或图生/首尾帧建议 16 GB+。"
-            )
-    return hints
+    return build_dit_compatibility_hints(
+        family_id=family_id,
+        unet_name=unet_name,
+        vram_gib=vram_gib,
+        identity=identity,
+        host_avail_gib=host_avail_gib,
+        step_cache_requested=step_cache_requested,
+        dense_hook_active=dense_hook_active,
+        vace_cache_active=vace_cache_active,
+        strict_audit=strict_audit,
+    )
 
 
 def _dit_loader_input_types(default_example: str) -> dict[str, Any]:
