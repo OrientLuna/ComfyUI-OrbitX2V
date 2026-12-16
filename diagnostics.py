@@ -28,18 +28,20 @@ def build_dit_compatibility_hints(
     hints: list[str] = []
 
     if fam == "wan22_dense" or "wan2.2" in uname or "wan22" in uname:
-        is_5b = (scale == "5b") or ("5b" in uname)
+        is_5b = (scale == "5b") if scale not in ("", "unknown") else ("5b" in uname)
         if not is_5b:
             hints.append(
                 "Wan2.2 A14B outputs 16-channel latents: pair Stage-3 VAELoader with `wan_2.1_vae.safetensors` "
                 "(do NOT use 48-channel `wan2.2_vae.safetensors`, which is only for Wan2.2 5B). "
                 "/ Wan2.2 14B 须搭配 16 通道 `wan_2.1_vae.safetensors` 解码（48 通道 `wan2.2_vae.safetensors` 仅用于 5B）。"
             )
-        if (0.0 < vram <= 12.5) or (host_avail_gib is not None and 0.0 < float(host_avail_gib) <= 24.0):
+        avail_ram = float(host_avail_gib) if host_avail_gib is not None else 0.0
+        if (0.0 < vram <= 12.5) or (0.0 < avail_ram <= 24.0):
+            ram_desc = f" (~{avail_ram:.1f} GiB host RAM available)" if avail_ram > 0.0 else ""
             hints.append(
-                "On <=12 GB GPUs / <=32 GB RAM hosts, run Wan2.2 A14B `high_noise` and `low_noise` experts in sequential stages "
-                "or unload between stages (`ComfyUI Free`). "
-                "/ 10–12 GB 显存或紧内存建议分步接力高/低噪双专家并及时释放缓存。"
+                f"On <=12 GB GPUs or tight host RAM{ram_desc}, run Wan2.2 A14B `high_noise` and `low_noise` experts in sequential stages "
+                "to avoid full CPU-offload host RAM spikes instead of relying on full-model unload alone. "
+                "/ 10–12 GB 显存或紧内存建议分步接力高/低噪双专家并分阶段执行，避免整模型卸载回 CPU 造成内存峰值。"
             )
     elif fam == "hunyuan_video_dense" or "hunyuan" in uname:
         if task == "unknown":
@@ -121,6 +123,7 @@ def build_model_info_v2(
     identity: dict[str, Any] | None = None,
     structure: dict[str, Any] | None = None,
     quantization: dict[str, Any] | None = None,
+    memory: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble backwards-compatible v1 + structured schema_version=2 model_info payload."""
     step_cache_requested = float(step_cache_thresh) > 0.0
@@ -153,6 +156,15 @@ def build_model_info_v2(
         "identity": identity,
         "structure": structure,
         "quantization": quantization,
+        "memory": (
+            dict(memory)
+            if memory is not None
+            else {
+                "phase": "planned",
+                "keep_gpu_blocks": int(keep_gpu_blocks),
+                "will_stream": bool(will_stream),
+            }
+        ),
         "step_cache": {
             "requested": step_cache_requested,
             "dense_mode": dense_status,

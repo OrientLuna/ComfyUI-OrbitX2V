@@ -4443,6 +4443,20 @@ def test_diagnostics_v2_schema_honest_step_cache_and_load_verified(monkeypatch, 
     assert info["step_cache"]["dense_hook_active"] is False
     assert info["step_cache"]["dense_mode"] == "unsupported_no_trunk_hook"
     assert any("DenseStepCache automatic trunk hook is not enabled" in h for h in info["compatibility_hints"])
+    assert info["memory"]["phase"] == "planned"
+    assert info["memory"]["will_stream"] is False
+
+    # Structural identity.model_scale="a14b" takes precedence over filename "5b" and low-RAM hint reports actual host RAM
+    hints_a14b = nodes_mod._build_dit_compatibility_hints(
+        family_id="wan22_dense",
+        unet_name="wan2.2_v5b_custom.safetensors",
+        vram_gib=12.0,
+        identity={"model_scale": "a14b"},
+        host_avail_gib=18.5,
+    )
+    assert any("wan_2.1_vae.safetensors" in h for h in hints_a14b)
+    assert any("18.5 GiB" in h for h in hints_a14b)
+    assert not any("<=32 GB" in h or "`ComfyUI Free`" in h for h in hints_a14b)
 
 
 
