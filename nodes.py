@@ -899,10 +899,11 @@ def _release_streamer_state(
                         can_rehydrate = True
                         break
 
+                already_weights_evicted = bool(state.get("weights_evicted"))
                 force_evict = state.get("evict_on_unload")
-                should_evict = False
+                should_evict = already_weights_evicted
                 evict_diag: dict[str, Any] = {}
-                if can_rehydrate:
+                if not should_evict and can_rehydrate:
                     if force_evict is True:
                         should_evict = True
                     elif force_evict is False:
@@ -2429,6 +2430,18 @@ def _attach_h3_block_streamer(
             rehydrate_token = residency.begin_rehydrate()
             if rehydrate_token is None:
                 raise RuntimeError("Evicted model re-hydration rejected: active lease or concurrent transition")
+        prev_dm_ref = dm_ref
+        prev_model_ref = model_ref
+        prev_state_snapshot = {
+            "model_ref": state.get("model_ref"),
+            "dm_ref": state.get("dm_ref"),
+            "weights_evicted": state.get("weights_evicted"),
+            "patched_uuid": state.get("patched_uuid"),
+            "patched_owner_ref": state.get("patched_owner_ref"),
+            "patched_unpatch": state.get("patched_unpatch"),
+            "offload_failed": state.get("offload_failed"),
+        }
+        touched_owners: list[tuple[Any, Any, bool, Any]] = []
         rehydrate_committed = False
         try:
             reloaded_mp = rehydrate_from_cached_patcher_init(init_info)
@@ -2437,15 +2450,51 @@ def _attach_h3_block_streamer(
             if new_model is None or new_dm is None:
                 raise RuntimeError("Re-hydration loader returned a model without diffusion_model")
             try:
-                model_ref = weakref.ref(new_model)
+                new_model_ref = weakref.ref(new_model)
             except TypeError:
-                model_ref = None
+                new_model_ref = None
             try:
-                dm_ref = weakref.ref(new_dm)
+                new_dm_ref = weakref.ref(new_dm)
             except TypeError:
-                dm_ref = None
+                new_dm_ref = None
+            model_ref = new_model_ref
+            dm_ref = new_dm_ref
+            state["model_ref"] = new_model_ref
+            state["dm_ref"] = new_dm_ref
+            state["weights_evicted"] = False
+            state["patched_uuid"] = None
+            state["patched_owner_ref"] = None
+            state["patched_unpatch"] = None
+            state["offload_failed"] = False
             if state.get("lifecycle_gate") is not None and hasattr(new_dm, "__dict__"):
                 new_dm._orbit_lifecycle_gate = state["lifecycle_gate"]
+            new_dm._orbit_streamer_state = state
+            reloaded_audit = getattr(reloaded_mp, "_orbit_load_audit", None)
+            if reloaded_audit is None and new_dm is not None:
+                reloaded_audit = getattr(new_dm, "_orbit_load_audit", None)
+            for r in state.get("owner_refs", ()):
+                sib = r() if callable(r) else None
+                if sib is not None:
+                    had_audit = hasattr(sib, "_orbit_load_audit")
+                    prev_audit = getattr(sib, "_orbit_load_audit", None)
+                    touched_owners.append((sib, getattr(sib, "model", None), had_audit, prev_audit))
+                    sib.model = new_model
+                    if reloaded_audit is not None:
+                        sib._orbit_load_audit = reloaded_audit
+                    elif hasattr(sib, "_orbit_load_audit"):
+                        delattr(sib, "_orbit_load_audit")
+            if mp_cur is not None:
+                if all(t[0] is not mp_cur for t in touched_owners):
+                    had_audit = hasattr(mp_cur, "_orbit_load_audit")
+                    prev_audit = getattr(mp_cur, "_orbit_load_audit", None)
+                    touched_owners.append((mp_cur, getattr(mp_cur, "model", None), had_audit, prev_audit))
+                mp_cur.model = new_model
+                if reloaded_audit is not None:
+                    mp_cur._orbit_load_audit = reloaded_audit
+                elif hasattr(mp_cur, "_orbit_load_audit"):
+                    delattr(mp_cur, "_orbit_load_audit")
+                if state.get("exec_opts"):
+                    _apply_h3_exec_options(mp_cur, state.get("exec_opts"))
             if residency is not None:
                 residency.commit_rehydrate(
                     new_dm,
@@ -2454,35 +2503,19 @@ def _attach_h3_block_streamer(
                 )
             rehydrate_committed = True
         finally:
-            if residency is not None and not rehydrate_committed:
-                residency.fail_rehydrate(token=rehydrate_token)
-        state["model_ref"] = model_ref
-        state["dm_ref"] = dm_ref
-        state["weights_evicted"] = False
-        state["patched_uuid"] = None
-        state["patched_owner_ref"] = None
-        state["patched_unpatch"] = None
-        state["offload_failed"] = False
-        new_dm._orbit_streamer_state = state
-        reloaded_audit = getattr(reloaded_mp, "_orbit_load_audit", None)
-        if reloaded_audit is None and new_dm is not None:
-            reloaded_audit = getattr(new_dm, "_orbit_load_audit", None)
-        for r in state.get("owner_refs", ()):
-            sib = r() if callable(r) else None
-            if sib is not None:
-                sib.model = new_model
-                if reloaded_audit is not None:
-                    sib._orbit_load_audit = reloaded_audit
-                elif hasattr(sib, "_orbit_load_audit"):
-                    delattr(sib, "_orbit_load_audit")
-        if mp_cur is not None:
-            mp_cur.model = new_model
-            if reloaded_audit is not None:
-                mp_cur._orbit_load_audit = reloaded_audit
-            elif hasattr(mp_cur, "_orbit_load_audit"):
-                delattr(mp_cur, "_orbit_load_audit")
-            if state.get("exec_opts"):
-                _apply_h3_exec_options(mp_cur, state.get("exec_opts"))
+            needs_rollback = (not rehydrate_committed) and (residency is None or residency.needs_rehydrate())
+            if needs_rollback:
+                dm_ref = prev_dm_ref
+                model_ref = prev_model_ref
+                state.update(prev_state_snapshot)
+                for owner_obj, prev_owner_model, had_audit, prev_audit in touched_owners:
+                    owner_obj.model = prev_owner_model
+                    if had_audit:
+                        owner_obj._orbit_load_audit = prev_audit
+                    elif hasattr(owner_obj, "_orbit_load_audit"):
+                        delattr(owner_obj, "_orbit_load_audit")
+                if residency is not None:
+                    residency.fail_rehydrate(token=rehydrate_token)
         logging.info(
             "OrbitX2V re-hydrated evicted model from disk (previous eviction=%.2f GiB)",
             float(state.get("last_evicted_bytes", 0)) / (1024.0**3),
@@ -2899,17 +2932,14 @@ def _attach_h3_block_streamer(
                 released_cleanly = True
                 if should_release:
                     # Unpatch hooks BEFORE releasing owner or meta eviction so hook_backup copy_to_param
-                    # sees full-shape weights and hook errors mark offload_failed instead of freeing leases.
-                    try:
-                        if state.get("weights_evicted"):
-                            _clear_evicted_owner_hooks(mp_cur)
-                        else:
-                            _unpatch_owner_hooks(mp_cur, always_call_owner=True)
-                    except Exception:
-                        hook_unpatch_failed = True
-                        if not state.get("weights_evicted"):
-                            state["offload_failed"] = True
-                        raise
+                    # sees full-shape weights; pre-arm failure flag so BaseException/KeyboardInterrupt
+                    # also marks offload_failed instead of waking leases on partial mutations.
+                    hook_unpatch_failed = True
+                    if state.get("weights_evicted"):
+                        _clear_evicted_owner_hooks(mp_cur)
+                    else:
+                        _unpatch_owner_hooks(mp_cur, always_call_owner=True)
+                    hook_unpatch_failed = False
                 _release_loaded_owner(mp_cur)
                 try:
                     if should_release:
@@ -2996,11 +3026,16 @@ def _attach_h3_block_streamer(
                         if prev_offload_mem is not None:
                             m_cur.model_offload_buffer_memory = prev_offload_mem
             finally:
+                unload_aborted_non_meta = (
+                    hook_unpatch_failed or (post_release_entered and not post_release_ok)
+                ) and not state.get("weights_evicted")
+                if unload_aborted_non_meta:
+                    state["offload_failed"] = True
+                    if mp_cur is not None:
+                        _register_loaded_owner(mp_cur)
                 if evict_claimed and residency is not None:
                     if not release_entered:
-                        if (hook_unpatch_failed or (post_release_entered and not post_release_ok)) and not state.get(
-                            "weights_evicted"
-                        ):
+                        if unload_aborted_non_meta:
                             residency.fail_evict(
                                 vram_bytes=int(state.get("streamed_vram_bytes", 0) or 0),
                                 host_bytes=int(state.get("full_model_size", 0) or 0),

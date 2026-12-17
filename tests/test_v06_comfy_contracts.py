@@ -377,6 +377,32 @@ mm.free_memory(
 assert len(mm.current_loaded_models) == 1 and mm.current_loaded_models[0].model is mp_a1
 del mp_idle_err_1, mp_idle_err_2
 
+# Also verify BaseException (KeyboardInterrupt) inside partial hook unpatching sets offload_failed and rejects leases.
+mp_a1.hook_backup["diffusion_model.blocks.1.weight"] = (
+    torch.full((4, 4), 1.0, dtype=torch.float32),
+    torch.device("cpu"),
+)
+def _kb_unpatch_hooks(*_a, **_kw):
+    mp_a1.hook_backup.pop("diffusion_model.blocks.1.weight", None)
+    raise KeyboardInterrupt("injected hook interrupt")
+mp_a1.unpatch_hooks = _kb_unpatch_hooks
+try:
+    try:
+        mm.free_memory(1 << 40, torch.device("cpu"), keep_loaded=[])
+        raise AssertionError("Expected KeyboardInterrupt during hook unpatching")
+    except KeyboardInterrupt as exc:
+        assert "injected hook interrupt" in str(exc)
+    assert len(mm.current_loaded_models) == 1 and mm.current_loaded_models[0].model is mp_a1
+    assert mp_a1._orbit_streamer_state.get("offload_failed") is True
+    assert res0.phase == "offload_failed"
+    try:
+        with res0.lease():
+            raise AssertionError("Expected offload_failed lease rejection after KeyboardInterrupt in hook")
+    except RuntimeError as exc:
+        assert "offload_failed" in str(exc)
+finally:
+    mp_a1.unpatch_hooks = _test_unpatch_hooks
+
 # 2. Force ComfyUI unload of Model A into meta eviction (with expired patched_owner_ref fallback, hook called once)
 import gc
 import weakref
@@ -464,6 +490,25 @@ try:
     assert mp_a2._orbit_streamer_state.get("weights_evicted") is True
 finally:
     mp_a2.cached_patcher_init = orig_a2_init
+
+orig_commit_rehydrate = res0.commit_rehydrate
+def _commit_then_interrupt(*a, **kw):
+    orig_commit_rehydrate(*a, **kw)
+    raise KeyboardInterrupt("interrupt right after commit")
+res0.commit_rehydrate = _commit_then_interrupt
+try:
+    try:
+        mm.load_models_gpu([mp_a2])
+        raise AssertionError("Expected KeyboardInterrupt right after commit_rehydrate")
+    except KeyboardInterrupt as exc:
+        assert "interrupt right after commit" in str(exc)
+    assert res0.phase == "unloaded"
+    assert res0._rehydrating is False
+    assert mp_a2._orbit_streamer_state.get("weights_evicted") is False
+    assert mp_a2.model.diffusion_model is res0.current_dm()
+    assert mp_a1.model.diffusion_model is res0.current_dm()
+finally:
+    res0.commit_rehydrate = orig_commit_rehydrate
 
 mm.load_models_gpu([mp_a2])
 new_dm = mp_a2.model.diffusion_model
@@ -575,6 +620,48 @@ def test_partial_meta_eviction_reports_residual_base_bytes() -> None:
     tok_p2 = residency2.begin_rehydrate()
     assert tok_p2 is not None
     residency2.fail_rehydrate(token=tok_p2)
+
+    # Partial meta eviction with residual CUDA bytes leaves weights_evicted=True & offload_failed=True;
+    # retry when eviction heuristic flips False must STILL keep weights_evicted=True and reach evicted_meta.
+    residency3 = ModelResidencyHandle(dm, ownership_mode="streamed")
+    residency3.commit_load("resident_streamed", vram_bytes=1024, host_bytes=1024)
+    state3 = {
+        "streamer": _DummyStreamer(),
+        "dm_ref": weakref.ref(dm),
+        "model_ref": None,
+        "residency": residency3,
+        "owner_refs": [lambda: types.SimpleNamespace(cached_patcher_init=(lambda: None, ()))],
+        "evict_on_unload": True,
+        "streamed_vram_bytes": 1024,
+        "full_model_size": 1024,
+    }
+    def _residual_cuda(_mod):
+        return {"cuda": 64, "cpu": 64}
+    dense_streaming.measure_module_device_bytes = _residual_cuda  # type: ignore[assignment]
+    try:
+        moved3 = nodes_mod._release_streamer_state(state3)
+    finally:
+        dense_streaming.measure_module_device_bytes = orig_measure  # type: ignore[assignment]
+    assert moved3 is False
+    assert state3["weights_evicted"] is True
+    assert state3["offload_failed"] is True
+    assert residency3.phase == "evicted_meta"
+    assert residency3.reported_vram_bytes == 64
+
+    orig_should_evict = dense_streaming.should_evict_weights_on_unload
+    state3["evict_on_unload"] = None
+    dense_streaming.should_evict_weights_on_unload = lambda _dm: (False, {"reason": "ram_recovered"})  # type: ignore[assignment]
+    try:
+        moved3_retry = nodes_mod._release_streamer_state(state3)
+    finally:
+        dense_streaming.should_evict_weights_on_unload = orig_should_evict  # type: ignore[assignment]
+    assert moved3_retry is True
+    assert state3["weights_evicted"] is True
+    assert state3["offload_failed"] is False
+    assert residency3.phase == "evicted_meta"
+    tok_p3 = residency3.begin_rehydrate()
+    assert tok_p3 is not None
+    residency3.fail_rehydrate(token=tok_p3)
 
 
 @pytest.mark.requires_orbit_v057

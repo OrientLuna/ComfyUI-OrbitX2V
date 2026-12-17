@@ -161,7 +161,7 @@ def install_loaded_model_unload_guard() -> bool:
         _TLS.loaded_model_unload_depth = prev_depth + 1
         try:
             return orig(self, *args, **kwargs)
-        except Exception as exc:
+        except BaseException as exc:
             if isinstance(exc, ResidencyBusyError) or getattr(exc, "_orbit_residency_busy", False):
                 return False
             # ComfyUI's free_memory() pops succeeded candidates only after its loop finishes.
