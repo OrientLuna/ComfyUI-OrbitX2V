@@ -239,6 +239,16 @@ def _tracked_free(*a, **kw):
     return orig_free(*a, **kw)
 mm.free_memory = _tracked_free
 
+# 1b. Active residency.lease() blocks detach/eviction without mutating owner, hook_backup, or weights
+res0 = mp_a1._orbit_streamer_state.get("residency")
+assert res0 is not None
+with res0.lease():
+    mp_a1.detach(unpatch_all=True)
+    assert res0.evict_deferred is True
+    assert mp_a1._orbit_streamer_state.get("streamer") is not None
+    assert "diffusion_model.blocks.0.weight" in mp_a1.hook_backup
+    assert any(r() is mp_a1 for r in mp_a1._orbit_streamer_state.get("loaded_owner_refs", ()))
+
 # 2. Force ComfyUI unload of Model A into meta eviction (with active hook_backup unpatched cleanly beforehand)
 unloaded = mm.free_memory(1 << 40, torch.device("cpu"), keep_loaded=[])
 assert len(unloaded) == 1
@@ -247,7 +257,19 @@ assert not mp_a1.hook_backup
 assert mp_a1._orbit_streamer_state.get("weights_evicted") is True
 assert all(p.device.type == "meta" for p in orig_dm.parameters())
 
-# 3. Inject one rehydrate failure on A2, verify retryable state, then succeed on next load!
+# 3. Verify concurrent rehydrate exclusion + injected rehydrate failure retryability
+rehyd_calls_before = len(reinit_calls)
+tok_winner = res0.begin_rehydrate()
+assert tok_winner is not None
+try:
+    mp_a2.load(torch.device("cpu"))
+    raise AssertionError("Expected concurrent rehydration rejection")
+except RuntimeError as exc:
+    assert "rejected" in str(exc).lower()
+assert len(reinit_calls) == rehyd_calls_before  # losing caller did NOT execute factory
+assert res0._rehydrating is True
+res0.fail_rehydrate(token=tok_winner)
+
 fail_next_rehydrate[0] = True
 try:
     mm.load_models_gpu([mp_a2])
@@ -287,3 +309,51 @@ print("REAL_COMFYUI_DUAL_CLONE_CONTRACT_PASS")
     )
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "REAL_COMFYUI_DUAL_CLONE_CONTRACT_PASS" in proc.stdout
+
+
+@pytest.mark.requires_orbit_v057
+def test_partial_meta_eviction_reports_residual_base_bytes() -> None:
+    """Verify mid-eviction _sync_base_tensors failure keeps evicted_meta and reports non-zero residual bytes."""
+    import importlib.util
+    import types
+    import torch
+    from orbit_x2v.dense.loader import SVDQuantBypassLinear
+    import orbit_x2v.dense.streaming as dense_streaming
+
+    spec = importlib.util.spec_from_file_location("comfy_orbit_partial_nodes", PLUGIN_ROOT / "nodes.py")
+    assert spec and spec.loader
+    nodes_mod = importlib.util.module_from_spec(spec)
+    sys.modules["comfy_orbit_partial_nodes"] = nodes_mod
+    spec.loader.exec_module(nodes_mod)
+
+    dm = torch.nn.Module()
+    b0 = SVDQuantBypassLinear(torch.nn.Linear(4, 4, bias=False))
+    def _boom() -> None:
+        raise RuntimeError("injected base sync failure")
+    b0._sync_base_tensors = _boom  # type: ignore[method-assign]
+    dm.blocks = torch.nn.ModuleList([b0, torch.nn.Linear(4, 4, bias=False)])
+
+    from orbit_x2v.dense.residency import ModelResidencyHandle
+    residency = ModelResidencyHandle(dm, ownership_mode="streamed")
+    residency.commit_load("resident_streamed", vram_bytes=1024, host_bytes=1024)
+
+    import weakref
+    class _DummyStreamer:
+        is_cuda = True
+        def close(self) -> None:
+            pass
+
+    state = {
+        "streamer": _DummyStreamer(),
+        "dm_ref": weakref.ref(dm),
+        "model_ref": None,
+        "residency": residency,
+        "owner_refs": [lambda: types.SimpleNamespace(cached_patcher_init=(lambda: None, ()))],
+        "evict_on_unload": True,
+        "streamed_vram_bytes": 1024,
+        "full_model_size": 1024,
+    }
+    nodes_mod._release_streamer_state(state)
+    assert state["weights_evicted"] is True
+    assert residency.needs_rehydrate() is True
+    assert residency.reported_host_bytes >= 4 * 4 * 4
