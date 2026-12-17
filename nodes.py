@@ -832,7 +832,12 @@ def _state_locked(fn):
 
 
 @_state_locked
-def _release_streamer_state(state: dict[str, Any], *, _evict_already_claimed: bool = False) -> bool:
+def _release_streamer_state(
+    state: dict[str, Any],
+    *,
+    _evict_already_claimed: bool = False,
+    _deferred_residency: dict[str, Any] | None = None,
+) -> bool:
     """Release streamer resources held in ``state`` without keeping strong references to ``model_patcher``."""
     from orbit_x2v.dense.streaming import _move_module_to_device
 
@@ -961,22 +966,29 @@ def _release_streamer_state(state: dict[str, Any], *, _evict_already_claimed: bo
             state["offload_failed"] = not dm_moved
             if evict_claimed and residency is not None:
                 if not dm_moved and not evicted_to_meta:
-                    residency.fail_evict(
-                        vram_bytes=int(residual_vram_bytes or state.get("streamed_vram_bytes", 0) or 0),
-                        host_bytes=int(residual_host_bytes or state.get("full_model_size", 0) or 0),
-                    )
+                    method_name = "fail_evict"
+                    method_kwargs: dict[str, Any] = {
+                        "vram_bytes": int(residual_vram_bytes or state.get("streamed_vram_bytes", 0) or 0),
+                        "host_bytes": int(residual_host_bytes or state.get("full_model_size", 0) or 0),
+                    }
                 elif evicted_to_meta:
-                    residency.commit_evict(
-                        to_meta=True,
-                        vram_bytes=int(residual_vram_bytes),
-                        host_bytes=int(residual_host_bytes),
-                    )
+                    method_name = "commit_evict"
+                    method_kwargs = {
+                        "to_meta": True,
+                        "vram_bytes": int(residual_vram_bytes),
+                        "host_bytes": int(residual_host_bytes),
+                    }
                 else:
-                    residency.commit_evict(
-                        to_meta=False,
-                        vram_bytes=0,
-                        host_bytes=int(residual_host_bytes or state.get("full_model_size", 0) or 0),
-                    )
+                    method_name = "commit_evict"
+                    method_kwargs = {
+                        "to_meta": False,
+                        "vram_bytes": 0,
+                        "host_bytes": int(residual_host_bytes or state.get("full_model_size", 0) or 0),
+                    }
+                if _deferred_residency is not None:
+                    _deferred_residency["action"] = (method_name, method_kwargs)
+                else:
+                    getattr(residency, method_name)(**method_kwargs)
                 evict_finalized = True
             model_ref = state.get("model_ref")
             model_obj = model_ref() if model_ref is not None else None
@@ -990,6 +1002,8 @@ def _release_streamer_state(state: dict[str, Any], *, _evict_already_claimed: bo
                     vram_bytes=int(state.get("streamed_vram_bytes", 0) or 0),
                     host_bytes=int(state.get("full_model_size", 0) or 0),
                 )
+                if _deferred_residency is not None:
+                    _deferred_residency["finalized"] = True
     return dm_moved
 
 
@@ -2815,6 +2829,23 @@ def _attach_h3_block_streamer(
                 if hasattr(sib, "current_hooks"):
                     sib.current_hooks = None
 
+    @contextmanager
+    def _suppress_owner_unpatch_hooks(owner: Any):
+        """Suppress redundant unpatch_hooks() calls after upfront hook unpatching succeeds."""
+        if owner is None or not hasattr(owner, "__dict__"):
+            yield
+            return
+        had_custom = "unpatch_hooks" in owner.__dict__
+        prev_fn = owner.__dict__.get("unpatch_hooks") if had_custom else None
+        owner.unpatch_hooks = lambda *_a, **_kw: None
+        try:
+            yield
+        finally:
+            if had_custom:
+                owner.__dict__["unpatch_hooks"] = prev_fn
+            else:
+                owner.__dict__.pop("unpatch_hooks", None)
+
     def _finish_unload(mp_cur: Any, should_release: bool, orig_fn: Any, is_method: bool, *args: Any, **kwargs: Any) -> Any:
         with unload_reentrancy_guard():
             if state.get("unloading") is mp_ref or (not should_release and orig_fn is orig_unpatch_fn):
@@ -2822,6 +2853,7 @@ def _attach_h3_block_streamer(
             residency = state.get("residency")
             evict_claimed = False
             release_entered = False
+            deferred_residency: dict[str, Any] = {}
             if should_release and residency is not None:
                 if not residency.begin_evict():
                     # Fail loudly instead of silently returning None so LoadedModel.model_unload()
@@ -2857,66 +2889,55 @@ def _attach_h3_block_streamer(
                         if will_run_release:
                             try:
                                 release_entered = True
-                                released_cleanly = _release_streamer_state(state, _evict_already_claimed=evict_claimed)
+                                released_cleanly = _release_streamer_state(
+                                    state,
+                                    _evict_already_claimed=evict_claimed,
+                                    _deferred_residency=deferred_residency,
+                                )
                             except Exception:
                                 if mp_cur is not None:
                                     _register_loaded_owner(mp_cur)
                                 raise
                         else:
                             released_cleanly = _release_streamer_state(state, _evict_already_claimed=False)
-                            if evict_claimed and residency is not None:
-                                residency.cancel_evict()
-                                evict_claimed = False
                         had_failed_offload = not released_cleanly
                         state["active_owner_ref"] = None
                         if state.get("weights_evicted"):
                             _clear_evicted_owner_hooks(mp_cur)
-                        dm_rel = _resolve_dm_cur(mp_cur)
-                        if dm_rel is not None and getattr(dm_rel, "_orbit_native_bypass_sig", None) is not None:
-                            _clear_native_comfy_bypass_adapters(mp_cur, dm_rel)
-                        patched_owner = state["patched_owner_ref"]() if state.get("patched_owner_ref") is not None else None
-                        if (patched_owner is not None and patched_owner is not mp_cur) or (
-                            patched_owner is None and state.get("patched_uuid") is not None
-                        ):
-                            _unpatch_previous_cpu_patches(fallback_owner=mp_cur)
-                        if state.get("weights_evicted"):
-                            if getattr(mp_cur, "backup", None):
-                                mp_cur.backup.clear()
-                            state["patched_uuid"] = None
-                            state["patched_owner_ref"] = None
-                            state["patched_unpatch"] = None
-                            if orig_fn is orig_unpatch_fn:
-                                if "device_to" in kwargs:
-                                    kwargs = dict(kwargs, device_to=None)
-                                elif len(args) >= 1 and args[0] is not None:
-                                    args = (None,) + args[1:]
-                        else:
-                            _restore_owner_backups(mp_cur)
-                            if patched_owner is None or patched_owner is mp_cur:
+                    with _suppress_owner_unpatch_hooks(mp_cur) if should_release else nullcontext():
+                        if should_release:
+                            dm_rel = _resolve_dm_cur(mp_cur)
+                            if dm_rel is not None and getattr(dm_rel, "_orbit_native_bypass_sig", None) is not None:
+                                _clear_native_comfy_bypass_adapters(mp_cur, dm_rel)
+                            patched_owner = state["patched_owner_ref"]() if state.get("patched_owner_ref") is not None else None
+                            if (patched_owner is not None and patched_owner is not mp_cur) or (
+                                patched_owner is None and state.get("patched_uuid") is not None
+                            ):
+                                _unpatch_previous_cpu_patches(fallback_owner=mp_cur)
+                            if state.get("weights_evicted"):
+                                if getattr(mp_cur, "backup", None):
+                                    mp_cur.backup.clear()
                                 state["patched_uuid"] = None
                                 state["patched_owner_ref"] = None
                                 state["patched_unpatch"] = None
-                        if m_cur is not None and not had_failed_offload:
-                            m_cur.current_weight_patches_uuid = None
-                    state["unloading"] = mp_ref
-                    had_custom_unpatch_hooks = False
-                    prev_unpatch_hooks = None
-                    if should_release and mp_cur is not None and hasattr(mp_cur, "__dict__"):
-                        had_custom_unpatch_hooks = "unpatch_hooks" in mp_cur.__dict__
-                        if had_custom_unpatch_hooks:
-                            prev_unpatch_hooks = mp_cur.__dict__["unpatch_hooks"]
-                        # Hooks were already unpatched before owner/streamer teardown; suppress
-                        # the redundant second unpatch_hooks() call inside ComfyUI detach/unpatch_model.
-                        mp_cur.unpatch_hooks = lambda *_a, **_kw: None
-                    try:
-                        return _call_unwrapped(orig_fn, is_method, mp_cur, *args, **kwargs)
-                    finally:
-                        if should_release and mp_cur is not None and hasattr(mp_cur, "__dict__"):
-                            if had_custom_unpatch_hooks:
-                                mp_cur.__dict__["unpatch_hooks"] = prev_unpatch_hooks
+                                if orig_fn is orig_unpatch_fn:
+                                    if "device_to" in kwargs:
+                                        kwargs = dict(kwargs, device_to=None)
+                                    elif len(args) >= 1 and args[0] is not None:
+                                        args = (None,) + args[1:]
                             else:
-                                mp_cur.__dict__.pop("unpatch_hooks", None)
-                        state["unloading"] = None
+                                _restore_owner_backups(mp_cur)
+                                if patched_owner is None or patched_owner is mp_cur:
+                                    state["patched_uuid"] = None
+                                    state["patched_owner_ref"] = None
+                                    state["patched_unpatch"] = None
+                            if m_cur is not None and not had_failed_offload:
+                                m_cur.current_weight_patches_uuid = None
+                        state["unloading"] = mp_ref
+                        try:
+                            return _call_unwrapped(orig_fn, is_method, mp_cur, *args, **kwargs)
+                        finally:
+                            state["unloading"] = None
                 finally:
                     if had_failed_offload and m_cur is not None:
                         if prev_dev is not None:
@@ -2926,8 +2947,20 @@ def _attach_h3_block_streamer(
                         if prev_offload_mem is not None:
                             m_cur.model_offload_buffer_memory = prev_offload_mem
             finally:
-                if evict_claimed and not release_entered and residency is not None:
-                    residency.cancel_evict()
+                if evict_claimed and residency is not None:
+                    if not release_entered:
+                        residency.cancel_evict()
+                    elif not deferred_residency.get("finalized"):
+                        action = deferred_residency.get("action")
+                        if action is not None:
+                            method_name, method_kwargs = action
+                            getattr(residency, method_name)(**method_kwargs)
+                        else:
+                            residency.fail_evict(
+                                vram_bytes=int(state.get("streamed_vram_bytes", 0) or 0),
+                                host_bytes=int(state.get("full_model_size", 0) or 0),
+                            )
+                        deferred_residency["finalized"] = True
 
     @locked
     def _streamed_unpatch(*args, **kwargs):

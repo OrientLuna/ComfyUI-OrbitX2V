@@ -154,9 +154,15 @@ def install_loaded_model_unload_guard() -> bool:
     def _orbit_guarded_model_unload(self: Any, *args: Any, **kwargs: Any) -> Any:
         try:
             return orig(self, *args, **kwargs)
-        except RuntimeError as exc:
+        except Exception as exc:
             if isinstance(exc, ResidencyBusyError) or getattr(exc, "_orbit_residency_busy", False):
                 return False
+            # ComfyUI's free_memory() pops succeeded candidates only after its loop finishes.
+            # If a later candidate raises, earlier unloaded entries already had real_model=None
+            # set and would remain in current_loaded_models, crashing subsequent is_dead() calls.
+            cur_list = getattr(mm, "current_loaded_models", None)
+            if isinstance(cur_list, list):
+                cur_list[:] = [lm for lm in cur_list if getattr(lm, "real_model", None) is not None]
             raise
 
     _orbit_guarded_model_unload._orbit_residency_busy_guarded = True  # type: ignore[attr-defined]

@@ -330,7 +330,15 @@ with res0.lease():
 
 del mp_idle_before, mp_idle_after
 
-# 1c. Hook unpatch failure rolls back cleanly without stripping loaded_owner_refs or wedging residency
+# 1c. Hook unpatch failure prunes earlier unloaded candidates cleanly without zombies and preserves busy owner
+mp_idle_err_1 = ModelPatcher(_WrapperModel(1.0), load_device=torch.device("cpu"), offload_device=torch.device("cpu"))
+mp_idle_err_2 = ModelPatcher(_WrapperModel(1.0), load_device=torch.device("cpu"), offload_device=torch.device("cpu"))
+mm.load_models_gpu([mp_idle_err_1, mp_a1, mp_idle_err_2])
+assert len(mm.current_loaded_models) == 3
+mp_a1.hook_backup["diffusion_model.blocks.0.weight"] = (
+    torch.full((4, 4), 1.0, dtype=torch.float32),
+    torch.device("cpu"),
+)
 def _failing_unpatch_hooks(*_a, **_kw):
     raise RuntimeError("injected hook failure")
 mp_a1.unpatch_hooks = _failing_unpatch_hooks
@@ -340,7 +348,10 @@ try:
         raise AssertionError("Expected injected hook failure")
     except RuntimeError as exc:
         assert "injected hook failure" in str(exc)
-    assert len(mm.current_loaded_models) == 1
+    assert all(lm.real_model is not None for lm in mm.current_loaded_models)
+    mm.cleanup_models_gc()
+    mm.cleanup_models()
+    assert any(lm.model is mp_a1 for lm in mm.current_loaded_models)
     assert any(r() is mp_a1 for r in mp_a1._orbit_streamer_state.get("loaded_owner_refs", ()))
     assert mp_a1._orbit_streamer_state["active_owner_ref"]() is mp_a1
     assert mp_a1._orbit_streamer_state.get("streamer") is not None
@@ -349,8 +360,25 @@ try:
         pass
 finally:
     mp_a1.unpatch_hooks = _test_unpatch_hooks
+mm.free_memory(
+    1 << 40,
+    torch.device("cpu"),
+    keep_loaded=[lm for lm in mm.current_loaded_models if lm.model is mp_a1],
+)
+assert len(mm.current_loaded_models) == 1 and mm.current_loaded_models[0].model is mp_a1
+del mp_idle_err_1, mp_idle_err_2
 
-# 2. Force ComfyUI unload of Model A into meta eviction (verifying unpatch_hooks is invoked exactly once)
+# 2. Force ComfyUI unload of Model A into meta eviction (with expired patched_owner_ref fallback, hook called once)
+import gc
+import weakref
+class _DeadOwner:
+    pass
+_dead_owner = _DeadOwner()
+mp_a1._orbit_streamer_state["patched_owner_ref"] = weakref.ref(_dead_owner)
+del _dead_owner
+gc.collect()
+assert mp_a1._orbit_streamer_state["patched_owner_ref"]() is None
+mp_a1._orbit_streamer_state["patched_uuid"] = "stale-uuid"
 hook_calls = [0]
 def _once_unpatch_hooks(*a, **kw):
     hook_calls[0] += 1
@@ -361,6 +389,7 @@ mp_a1.unpatch_hooks = _once_unpatch_hooks
 try:
     unloaded = mm.free_memory(1 << 40, torch.device("cpu"), keep_loaded=[])
     assert hook_calls == [1], f"Expected single unpatch_hooks call, got {hook_calls}"
+    assert mp_a1._orbit_streamer_state.get("patched_uuid") is None
     assert len(unloaded) == 1
     assert mm.current_loaded_models == []
     assert mp_a1.unpatch_hooks is _once_unpatch_hooks
@@ -476,3 +505,140 @@ def test_partial_meta_eviction_reports_residual_base_bytes() -> None:
     residency.fail_rehydrate(token=tok_p)
     assert residency.phase == "evicted_meta"
     assert residency.reported_host_bytes >= 4 * 4 * 4
+
+
+@pytest.mark.requires_orbit_v057
+def test_cpu_offload_holds_evicting_across_backup_restore() -> None:
+    """Verify lease() cannot enter during CPU offload until _restore_owner_backups and detach complete."""
+    comfy_root = _resolve_local_comfyui_root()
+    if comfy_root is None:
+        pytest.skip("Real local ComfyUI checkout not present")
+
+    script = """
+import os
+import sys
+import threading
+import types
+from contextlib import nullcontext
+import torch
+import torch.nn as nn
+
+comfy_root = sys.argv[1]
+plugin_root = sys.argv[2]
+sys.path.insert(0, comfy_root)
+sys.path.insert(0, plugin_root)
+
+import comfy.cli_args as cli_args
+cli_args.args.cpu = True
+from comfy.model_patcher import ModelPatcher
+
+import importlib.util
+spec = importlib.util.spec_from_file_location("comfy_orbit_cpu_offload_nodes", os.path.join(plugin_root, "nodes.py"))
+nodes_mod = importlib.util.module_from_spec(spec)
+sys.modules["comfy_orbit_cpu_offload_nodes"] = nodes_mod
+spec.loader.exec_module(nodes_mod)
+import orbit_x2v.dense.streaming as dense_streaming
+
+class _TinyDM(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.blocks = nn.ModuleList([nn.Linear(4, 4, bias=False)])
+    def forward(self, x):
+        return self.blocks[0](x)
+
+class _WrapperModel(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.diffusion_model = _TinyDM()
+        self.device = torch.device("cpu")
+        self.load_device = torch.device("cpu")
+        self.model_loaded_weight_memory = 0
+        self.model_offload_buffer_memory = 0
+        self.current_weight_patches_uuid = None
+    def model_size(self):
+        return sum(p.numel() * p.element_size() for p in self.parameters())
+
+os.environ["ORBIT_EVICT_ON_UNLOAD"] = "0"
+dense_streaming.should_evict_weights_on_unload = lambda _dm: (False, {"host_avail_bytes": 1 << 40})
+
+class _DummyStreamer:
+    is_cuda = True
+    def __init__(self, dm, keep_gpu_blocks=1, device=None, auto_rebind=True):
+        self.dm = dm
+        self.device = torch.device("cpu")
+        dm._orbit_block_streamer = self
+    def close(self):
+        if getattr(self.dm, "_orbit_block_streamer", None) is self:
+            delattr(self.dm, "_orbit_block_streamer")
+    def refresh_offloaded_blocks(self):
+        pass
+    def restore_host_refs(self):
+        pass
+    def cloning(self):
+        return nullcontext()
+
+dense_streaming.FixedSlotBlockStreamer = _DummyStreamer
+
+m = _WrapperModel()
+mp = ModelPatcher(m, load_device=torch.device("cpu"), offload_device=torch.device("cpu"))
+nodes_mod._attach_h3_block_streamer(mp, m.diffusion_model, keep_gpu_blocks=1)
+mp.cached_patcher_init = None
+mp.load(torch.device("cpu"))
+res = mp._orbit_streamer_state["residency"]
+assert res.phase == "resident_streamed"
+
+mp.backup = {"diffusion_model.blocks.0.weight": types.SimpleNamespace(weight=torch.zeros(4, 4), inplace_update=True)}
+entered_restore = threading.Event()
+allow_restore = threading.Event()
+lease_entered = threading.Event()
+restored_flag = [False]
+observed_restored = [None]
+detach_errors = []
+lease_errors = []
+
+def _barrier_restore_backups():
+    entered_restore.set()
+    assert allow_restore.wait(timeout=2.0)
+    restored_flag[0] = True
+    mp.backup.clear()
+
+mp.restore_loaded_backups = _barrier_restore_backups
+
+def _run_detach():
+    try:
+        mp.detach(unpatch_all=True)
+    except BaseException as exc:
+        detach_errors.append(exc)
+
+def _run_lease():
+    try:
+        with res.lease():
+            observed_restored[0] = restored_flag[0]
+            lease_entered.set()
+    except BaseException as exc:
+        lease_errors.append(exc)
+
+th_detach = threading.Thread(target=_run_detach, daemon=True)
+th_lease = threading.Thread(target=_run_lease, daemon=True)
+th_detach.start()
+assert entered_restore.wait(timeout=1.0)
+th_lease.start()
+assert lease_entered.wait(timeout=0.05) is False
+allow_restore.set()
+th_detach.join(timeout=2.0)
+th_lease.join(timeout=2.0)
+assert not detach_errors, f"Unexpected detach errors: {detach_errors}"
+assert not lease_errors, f"Unexpected lease errors: {lease_errors}"
+assert lease_entered.wait(timeout=1.0) is True
+assert observed_restored == [True]
+assert res.phase == "unloaded"
+print("CPU_OFFLOAD_HOLDS_EVICTING_PASS")
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script, str(comfy_root), str(PLUGIN_ROOT)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "CPU_OFFLOAD_HOLDS_EVICTING_PASS" in proc.stdout
