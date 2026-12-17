@@ -974,8 +974,13 @@ def _release_streamer_state(
                         dm_moved = False
                         residual_vram_bytes = int(state.get("streamed_vram_bytes", 0) or 0)
                         residual_host_bytes = int(state.get("full_model_size", 0) or 0)
+            model_ref = state.get("model_ref")
+            model_obj = model_ref() if model_ref is not None else None
+            if model_obj is not None and dm_moved:
+                model_obj.device = offload_dev
+                model_obj.model_loaded_weight_memory = 0
+                model_obj.model_offload_buffer_memory = 0
             state["offload_failed"] = not dm_moved
-            release_completed = True
             if evict_claimed and residency is not None:
                 if not dm_moved and not evicted_to_meta:
                     method_name = "fail_evict"
@@ -1002,12 +1007,7 @@ def _release_streamer_state(
                 else:
                     getattr(residency, method_name)(**method_kwargs)
                 evict_finalized = True
-            model_ref = state.get("model_ref")
-            model_obj = model_ref() if model_ref is not None else None
-            if model_obj is not None and dm_moved:
-                model_obj.device = offload_dev
-                model_obj.model_loaded_weight_memory = 0
-                model_obj.model_offload_buffer_memory = 0
+            release_completed = True
         finally:
             if not release_completed:
                 state["offload_failed"] = True
@@ -2954,6 +2954,8 @@ def _attach_h3_block_streamer(
                                 )
                             except BaseException:
                                 had_failed_offload = True
+                                if not state.get("weights_evicted"):
+                                    state["offload_failed"] = True
                                 if mp_cur is not None:
                                     _register_loaded_owner(mp_cur)
                                 raise

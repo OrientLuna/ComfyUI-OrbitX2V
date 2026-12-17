@@ -1218,6 +1218,51 @@ assert res_f.phase == "offload_failed"
 mp_f.restore_loaded_backups = lambda: mp_f.backup.clear()
 mm.free_memory(1 << 40, torch.device("cpu"), keep_loaded=[])
 assert mm.current_loaded_models == []
+
+# Scenario G (R13 P1): KeyboardInterrupt while zeroing model_loaded_weight_memory keeps offload_failed=True for retry
+arm_zero_kb = [False]
+class _InterruptOnZeroMemModel(_WrapperModel):
+    def __init__(self):
+        self._mem_val = 0
+        super().__init__()
+    @property
+    def model_loaded_weight_memory(self):
+        return self._mem_val
+    @model_loaded_weight_memory.setter
+    def model_loaded_weight_memory(self, val):
+        if val == 0 and arm_zero_kb[0]:
+            arm_zero_kb[0] = False
+            raise KeyboardInterrupt("zero mem interrupted")
+        self._mem_val = val
+
+m_g = _InterruptOnZeroMemModel()
+mp_g = ModelPatcher(m_g, load_device=torch.device("cpu"), offload_device=torch.device("cpu"))
+nodes_mod._attach_h3_block_streamer(mp_g, m_g.diffusion_model, keep_gpu_blocks=1)
+mp_g.cached_patcher_init = None
+state_g = mp_g._orbit_streamer_state
+state_g["evict_on_unload"] = False
+res_g = state_g["residency"]
+mm.load_models_gpu([mp_g])
+prev_mem_g = mp_g.model.model_loaded_weight_memory
+assert prev_mem_g > 0
+arm_zero_kb[0] = True
+try:
+    mm.free_memory(1 << 40, torch.device("cpu"), keep_loaded=[])
+    raise AssertionError("Expected KeyboardInterrupt zeroing model_loaded_weight_memory")
+except KeyboardInterrupt as exc:
+    assert "zero mem interrupted" in str(exc)
+assert mp_g.model.model_loaded_weight_memory == prev_mem_g
+assert len(mm.current_loaded_models) == 1 and mm.current_loaded_models[0].model is mp_g
+assert any(r() is mp_g for r in state_g.get("loaded_owner_refs", ()))
+assert state_g["offload_failed"] is True
+assert res_g.phase == "offload_failed"
+
+mm.free_memory(1 << 40, torch.device("cpu"), keep_loaded=[])
+assert mm.current_loaded_models == []
+assert state_g["offload_failed"] is False
+assert res_g.phase == "unloaded"
+with res_g.lease():
+    pass
 print("FAILED_OFFLOAD_AND_RESTORE_RETRY_PASS")
 """
     proc = subprocess.run(
