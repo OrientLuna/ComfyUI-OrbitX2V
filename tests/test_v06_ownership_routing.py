@@ -151,6 +151,10 @@ import torch
 sys.path.insert(0, {str(comfy_root)!r})
 sys.path.insert(0, {str(PLUGIN_ROOT)!r})
 
+if not torch.cuda.is_available():
+    import comfy.cli_args as cli_args
+    cli_args.args.cpu = True
+
 import comfy.model_management as mm
 from comfy.model_patcher import ModelPatcher
 import nodes as orbit_nodes
