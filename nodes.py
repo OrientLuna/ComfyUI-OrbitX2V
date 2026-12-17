@@ -863,13 +863,22 @@ def _release_streamer_state(
     residual_host_bytes = 0
     if streamer is not None or state.get("offload_failed"):
         evict_claimed = bool(_evict_already_claimed and residency is not None)
+        evict_claim_box: list[bool] = []
         evict_finalized = False
+        release_body_entered = False
         release_completed = False
-        if not evict_claimed and residency is not None:
-            if not residency.begin_evict():
-                return False
-            evict_claimed = True
         try:
+            if not evict_claimed and residency is not None:
+                try:
+                    claimed_ret = residency.begin_evict(_claim_box=evict_claim_box)
+                except TypeError:
+                    claimed_ret = residency.begin_evict()
+                    if claimed_ret:
+                        evict_claim_box.append(True)
+                if not claimed_ret:
+                    return False
+                evict_claimed = True
+            release_body_entered = True
             was_cuda = streamer is None or bool(getattr(streamer, "is_cuda", False))
             if streamer is not None:
                 # Never publish a vacant slot until all outstanding copies have drained.
@@ -1009,22 +1018,29 @@ def _release_streamer_state(
                 evict_finalized = True
             release_completed = True
         finally:
-            if not release_completed:
-                state["offload_failed"] = True
-            if evict_claimed and not evict_finalized and residency is not None:
-                if state.get("weights_evicted"):
-                    residency.commit_evict(
-                        to_meta=True,
-                        vram_bytes=int(state.get("streamed_vram_bytes", 0) or 0),
-                        host_bytes=int(state.get("full_model_size", 0) or 0),
-                    )
-                else:
-                    residency.fail_evict(
-                        vram_bytes=int(state.get("streamed_vram_bytes", 0) or 0),
-                        host_bytes=int(state.get("full_model_size", 0) or 0),
-                    )
-                if _deferred_residency is not None:
-                    _deferred_residency["finalized"] = True
+            claimed_now = evict_claimed or bool(evict_claim_box)
+            if not release_body_entered:
+                if claimed_now and not evict_finalized and residency is not None:
+                    residency.cancel_evict()
+                    if _deferred_residency is not None:
+                        _deferred_residency["finalized"] = True
+            else:
+                if not release_completed:
+                    state["offload_failed"] = True
+                if claimed_now and not evict_finalized and residency is not None:
+                    if state.get("weights_evicted"):
+                        residency.commit_evict(
+                            to_meta=True,
+                            vram_bytes=int(state.get("streamed_vram_bytes", 0) or 0),
+                            host_bytes=int(state.get("full_model_size", 0) or 0),
+                        )
+                    else:
+                        residency.fail_evict(
+                            vram_bytes=int(state.get("streamed_vram_bytes", 0) or 0),
+                            host_bytes=int(state.get("full_model_size", 0) or 0),
+                        )
+                    if _deferred_residency is not None:
+                        _deferred_residency["finalized"] = True
     return dm_moved
 
 
@@ -2923,18 +2939,25 @@ def _attach_h3_block_streamer(
                 return _call_unwrapped(orig_fn, is_method, mp_cur, *args, **kwargs)
             residency = state.get("residency")
             evict_claimed = False
+            evict_claim_box: list[bool] = []
             release_entered = False
             hook_unpatch_failed = False
             post_release_entered = False
             post_release_ok = False
             deferred_residency: dict[str, Any] = {}
-            if should_release and residency is not None:
-                if not residency.begin_evict():
-                    # Fail loudly instead of silently returning None so LoadedModel.model_unload()
-                    # never removes an active resident model from ComfyUI's current_loaded_models.
-                    raise ResidencyBusyError("Cannot unload/detach model while residency lease or transition is active")
-                evict_claimed = True
             try:
+                if should_release and residency is not None:
+                    try:
+                        claimed_ret = residency.begin_evict(_claim_box=evict_claim_box)
+                    except TypeError:
+                        claimed_ret = residency.begin_evict()
+                        if claimed_ret:
+                            evict_claim_box.append(True)
+                    if not claimed_ret:
+                        # Fail loudly instead of silently returning None so LoadedModel.model_unload()
+                        # never removes an active resident model from ComfyUI's current_loaded_models.
+                        raise ResidencyBusyError("Cannot unload/detach model while residency lease or transition is active")
+                    evict_claimed = True
                 remaining_refs = [r for r in state.get("loaded_owner_refs", ()) if r() is not None and r() is not mp_cur]
                 if remaining_refs:
                     _release_loaded_owner(mp_cur)
@@ -3054,7 +3077,8 @@ def _attach_h3_block_streamer(
                     state["offload_failed"] = True
                     if mp_cur is not None:
                         _register_loaded_owner(mp_cur)
-                if evict_claimed and residency is not None:
+                claimed_now = evict_claimed or bool(evict_claim_box)
+                if claimed_now and residency is not None:
                     if not release_entered:
                         if unload_aborted_non_meta:
                             residency.fail_evict(

@@ -1313,6 +1313,36 @@ assert state_g["offload_failed"] is False
 assert res_g.phase == "unloaded"
 with res_g.lease():
     pass
+
+# Scenario H (R18 P1 #1): KeyboardInterrupt on begin_evict() return event inside mm.free_memory() cancels cleanly
+mm.load_models_gpu([mp_g])
+assert len(mm.current_loaded_models) == 1
+assert res_g.phase == "resident_streamed"
+assert state_g["offload_failed"] is False
+fired_beg_ev_ret = [False]
+def _trace_beg_ev_ret(frame, event, arg):
+    if frame.f_code.co_name == "begin_evict" and event == "return" and not fired_beg_ev_ret[0]:
+        fired_beg_ev_ret[0] = True
+        raise KeyboardInterrupt("trace return after begin_evict")
+    return _trace_beg_ev_ret
+sys.settrace(_trace_beg_ev_ret)
+try:
+    try:
+        mm.free_memory(1 << 40, torch.device("cpu"), keep_loaded=[])
+        raise AssertionError("Expected KeyboardInterrupt on begin_evict return event")
+    except KeyboardInterrupt as exc:
+        assert "trace return after begin_evict" in str(exc)
+finally:
+    sys.settrace(None)
+assert fired_beg_ev_ret == [True]
+assert res_g._evicting is False
+assert res_g.phase == "resident_streamed"
+assert state_g["offload_failed"] is False
+with res_g.lease():
+    pass
+mm.free_memory(1 << 40, torch.device("cpu"), keep_loaded=[])
+assert mm.current_loaded_models == []
+assert res_g.phase == "unloaded"
 print("FAILED_OFFLOAD_AND_RESTORE_RETRY_PASS")
 """
     proc = subprocess.run(
