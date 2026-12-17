@@ -94,6 +94,7 @@ print("PACKAGE_IMPORT_OK")
 
 
 @pytest.mark.requires_orbit_v057
+@pytest.mark.requires_orbit_v060
 def test_real_comfyui_dual_clone_evict_rehydrate_and_patch_isolation() -> None:
     """Experiment 1: Real ComfyUI ModelPatcher + model_management eviction & rehydration across two patched clones."""
     comfy_root = _resolve_local_comfyui_root()
@@ -613,6 +614,7 @@ print("REAL_COMFYUI_DUAL_CLONE_CONTRACT_PASS")
 
 
 @pytest.mark.requires_orbit_v057
+@pytest.mark.requires_orbit_v060
 def test_partial_meta_eviction_reports_residual_base_bytes() -> None:
     """Verify mid-eviction _sync_base_tensors failure keeps evicted_meta and reports non-zero residual bytes."""
     import importlib.util
@@ -784,6 +786,7 @@ def test_partial_meta_eviction_reports_residual_base_bytes() -> None:
 
 
 @pytest.mark.requires_orbit_v057
+@pytest.mark.requires_orbit_v060
 def test_cpu_offload_holds_evicting_across_backup_restore() -> None:
     """Verify lease() cannot enter during CPU offload until _restore_owner_backups and detach complete."""
     comfy_root = _resolve_local_comfyui_root()
@@ -921,6 +924,7 @@ print("CPU_OFFLOAD_HOLDS_EVICTING_PASS")
 
 
 @pytest.mark.requires_orbit_v057
+@pytest.mark.requires_orbit_v060
 def test_failed_cpu_offload_and_backup_restore_error_retry() -> None:
     """Verify R7 P1: CPU move failure and post-move backup restore failure preserve ComfyUI/Orbit sync and support retry."""
     comfy_root = _resolve_local_comfyui_root()

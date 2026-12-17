@@ -41,12 +41,20 @@ def test_dit_loader_input_types_expose_ownership_mode() -> None:
 def test_min_engine_floor_fallbacks_when_phase2_symbols_absent(monkeypatch) -> None:
     """Verify orbit_lifecycle Phase 2 helpers degrade gracefully when orbit-x2v lacks new symbols (0.5.4.1 floor)."""
     import orbit_lifecycle as ol
-    import orbit_x2v.dense.residency as res_mod
-    import orbit_x2v.dense.stage_admission as sa_mod
+    try:
+        import orbit_x2v.dense.residency as res_mod
+    except ImportError:
+        res_mod = None  # type: ignore[assignment]
+    try:
+        import orbit_x2v.dense.stage_admission as sa_mod
+    except ImportError:
+        sa_mod = None  # type: ignore[assignment]
 
-    monkeypatch.delattr(res_mod, "decide_comfy_ownership", raising=False)
-    monkeypatch.delattr(res_mod, "header_requires_static_patcher", raising=False)
-    monkeypatch.delattr(sa_mod, "plan_memory_budget", raising=False)
+    if res_mod is not None:
+        monkeypatch.delattr(res_mod, "decide_comfy_ownership", raising=False)
+        monkeypatch.delattr(res_mod, "header_requires_static_patcher", raising=False)
+    if sa_mod is not None:
+        monkeypatch.delattr(sa_mod, "plan_memory_budget", raising=False)
 
     dec = ol.decide_comfy_ownership_safe(
         "auto",
@@ -84,6 +92,8 @@ def test_min_engine_floor_fallbacks_when_phase2_symbols_absent(monkeypatch) -> N
     assert p_exhausted.recommended_keep_gpu_blocks == 0
 
 
+@pytest.mark.requires_orbit_v057
+@pytest.mark.requires_orbit_v060
 def test_real_comfyui_load_dit_ownership_routing_and_single_load_bypass(tmp_path: Path) -> None:
     """Run _load_dit_model_common against real ComfyUI ModelPatcher for auto/native/streamed and header bypass."""
     comfy_root = _resolve_local_comfyui_root()
@@ -207,9 +217,11 @@ assert len(calls) == 1 and calls[0]["disable_dynamic"] is False, calls
 assert info2["will_stream"] is False
 assert info2["memory"]["ownership_requested"] == "native"
 assert info2["memory"]["ownership_resolved"] == "native"
+assert info2["memory"]["residency_owner"] == "comfy_aimdo"
 assert info2["memory"]["delegate_aimdo"] is True
 assert info2["memory"]["will_stream"] is False
-assert info2["memory"]["estimated_host_peak_mib"] == 0.0
+assert info2["memory"]["orbit_streamer_host_peak_mib"] == 0.0
+assert info2["memory"]["estimated_host_peak_mib"] is None
 assert "budget_recommendation" in info2["memory"]
 assert not hasattr(mp2, "_orbit_streamer_state")
 assert mp2._orbit_nonstreamed_hook_wrapped is True

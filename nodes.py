@@ -3580,6 +3580,13 @@ def _load_dit_model_common(
         is_unified_memory=(policy.paradigm == "uma_resident"),
         requested_keep_gpu_blocks=active_keep_blocks,
     )
+    residency_owner = "orbit_streamer" if will_stream else ("comfy_aimdo" if defer_aimdo else "comfy_model_patcher")
+    orbit_streamer_host_peak_mib = (
+        round(float(exec_mem_plan.estimated_host_peak_bytes) / (1024.0**2), 2) if will_stream else 0.0
+    )
+    estimated_host_peak_mib: float | None = (
+        orbit_streamer_host_peak_mib if will_stream else (0.0 if not policy.offload else None)
+    )
     exec_opts["ownership_mode"] = ownership_decision.resolved_mode
     exec_opts["ownership_requested"] = ownership_decision.requested_mode
     if ownership_decision.reason == "auto_native_aimdo_verified":
@@ -3638,11 +3645,11 @@ def _load_dit_model_common(
         "ownership_requested": ownership_decision.requested_mode,
         "ownership_resolved": ownership_decision.resolved_mode,
         "ownership_reason": ownership_decision.reason,
+        "residency_owner": residency_owner,
         "delegate_aimdo": bool(defer_aimdo),
         "estimated_vram_peak_mib": round(float(exec_mem_plan.estimated_vram_peak_bytes) / (1024.0**2), 2),
-        "estimated_host_peak_mib": (
-            round(float(exec_mem_plan.estimated_host_peak_bytes) / (1024.0**2), 2) if will_stream else 0.0
-        ),
+        "orbit_streamer_host_peak_mib": orbit_streamer_host_peak_mib,
+        "estimated_host_peak_mib": estimated_host_peak_mib,
         "host_tight_evict_on_unload": bool(exec_mem_plan.host_tight_evict_on_unload),
         "allow_pinned_staging": bool(exec_mem_plan.allow_pinned_staging),
         "exec_opts": dict(exec_opts),
@@ -3718,11 +3725,11 @@ def _load_dit_model_common(
         "ownership_requested": ownership_decision.requested_mode,
         "ownership_resolved": ownership_decision.resolved_mode,
         "ownership_reason": ownership_decision.reason,
+        "residency_owner": residency_owner,
         "delegate_aimdo": bool(defer_aimdo),
         "estimated_vram_peak_mib": round(float(exec_mem_plan.estimated_vram_peak_bytes) / (1024.0**2), 2),
-        "estimated_host_peak_mib": (
-            round(float(exec_mem_plan.estimated_host_peak_bytes) / (1024.0**2), 2) if will_stream else 0.0
-        ),
+        "orbit_streamer_host_peak_mib": orbit_streamer_host_peak_mib,
+        "estimated_host_peak_mib": estimated_host_peak_mib,
         "host_tight_evict_on_unload": bool(exec_mem_plan.host_tight_evict_on_unload),
         "allow_pinned_staging": bool(exec_mem_plan.allow_pinned_staging),
         "budget_recommendation": {
