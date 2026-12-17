@@ -2952,7 +2952,7 @@ def _attach_h3_block_streamer(
                                     _evict_already_claimed=evict_claimed,
                                     _deferred_residency=deferred_residency,
                                 )
-                            except Exception:
+                            except BaseException:
                                 had_failed_offload = True
                                 if mp_cur is not None:
                                     _register_loaded_owner(mp_cur)
@@ -3009,7 +3009,7 @@ def _attach_h3_block_streamer(
                                 return res
                             finally:
                                 state["unloading"] = None
-                    except Exception:
+                    except BaseException:
                         if should_release:
                             had_failed_offload = True
                             if not state.get("weights_evicted"):

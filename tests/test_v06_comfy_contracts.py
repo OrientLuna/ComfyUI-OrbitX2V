@@ -512,6 +512,13 @@ assert len(mm.current_loaded_models) == 2
 res_kb = mp_kb._orbit_streamer_state["residency"]
 assert res_kb.phase == "resident_streamed"
 assert mp_kb._orbit_streamer_state.get("offload_failed") is False
+idle_detached = []
+orig_idle_detach = mp_idle_kb.detach
+def _tracked_idle_detach(*a, **kw):
+    idle_detached.append(True)
+    return orig_idle_detach(*a, **kw)
+mp_idle_kb.detach = _tracked_idle_detach
+keep_ref_for_sort = [mp_kb, mp_kb, mp_kb]
 mp_kb.hook_backup["diffusion_model.blocks.0.weight"] = (torch.full((4, 4), 1.0, dtype=torch.float32), torch.device("cpu"))
 mp_kb.hook_backup["diffusion_model.blocks.1.weight"] = (torch.full((4, 4), 1.0, dtype=torch.float32), torch.device("cpu"))
 def _healthy_kb_hook(*_a, **_kw):
@@ -525,10 +532,11 @@ try:
         raise AssertionError("Expected KeyboardInterrupt during healthy hook unpatching")
     except KeyboardInterrupt as exc:
         assert "healthy hook kb interrupt" in str(exc)
+    assert idle_detached == [True], f"Expected idle candidate to unload before interrupted model, got {idle_detached}"
     assert all(lm.real_model is not None for lm in mm.current_loaded_models)
     mm.cleanup_models_gc()
     mm.cleanup_models()
-    assert any(lm.model is mp_kb for lm in mm.current_loaded_models)
+    assert [lm.model for lm in mm.current_loaded_models] == [mp_kb]
     assert mp_kb._orbit_streamer_state.get("offload_failed") is True
     assert res_kb.phase == "offload_failed"
     assert any(r() is mp_kb for r in mp_kb._orbit_streamer_state.get("loaded_owner_refs", ()))
@@ -539,6 +547,7 @@ try:
         assert "offload_failed" in str(exc)
 finally:
     mp_kb.unpatch_hooks = orig_kb_unpatch
+    del keep_ref_for_sort
 mm.free_memory(1 << 40, torch.device("cpu"), keep_loaded=[])
 assert mm.current_loaded_models == []
 print("REAL_COMFYUI_DUAL_CLONE_CONTRACT_PASS")
@@ -1154,6 +1163,61 @@ assert state["offload_failed"] is False
 assert res.phase == "unloaded"
 with res.lease():
     pass
+
+# Scenario E (R12 P1 #1 via mm.free_memory): KeyboardInterrupt inside evict_module_weights_to_meta keeps owner & retry
+mp.cached_patcher_init = (lambda: None, ())
+state["evict_on_unload"] = True
+mm.load_models_gpu([mp])
+assert len(mm.current_loaded_models) == 1
+orig_evict_e = dense_streaming.evict_module_weights_to_meta
+def _boom_evict_kb(_mod):
+    raise KeyboardInterrupt("evict kb")
+dense_streaming.evict_module_weights_to_meta = _boom_evict_kb
+try:
+    try:
+        mm.free_memory(1 << 40, torch.device("cpu"), keep_loaded=[])
+        raise AssertionError("Expected KeyboardInterrupt during meta eviction")
+    except KeyboardInterrupt as exc:
+        assert "evict kb" in str(exc)
+finally:
+    dense_streaming.evict_module_weights_to_meta = orig_evict_e
+assert len(mm.current_loaded_models) == 1 and mm.current_loaded_models[0].model is mp
+assert any(r() is mp for r in state.get("loaded_owner_refs", ()))
+assert state["offload_failed"] is True
+assert state["weights_evicted"] is True
+mm.free_memory(1 << 40, torch.device("cpu"), keep_loaded=[])
+assert mm.current_loaded_models == []
+assert state["offload_failed"] is False
+assert res.phase == "evicted_meta"
+
+# Scenario F (R12 P1 #2 via mm.free_memory): KeyboardInterrupt inside _restore_owner_backups preserves memory accounting
+m_f = _WrapperModel()
+mp_f = ModelPatcher(m_f, load_device=torch.device("cpu"), offload_device=torch.device("cpu"))
+nodes_mod._attach_h3_block_streamer(mp_f, m_f.diffusion_model, keep_gpu_blocks=1)
+mp_f.cached_patcher_init = None
+state_f = mp_f._orbit_streamer_state
+state_f["evict_on_unload"] = False
+res_f = state_f["residency"]
+mm.load_models_gpu([mp_f])
+prev_loaded_mem = mp_f.model.model_loaded_weight_memory
+assert prev_loaded_mem > 0
+mp_f.backup = {"diffusion_model.blocks.0.weight": types.SimpleNamespace(weight=torch.zeros(4, 4), inplace_update=True)}
+def _restore_kb():
+    raise KeyboardInterrupt("restore kb")
+mp_f.restore_loaded_backups = _restore_kb
+try:
+    mm.free_memory(1 << 40, torch.device("cpu"), keep_loaded=[])
+    raise AssertionError("Expected KeyboardInterrupt during _restore_owner_backups")
+except KeyboardInterrupt as exc:
+    assert "restore kb" in str(exc)
+assert mp_f.model.model_loaded_weight_memory == prev_loaded_mem
+assert len(mm.current_loaded_models) == 1 and mm.current_loaded_models[0].model is mp_f
+assert any(r() is mp_f for r in state_f.get("loaded_owner_refs", ()))
+assert state_f["offload_failed"] is True
+assert res_f.phase == "offload_failed"
+mp_f.restore_loaded_backups = lambda: mp_f.backup.clear()
+mm.free_memory(1 << 40, torch.device("cpu"), keep_loaded=[])
+assert mm.current_loaded_models == []
 print("FAILED_OFFLOAD_AND_RESTORE_RETRY_PASS")
 """
     proc = subprocess.run(
