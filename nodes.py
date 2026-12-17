@@ -31,6 +31,17 @@ HF_MIRROR_CHOICES = [
 ]
 
 
+from orbit_lifecycle import (
+    in_unload_callback,
+    is_valid_cached_patcher_init,
+    maybe_create_residency_handle,
+    rehydrate_from_cached_patcher_init,
+    resolve_comfy_ownership_mode,
+    streamed_partially_unload,
+    unload_reentrancy_guard,
+)
+
+
 def _apply_hf_mirror(hf_mirror: str) -> str | None:
     """Configure HF_ENDPOINT based on node selector without mutating when set to auto."""
     choice = (hf_mirror or "").strip()
@@ -831,11 +842,7 @@ def _release_streamer_state(state: dict[str, Any]) -> bool:
             for r in state.get("owner_refs", ()):
                 owner = r() if callable(r) else None
                 init_info = getattr(owner, "cached_patcher_init", None) if owner is not None else None
-                if (
-                    isinstance(init_info, tuple)
-                    and (len(init_info) == 2 or (len(init_info) >= 3 and isinstance(init_info[2], int)))
-                    and callable(init_info[0])
-                ):
+                if is_valid_cached_patcher_init(init_info):
                     can_rehydrate = True
                     break
 
@@ -858,11 +865,14 @@ def _release_streamer_state(state: dict[str, Any]) -> bool:
 
             if should_evict:
                 state["weights_evicted"] = True
+                residency = state.get("residency")
                 try:
                     freed_bytes = evict_module_weights_to_meta(dm_obj)
                     evicted_to_meta = True
                     dm_moved = True
                     state["last_evicted_bytes"] = int(freed_bytes)
+                    if residency is not None:
+                        residency.commit_evict(to_meta=True, host_bytes=0)
                     malloc_trim()
                     if torch.cuda.is_available():
                         try:
@@ -892,11 +902,21 @@ def _release_streamer_state(state: dict[str, Any]) -> bool:
 
             if not evicted_to_meta:
                 state["weights_evicted"] = False
+                residency = state.get("residency")
                 try:
                     _move_module_to_device(dm_obj, offload_dev)
+                    if residency is not None:
+                        residency.commit_evict(to_meta=False, host_bytes=int(state.get("full_model_size", 0) or 0))
                 except Exception:
                     dm_moved = False
         state["offload_failed"] = not dm_moved
+        if not dm_moved:
+            residency = state.get("residency")
+            if residency is not None:
+                residency.fail_evict(
+                    vram_bytes=int(state.get("streamed_vram_bytes", 0) or 0),
+                    host_bytes=int(state.get("full_model_size", 0) or 0),
+                )
         model_ref = state.get("model_ref")
         model_obj = model_ref() if model_ref is not None else None
         if model_obj is not None and dm_moved:
@@ -1867,7 +1887,7 @@ def _admit_stage2_vram(
     except Exception:
         pass
 
-    if plan.needs_eviction and plan.target_free_bytes > 0:
+    if plan.needs_eviction and plan.target_free_bytes > 0 and not in_unload_callback():
         prev_count = len(cur_loaded)
         target = int(plan.target_free_bytes)
         mm.free_memory(target, dev, keep_loaded=keep_self)
@@ -2241,10 +2261,16 @@ def _attach_h3_block_streamer(
         else:
             orig_size = int(orig_model_size()) if callable(orig_model_size) else 0
         streamed_vram_bytes = _compute_streamed_vram_bytes(dm, keep_gpu_blocks, orig_size)
+        ownership_mode = resolve_comfy_ownership_mode(
+            _exec_opts.get("ownership_mode") if isinstance(_exec_opts, dict) else None
+        )
+        residency_handle = maybe_create_residency_handle(dm, ownership_mode=ownership_mode)
         state = {
             "streamer": None,
             "dm_ref": dm_ref,
             "model_ref": model_ref,
+            "residency": residency_handle,
+            "ownership_mode": ownership_mode,
             "offload_device": torch.device("cpu"),
             "default_device": getattr(model_patcher, "load_device", None),
             "owner_refs": [mp_ref],
@@ -2279,37 +2305,28 @@ def _attach_h3_block_streamer(
 
     def _rehydrate_evicted_model(mp_cur: Any) -> tuple[Any, Any]:
         nonlocal dm_ref, model_ref
-        def _is_valid_reinit(info: Any) -> bool:
-            return bool(
-                isinstance(info, tuple)
-                and (len(info) == 2 or (len(info) >= 3 and isinstance(info[2], int)))
-                and callable(info[0])
-            )
-
         init_info = getattr(mp_cur, "cached_patcher_init", None) if mp_cur is not None else None
-        if not _is_valid_reinit(init_info):
+        if not is_valid_cached_patcher_init(init_info):
             for r in state.get("owner_refs", ()):
                 cand = r() if callable(r) else None
                 cand_init = getattr(cand, "cached_patcher_init", None) if cand is not None else None
-                if _is_valid_reinit(cand_init):
+                if is_valid_cached_patcher_init(cand_init):
                     init_info = cand_init
                     break
-        if not _is_valid_reinit(init_info):
+        if not is_valid_cached_patcher_init(init_info):
             raise RuntimeError("Evicted model cannot be re-hydrated because cached_patcher_init is missing")
-        init_fn, init_args = init_info[0], init_info[1]
-        loaded = init_fn(*init_args)
-        if len(init_info) > 2:
-            idx = int(init_info[2])
-            if not isinstance(loaded, (tuple, list)) or idx < 0 or idx >= len(loaded):
-                raise RuntimeError(
-                    f"Re-hydration loader 3-tuple index {idx} out of range for {type(loaded).__name__}"
-                )
-            reloaded_mp = loaded[idx]
-        else:
-            reloaded_mp = loaded
+        residency = state.get("residency")
+        try:
+            reloaded_mp = rehydrate_from_cached_patcher_init(init_info)
+        except Exception:
+            if residency is not None:
+                residency.fail_rehydrate()
+            raise
         new_model = getattr(reloaded_mp, "model", None)
         new_dm = getattr(new_model, "diffusion_model", None)
         if new_model is None or new_dm is None:
+            if residency is not None:
+                residency.fail_rehydrate()
             raise RuntimeError("Re-hydration loader returned a model without diffusion_model")
         try:
             model_ref = weakref.ref(new_model)
@@ -2326,6 +2343,8 @@ def _attach_h3_block_streamer(
         state["patched_owner_ref"] = None
         state["patched_unpatch"] = None
         state["offload_failed"] = False
+        if residency is not None:
+            residency.commit_rehydrate(new_dm, host_bytes=int(state.get("full_model_size", 0) or 0))
         new_dm._orbit_streamer_state = state
         reloaded_audit = getattr(reloaded_mp, "_orbit_load_audit", None)
         if reloaded_audit is None and new_dm is not None:
@@ -2393,8 +2412,13 @@ def _attach_h3_block_streamer(
                     break
         if restore_target is None:
             restore_target = fallback_owner
+        evicted = bool(state.get("weights_evicted"))
         _unpatch_owner_hooks(restore_target)
-        _restore_owner_backups(restore_target)
+        if evicted:
+            if restore_target is not None and getattr(restore_target, "backup", None):
+                restore_target.backup.clear()
+        else:
+            _restore_owner_backups(restore_target)
         if restore_target is not None:
             if prev_owner is restore_target and prev_unpatch is not None and callable(prev_unpatch[0]):
                 unpatch_fn, unpatch_is_meth = prev_unpatch
@@ -2406,8 +2430,9 @@ def _attach_h3_block_streamer(
                 else:
                     unpatch_fn, unpatch_is_meth = _unwrap_method(restore_target, "unpatch_model")
             if callable(unpatch_fn):
+                unpatch_dev = None if evicted else torch.device("cpu")
                 try:
-                    _call_unwrapped(unpatch_fn, unpatch_is_meth, restore_target, torch.device("cpu"), unpatch_weights=True)
+                    _call_unwrapped(unpatch_fn, unpatch_is_meth, restore_target, unpatch_dev, unpatch_weights=True)
                 except TypeError:
                     _call_unwrapped(unpatch_fn, unpatch_is_meth, restore_target, unpatch_weights=True)
         _bump_dm_weight_epoch(_resolve_dm_cur(restore_target))
@@ -2636,6 +2661,14 @@ def _attach_h3_block_streamer(
                 raise
         state["offload_failed"] = False
         state["load_epoch"] = state.get("load_epoch", 0) + 1
+        residency = state.get("residency")
+        if residency is not None:
+            residency.commit_load(
+                "resident_streamed",
+                vram_bytes=int(state.get("streamed_vram_bytes", 0) or 0),
+                host_bytes=int(state.get("full_model_size", 0) or 0),
+                dm=_resolve_dm_cur(mp_cur),
+            )
         _register_loaded_owner(mp_cur)
         if m_cur is not None:
             dev_eff = device_to if device_to is not None else state.get("default_device")
@@ -2691,54 +2724,58 @@ def _attach_h3_block_streamer(
         prev_loaded_mem = getattr(m_cur, "model_loaded_weight_memory", None) if m_cur is not None else None
         prev_offload_mem = getattr(m_cur, "model_offload_buffer_memory", None) if m_cur is not None else None
         released_cleanly = True
-        try:
-            if should_release:
-                try:
-                    released_cleanly = _release_streamer_state(state)
-                except Exception:
-                    if mp_cur is not None:
-                        _register_loaded_owner(mp_cur)
-                    raise
-                had_failed_offload = not released_cleanly
-                state["active_owner_ref"] = None
-                _unpatch_owner_hooks(mp_cur)
-                dm_rel = _resolve_dm_cur(mp_cur)
-                if dm_rel is not None and getattr(dm_rel, "_orbit_native_bypass_sig", None) is not None:
-                    _clear_native_comfy_bypass_adapters(mp_cur, dm_rel)
-                patched_owner = state["patched_owner_ref"]() if state.get("patched_owner_ref") is not None else None
-                if (patched_owner is not None and patched_owner is not mp_cur) or (
-                    patched_owner is None and state.get("patched_uuid") is not None
-                ):
-                    _unpatch_previous_cpu_patches(fallback_owner=mp_cur)
-                if state.get("weights_evicted"):
-                    if getattr(mp_cur, "backup", None):
-                        mp_cur.backup.clear()
-                    if orig_fn is orig_unpatch_fn:
-                        if "device_to" in kwargs:
-                            kwargs = dict(kwargs, device_to=None)
-                        elif len(args) >= 1 and args[0] is not None:
-                            args = (None,) + args[1:]
-                else:
-                    _restore_owner_backups(mp_cur)
-                    if patched_owner is None or patched_owner is mp_cur:
+        with unload_reentrancy_guard():
+            try:
+                if should_release:
+                    try:
+                        released_cleanly = _release_streamer_state(state)
+                    except Exception:
+                        if mp_cur is not None:
+                            _register_loaded_owner(mp_cur)
+                        raise
+                    had_failed_offload = not released_cleanly
+                    state["active_owner_ref"] = None
+                    _unpatch_owner_hooks(mp_cur)
+                    dm_rel = _resolve_dm_cur(mp_cur)
+                    if dm_rel is not None and getattr(dm_rel, "_orbit_native_bypass_sig", None) is not None:
+                        _clear_native_comfy_bypass_adapters(mp_cur, dm_rel)
+                    patched_owner = state["patched_owner_ref"]() if state.get("patched_owner_ref") is not None else None
+                    if (patched_owner is not None and patched_owner is not mp_cur) or (
+                        patched_owner is None and state.get("patched_uuid") is not None
+                    ):
+                        _unpatch_previous_cpu_patches(fallback_owner=mp_cur)
+                    if state.get("weights_evicted"):
+                        if getattr(mp_cur, "backup", None):
+                            mp_cur.backup.clear()
                         state["patched_uuid"] = None
                         state["patched_owner_ref"] = None
                         state["patched_unpatch"] = None
-                if m_cur is not None and not had_failed_offload:
-                    m_cur.current_weight_patches_uuid = None
-            state["unloading"] = mp_ref
-            try:
-                return _call_unwrapped(orig_fn, is_method, mp_cur, *args, **kwargs)
+                        if orig_fn is orig_unpatch_fn:
+                            if "device_to" in kwargs:
+                                kwargs = dict(kwargs, device_to=None)
+                            elif len(args) >= 1 and args[0] is not None:
+                                args = (None,) + args[1:]
+                    else:
+                        _restore_owner_backups(mp_cur)
+                        if patched_owner is None or patched_owner is mp_cur:
+                            state["patched_uuid"] = None
+                            state["patched_owner_ref"] = None
+                            state["patched_unpatch"] = None
+                    if m_cur is not None and not had_failed_offload:
+                        m_cur.current_weight_patches_uuid = None
+                state["unloading"] = mp_ref
+                try:
+                    return _call_unwrapped(orig_fn, is_method, mp_cur, *args, **kwargs)
+                finally:
+                    state["unloading"] = None
             finally:
-                state["unloading"] = None
-        finally:
-            if had_failed_offload and m_cur is not None:
-                if prev_dev is not None:
-                    m_cur.device = prev_dev
-                if prev_loaded_mem is not None:
-                    m_cur.model_loaded_weight_memory = prev_loaded_mem
-                if prev_offload_mem is not None:
-                    m_cur.model_offload_buffer_memory = prev_offload_mem
+                if had_failed_offload and m_cur is not None:
+                    if prev_dev is not None:
+                        m_cur.device = prev_dev
+                    if prev_loaded_mem is not None:
+                        m_cur.model_loaded_weight_memory = prev_loaded_mem
+                    if prev_offload_mem is not None:
+                        m_cur.model_offload_buffer_memory = prev_offload_mem
 
     @locked
     def _streamed_unpatch(*args, **kwargs):
@@ -2890,13 +2927,23 @@ def _attach_h3_block_streamer(
         for _hk_attr in ("unpatch_hooks", "apply_hooks"):
             _wrap_hook_sync(_hk_attr)
 
+    @locked
+    def _streamed_partially_unload(device_to=None, memory_to_free=0, force_patch_weights=False):
+        return streamed_partially_unload(
+            mp_ref(),
+            state,
+            device_to=device_to,
+            memory_to_free=memory_to_free,
+            force_patch_weights=force_patch_weights,
+        )
+
     model_patcher._orbit_streamer_state = state
     if hasattr(model_patcher, "offload_device"):
         model_patcher.offload_device = torch.device("cpu")
     model_patcher.load = _streamed_load
     model_patcher.model_size = lambda: int(state.get("streamed_vram_bytes", 0))
     if hasattr(model_patcher, "partially_unload"):
-        model_patcher.partially_unload = lambda *args, **kwargs: 0
+        model_patcher.partially_unload = _streamed_partially_unload
     if callable(orig_unpatch_fn):
         model_patcher._orbit_orig_unpatch = (orig_unpatch_fn, unpatch_is_method)
         model_patcher.unpatch_model = _streamed_unpatch

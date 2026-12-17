@@ -1,0 +1,121 @@
+"""ComfyUI-OrbitX2V lifecycle contracts: ownership routing, 2/3-tuple rehydration, unload guards, and partial-unload honesty."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+import os
+import threading
+from typing import Any, Literal
+
+OwnershipMode = Literal["auto", "native", "streamed"]
+_VALID_OWNERSHIP_MODES: tuple[str, ...] = ("auto", "native", "streamed")
+
+_TLS = threading.local()
+
+
+def _get_unload_depth() -> int:
+    return int(getattr(_TLS, "unload_depth", 0) or 0)
+
+
+def in_unload_callback() -> bool:
+    """Return True when the current thread is inside an unload/detach callback."""
+    return _get_unload_depth() > 0
+
+
+@contextmanager
+def unload_reentrancy_guard() -> Iterator[None]:
+    """Prevent recursive free_memory() calls from inside unload/detach callbacks on the same thread."""
+    prev = _get_unload_depth()
+    _TLS.unload_depth = prev + 1
+    try:
+        yield
+    finally:
+        _TLS.unload_depth = prev
+
+
+def resolve_comfy_ownership_mode(
+    override: str | None = None,
+    *,
+    env_var: str = "ORBIT_COMFY_OWNERSHIP_MODE",
+) -> OwnershipMode:
+    """Resolve explicit or environment-configured ComfyUI/OrbitX2V residency ownership mode."""
+    raw = override if override is not None else os.environ.get(env_var, "auto")
+    val = str(raw or "auto").strip().lower()
+    if val not in _VALID_OWNERSHIP_MODES:
+        raise ValueError(f"Unsupported ownership_mode={raw!r}; expected one of {_VALID_OWNERSHIP_MODES}")
+    return val  # type: ignore[return-value]
+
+
+def parse_cached_patcher_init(info: Any) -> tuple[Callable[..., Any], tuple[Any, ...], int | None]:
+    """Parse ComfyUI ModelPatcher.cached_patcher_init (2-tuple or 3-tuple with index)."""
+    if not isinstance(info, tuple) or len(info) < 2:
+        raise ValueError(f"Invalid cached_patcher_init: expected 2-tuple or 3-tuple, got {type(info).__name__}")
+    init_fn = info[0]
+    init_args = info[1]
+    if not callable(init_fn) or not isinstance(init_args, (tuple, list)):
+        raise ValueError("Invalid cached_patcher_init: element 0 must be callable and element 1 tuple/list")
+    if len(info) == 2:
+        return init_fn, tuple(init_args), None
+    if len(info) >= 3:
+        idx = info[2]
+        if isinstance(idx, bool) or not isinstance(idx, int):
+            raise ValueError(f"Invalid cached_patcher_init index {idx!r}: expected int")
+        return init_fn, tuple(init_args), int(idx)
+    raise ValueError("Invalid cached_patcher_init tuple")
+
+
+def is_valid_cached_patcher_init(info: Any) -> bool:
+    """Return True if ``info`` is a valid 2-tuple or 3-tuple ComfyUI cached_patcher_init."""
+    try:
+        parse_cached_patcher_init(info)
+        return True
+    except ValueError:
+        return False
+
+
+def rehydrate_from_cached_patcher_init(info: Any) -> Any:
+    """Invoke a ComfyUI cached_patcher_init factory and unpack indexed 3-tuple returns cleanly."""
+    init_fn, init_args, idx = parse_cached_patcher_init(info)
+    loaded = init_fn(*init_args)
+    if idx is not None:
+        if not isinstance(loaded, (tuple, list)) or idx < 0 or idx >= len(loaded):
+            raise RuntimeError(
+                f"Re-hydration loader 3-tuple index {idx} out of range for {type(loaded).__name__}"
+            )
+        return loaded[idx]
+    return loaded
+
+
+def maybe_create_residency_handle(
+    dm: Any,
+    *,
+    weight_source: str | None = None,
+    ownership_mode: OwnershipMode = "auto",
+) -> Any | None:
+    """Lazily create an orbit_x2v ModelResidencyHandle when available (safe on >= 0.5.4.1 floor)."""
+    try:
+        from orbit_x2v.dense.residency import ModelResidencyHandle  # type: ignore
+
+        return ModelResidencyHandle(dm, weight_source=weight_source, ownership_mode=ownership_mode)
+    except ImportError:
+        return None
+
+
+def streamed_partially_unload(
+    mp_cur: Any,
+    state: dict[str, Any],
+    device_to: Any = None,
+    memory_to_free: int = 0,
+    force_patch_weights: bool = False,
+) -> int:
+    """Handle ModelPatcher.partially_unload for streamer-owned models without corrupting slots.
+
+    FixedSlotBlockStreamer enforces full-model eviction granularity via detach(): if partially_unload
+    reported freed >= memory_to_free after dropping the streamer, ComfyUI's LoadedModel.model_unload
+    would keep an evicted LoadedModel inside current_loaded_models. Returning 0 honestly signals
+    ComfyUI to proceed directly to detach() when full eviction is required, while blocking stock
+    ModelPatcher.partially_unload from walking streamed blocks behind the streamer's back.
+    """
+    _ = mp_cur, state, device_to, memory_to_free, force_patch_weights
+    return 0
