@@ -1,5 +1,21 @@
 # ComfyUI-OrbitX2V
 
+## v0.5.8 — 2026-12-17
+
+- **Tight-RAM Eviction & Sibling Clone Re-Hydration Fixes (`nodes.py`)**:
+  - Preserved `weights_evicted = True` across mid-eviction failures so half-evicted models trigger factory re-hydration instead of falling back to CPU offload of `meta` tensors.
+  - Added full support for ComfyUI native 3-tuple `(factory, args, index)` `cached_patcher_init` signatures in both eviction admission and `_rehydrate_evicted_model()`.
+  - Updated `_streamed_load` and `_streamed_clone` to resolve the canonical `state["dm_ref"]` via `_resolve_dm_cur()`, preventing sibling clones from reading stale diffusion model references after reload.
+  - Synced `SVDQuantBypassLinear._base_mod` and cleared bypass caches after single-key CPU offload in `_offload_patched_key_to_device()`.
+- **Workflow & Engine Pairing**: Added `example_workflows/ui/wan22_fun_vace_w4a8_16g.json`. Pair with **`orbit-x2v >= 0.5.8`** for the `evict_module_weights_to_meta()` `_sync_base_tensors()` fix and budget-aware `VaceHintStepCache("auto")` (minimum floor remains `>= 0.5.4.1`).
+
+- **紧宿主内存驱逐与兄弟 Clone 重载修复（`nodes.py`）**：
+  - 驱逐中途失败时保持 `weights_evicted = True`，确保下次加载走工厂重载而非回退到对半 `meta` 模型做 CPU 卸载。
+  - 在准入判定与 `_rehydrate_evicted_model()` 中兼容 ComfyUI 原生三元组 `(factory, args, index)` 恢复工厂。
+  - `_streamed_load` 与 `_streamed_clone` 统一通过 `_resolve_dm_cur()` 获取规范 `state["dm_ref"]`，避免兄弟 clone 在重载后仍命中旧扩散模型对象。
+  - `_offload_patched_key_to_device()` 逐 key 回落 CPU 后同步刷新 `SVDQuantBypassLinear._base_mod` 与派生缓存。
+- **工作流与引擎配套**：新增 `example_workflows/ui/wan22_fun_vace_w4a8_16g.json`；建议搭配 **`orbit-x2v >= 0.5.8`** 获取完整的 `meta` 驱逐同步修复与预算感知 `VaceHintStepCache("auto")`（最低兼容下限保持 `>= 0.5.4.1`）。
+
 ## v0.5.7 — 2026-12-16
 
 - **Schema v2 Diagnostics & Strict Load Audit**: Upgraded `model_info_json` to `schema_version = 2` with backwards-compatible v1 keys, honest `step_cache` activation reporting, and `strict_audit.load_verified` propagation across streamed/non-streamed clones and disk re-hydration.

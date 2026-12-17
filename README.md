@@ -1,4 +1,4 @@
-# ComfyUI-OrbitX2V (`v0.5.7`)
+# ComfyUI-OrbitX2V (`v0.5.8`)
 
 > **[中文安装与使用指南 / Chinese Guide](README_zh.md)** · [Release notes](CHANGELOG.md)
 
@@ -50,7 +50,7 @@ pip install git+https://github.com/Disty0/sdnq.git
 
 ### Runtime Requirements
 
-- Core engine dependency: **`orbit-x2v >= 0.5.7`** recommended for full `0.5.7` features (minimum compatibility floor: `>= 0.5.4.1`, with `comfy-kitchen >= 0.2.42`).
+- Core engine dependency: **`orbit-x2v >= 0.5.8`** recommended for full `0.5.8` features (minimum compatibility floor: `>= 0.5.4.1`, with `comfy-kitchen >= 0.2.42`).
 - MiniMini-H3 checkpoints containing `w3a8_int8` layers require a ComfyUI build that supports that format.
 - On 10 GB GPUs, leave `keep_gpu_blocks = -1` (automatic) to reserve VRAM for sampling.
 - Primary accelerator execution targets **CUDA**; non-CUDA accelerator backends (`ROCm` / `NPU` / `MPS` / `XPU`) are currently unavailable (abstraction contracts only).
@@ -73,6 +73,7 @@ pip install git+https://github.com/Disty0/sdnq.git
 | [`example_workflows/ui/minimini_h3_nvfp4_blackwell_16g.json`](example_workflows/ui/minimini_h3_nvfp4_blackwell_16g.json) | UI Canvas | `MiniMini-H3-NVFP4` Blackwell `sm_120` 20-step FL2VA / Ref2VA workflow (`16 GB`, `12 GB*` FL2VA w/ `Plato's Key`) |
 | [`example_workflows/ui/minimini_ltx25_22b_16g_2stage.json`](example_workflows/ui/minimini_ltx25_22b_16g_2stage.json) | UI Canvas | `MiniMini-LTX2.5-22B` (`Mixed-W6W4+SVDQ32` + `Gemma-4-12B INT8-ConvRot`) 2-stage x2 `1024p` pipeline (`16 GB+`) |
 | [`example_workflows/ui/wan22_tight_vram_zero_swap_stream.json`](example_workflows/ui/wan22_tight_vram_zero_swap_stream.json) | UI Canvas | `Wan2.2 14B` zero-swap tight-RAM/VRAM 2-slot block streaming |
+| [`example_workflows/ui/wan22_fun_vace_w4a8_16g.json`](example_workflows/ui/wan22_fun_vace_w4a8_16g.json) | UI Canvas | `Wan2.2-Fun-VACE-A14B` dual-expert Pure W4A8 16 GB workflow (`stepcache_auto`) |
 | [`example_workflows/ui/minimini_h3_image_16g.json`](example_workflows/ui/minimini_h3_image_16g.json) | UI Canvas | `MiniMax-H3-Image` (`--task image`) generation workflow (`minimini_h3_image_16g_api.json` for API) |
 | [`example_workflows/ui/minimini_h3_ref2va_16g.json`](example_workflows/ui/minimini_h3_ref2va_16g.json) | UI Canvas | `MiniMini-H3-Ref2VA v1.1` Full-Width `50B` Multi-image / AV reference |
 | [`example_workflows/ui/minimini_h3_regen2k_1080p_balanced.json`](example_workflows/ui/minimini_h3_regen2k_1080p_balanced.json) | UI Canvas | `MiniMini-H3-Regen2K v1.1` `1080p` refine + Fast 24L VAE |
@@ -102,7 +103,7 @@ pip install git+https://github.com/Disty0/sdnq.git
 | Single-graph `minimini_h3_regen2k_1080p_balanced.json` OOM-killed on `≤32 GB` RAM | Dual-UNET + encoders simultaneously exceed host RAM without swap | Split Stage 1 & Stage 2 into separate runs, enable swap, or use `orbit-x2v dense` |
 | Dragging `example_workflows/api/*.json` into browser fails | API prompts require Dev Mode | Use `example_workflows/ui/` for browser drag-and-drop |
 | Download stalls or `ConnectTimeout` | Cannot reach `huggingface.co` directly | Select `https://hf-mirror.com (China Mirror)` in `hf_mirror` or pass a local path |
-| `Missing 'orbit-x2v>=0.5.4.1'` | Core engine not installed or outdated in ComfyUI's Python | Run `python -m pip install -U orbit-x2v` in the **exact Python environment** running ComfyUI and restart (`0.5.4.1` is the minimum baseline floor; `>=0.5.7` unlocks all current features) |
+| `Missing 'orbit-x2v>=0.5.4.1'` | Core engine not installed or outdated in ComfyUI's Python | Run `python -m pip install -U orbit-x2v` in the **exact Python environment** running ComfyUI and restart (`0.5.4.1` is the minimum baseline floor; `>=0.5.8` unlocks all current features) |
 | Missing `lingbot_video` or `sdnq` | `sdnq` runtime not installed | Run `pip install git+https://github.com/Disty0/sdnq.git` |
 | VRAM error after switching resolution on `32 GB` host | Previous workflow weights stayed resident | Enable `release_after = True` on `OrbitX2VLingBotSampler` or click ComfyUI **Free** |
 

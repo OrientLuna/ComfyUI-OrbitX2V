@@ -831,7 +831,11 @@ def _release_streamer_state(state: dict[str, Any]) -> bool:
             for r in state.get("owner_refs", ()):
                 owner = r() if callable(r) else None
                 init_info = getattr(owner, "cached_patcher_init", None) if owner is not None else None
-                if isinstance(init_info, tuple) and len(init_info) >= 2 and callable(init_info[0]):
+                if (
+                    isinstance(init_info, tuple)
+                    and (len(init_info) == 2 or (len(init_info) >= 3 and isinstance(init_info[2], int)))
+                    and callable(init_info[0])
+                ):
                     can_rehydrate = True
                     break
 
@@ -853,11 +857,11 @@ def _release_streamer_state(state: dict[str, Any]) -> bool:
             )
 
             if should_evict:
+                state["weights_evicted"] = True
                 try:
                     freed_bytes = evict_module_weights_to_meta(dm_obj)
                     evicted_to_meta = True
                     dm_moved = True
-                    state["weights_evicted"] = True
                     state["last_evicted_bytes"] = int(freed_bytes)
                     malloc_trim()
                     if torch.cuda.is_available():
@@ -873,11 +877,18 @@ def _release_streamer_state(state: dict[str, Any]) -> bool:
                     )
                 except Exception as exc:
                     logging.warning(
-                        "OrbitX2V meta eviction failed (%s: %s); falling back to CPU offload",
+                        "OrbitX2V meta eviction failed mid-eviction (%s: %s); retaining evicted state for factory re-hydration",
                         type(exc).__name__,
                         exc,
                     )
-                    evicted_to_meta = False
+                    evicted_to_meta = True
+                    dm_moved = True
+                    malloc_trim()
+                    if torch.cuda.is_available():
+                        try:
+                            torch.cuda.empty_cache()
+                        except Exception:
+                            pass
 
             if not evicted_to_meta:
                 state["weights_evicted"] = False
@@ -983,6 +994,10 @@ def _offload_patched_key_to_device(
             setattr(parent, leaf, param)
     else:
         setattr(parent, leaf, moved)
+    if hasattr(parent, "_sync_base_tensors"):
+        parent._sync_base_tensors()
+    if hasattr(parent, "_invalidate_bypass_caches"):
+        parent._invalidate_bypass_caches()
 
 
 def _bump_dm_weight_epoch(dm_obj: Any) -> None:
@@ -2264,18 +2279,34 @@ def _attach_h3_block_streamer(
 
     def _rehydrate_evicted_model(mp_cur: Any) -> tuple[Any, Any]:
         nonlocal dm_ref, model_ref
+        def _is_valid_reinit(info: Any) -> bool:
+            return bool(
+                isinstance(info, tuple)
+                and (len(info) == 2 or (len(info) >= 3 and isinstance(info[2], int)))
+                and callable(info[0])
+            )
+
         init_info = getattr(mp_cur, "cached_patcher_init", None) if mp_cur is not None else None
-        if not (isinstance(init_info, tuple) and len(init_info) >= 2 and callable(init_info[0])):
+        if not _is_valid_reinit(init_info):
             for r in state.get("owner_refs", ()):
                 cand = r() if callable(r) else None
                 cand_init = getattr(cand, "cached_patcher_init", None) if cand is not None else None
-                if isinstance(cand_init, tuple) and len(cand_init) >= 2 and callable(cand_init[0]):
+                if _is_valid_reinit(cand_init):
                     init_info = cand_init
                     break
-        if not (isinstance(init_info, tuple) and len(init_info) >= 2 and callable(init_info[0])):
+        if not _is_valid_reinit(init_info):
             raise RuntimeError("Evicted model cannot be re-hydrated because cached_patcher_init is missing")
         init_fn, init_args = init_info[0], init_info[1]
-        reloaded_mp = init_fn(*init_args)
+        loaded = init_fn(*init_args)
+        if len(init_info) > 2:
+            idx = int(init_info[2])
+            if not isinstance(loaded, (tuple, list)) or idx < 0 or idx >= len(loaded):
+                raise RuntimeError(
+                    f"Re-hydration loader 3-tuple index {idx} out of range for {type(loaded).__name__}"
+                )
+            reloaded_mp = loaded[idx]
+        else:
+            reloaded_mp = loaded
         new_model = getattr(reloaded_mp, "model", None)
         new_dm = getattr(new_model, "diffusion_model", None)
         if new_model is None or new_dm is None:
@@ -2439,9 +2470,7 @@ def _attach_h3_block_streamer(
                 raise RuntimeError("Failed to offload streamer before device change")
             state["loaded_owner_refs"] = []
         if state["streamer"] is not None:
-            dm_live = dm_ref() if dm_ref is not None else (
-                getattr(getattr(mp_cur, "model", None), "diffusion_model", None) if mp_cur is not None else None
-            )
+            dm_live = _resolve_dm_cur(mp_cur)
             native_remaining = list(mp_patches.keys()) if mp_patches else []
             native_changed = False
             if dm_live is not None and (
@@ -2496,9 +2525,7 @@ def _attach_h3_block_streamer(
                     owner_refs=state.get("owner_refs"),
                     is_streamed=True,
                 )
-            dm_cur = dm_ref() if dm_ref is not None else None
-            if dm_cur is None and mp_cur is not None:
-                dm_cur = getattr(getattr(mp_cur, "model", None), "diffusion_model", None)
+            dm_cur = _resolve_dm_cur(mp_cur)
             use_gpu_patch = bool(dev is not None and getattr(dev, "type", None) == "cuda" and torch.cuda.is_available())
             remaining_patch_keys = list(mp_patches.keys()) if mp_patches else []
             if dm_cur is not None and (
@@ -2745,7 +2772,7 @@ def _attach_h3_block_streamer(
                 cloned._orbit_svdquant_loras = tuple(getattr(mp_cur, "_orbit_svdquant_loras", ()))
             if mp_cur is not None and isinstance(getattr(mp_cur, "_orbit_auto_budget", None), dict):
                 cloned._orbit_auto_budget = dict(mp_cur._orbit_auto_budget)
-            cur_dm = dm_ref() if dm_ref is not None else (getattr(getattr(mp_cur, "model", None), "diffusion_model", None) if mp_cur is not None else None)
+            cur_dm = _resolve_dm_cur(mp_cur)
             cloned_dm = getattr(getattr(cloned, "model", None), "diffusion_model", None)
             same_dm = cloned_dm is not None and cloned_dm is cur_dm
             _sync_cloned_load_audit(mp_cur, cloned, cloned_dm, same_dm=same_dm)

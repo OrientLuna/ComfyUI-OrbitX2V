@@ -1,4 +1,4 @@
-# ComfyUI-OrbitX2V（中文安装与使用指南 · `v0.5.7`）
+# ComfyUI-OrbitX2V（中文安装与使用指南 · `v0.5.8`）
 
 [English](README.md) | **简体中文** · [更新说明](CHANGELOG.md)
 
@@ -77,6 +77,7 @@ pip install git+https://github.com/Disty0/sdnq.git
 | [`example_workflows/ui/minimini_h3_nvfp4_blackwell_16g.json`](example_workflows/ui/minimini_h3_nvfp4_blackwell_16g.json) | UI 画布 | `MiniMini-H3-NVFP4` Blackwell `sm_120` 原生 20 步工作流（`16 GB`，FL2VA 配合 `Plato's Key` 支持 `12 GB*`） |
 | [`example_workflows/ui/minimini_ltx25_22b_16g_2stage.json`](example_workflows/ui/minimini_ltx25_22b_16g_2stage.json) | UI 画布 | `MiniMini-LTX2.5-22B`（`Mixed-W6W4+SVDQ32` + `Gemma-4-12B INT8`）两阶段 `x2` `1024p` 工作流（`16 GB+`） |
 | [`example_workflows/ui/wan22_tight_vram_zero_swap_stream.json`](example_workflows/ui/wan22_tight_vram_zero_swap_stream.json) | UI 画布 | `Wan2.2 14B` 零 Swap 紧内存/极低显存 2 槽流式模板 |
+| [`example_workflows/ui/wan22_fun_vace_w4a8_16g.json`](example_workflows/ui/wan22_fun_vace_w4a8_16g.json) | UI 画布 | `Wan2.2-Fun-VACE-A14B` 双专家纯 W4A8 `16 GB` 工作流（`stepcache_auto`） |
 | [`example_workflows/ui/minimini_h3_image_16g.json`](example_workflows/ui/minimini_h3_image_16g.json) | UI 画布 | `MiniMax-H3-Image` 生图工作流（对应 API 版 `minimini_h3_image_16g_api.json`） |
 | [`example_workflows/ui/minimini_h3_ref2va_16g.json`](example_workflows/ui/minimini_h3_ref2va_16g.json) | UI 画布 | `MiniMini-H3-Ref2VA v1.1` 全宽 `50B` 多图 / 音视频参考生成 |
 | [`example_workflows/ui/minimini_h3_regen2k_1080p_balanced.json`](example_workflows/ui/minimini_h3_regen2k_1080p_balanced.json) | UI 画布 | `MiniMini-H3-Regen2K v1.1` `1080p` 精修 + Fast 24L VAE |
@@ -85,7 +86,7 @@ pip install git+https://github.com/Disty0/sdnq.git
 
 ### 运行环境提醒
 
-- 核心依赖建议升级至 **`orbit-x2v >= 0.5.7`**（完整支持 0.5.7 新特性，最低兼容下限 **`>= 0.5.4.1`**），并搭配 **`comfy-kitchen >= 0.2.42`**。含 `w3a8_int8` 的 MiniMini-H3 权重需要 ComfyUI 支持该量化格式。
+- 核心依赖建议升级至 **`orbit-x2v >= 0.5.8`**（完整支持 0.5.8 新特性，最低兼容下限 **`>= 0.5.4.1`**），并搭配 **`comfy-kitchen >= 0.2.42`**。含 `w3a8_int8` 的 MiniMini-H3 权重需要 ComfyUI 支持该量化格式。
 - 10 GB 显卡建议保留 `keep_gpu_blocks = -1`（自动），为采样留出显存。
 - 当前主运行时面向 **CUDA**；非 CUDA 加速卡（`ROCm` / `NPU` / `MPS` / `XPU`）**暂不可用**（仅保留抽象接口）。
 - 一站式双 UNET `Regen2K` 工作流建议 **`>32 GB` 宿主内存**；`≤32 GB` 内存请拆为两段或使用 `orbit-x2v dense` CLI。
@@ -116,6 +117,6 @@ pip install git+https://github.com/Disty0/sdnq.git
 | `≤32G` 内存跑一站式 `minimini_h3_regen2k_1080p_balanced.json` 被杀进程 | 单进程同时滞留双阶段模型与编码器超出物理内存 | 拆为两段运行或改用 `orbit-x2v dense` CLI |
 | 拖入 `api/` 下工作流无反应 | 导入了 API 格式 JSON | 请拖入 **`example_workflows/ui/`** 下的文件；API 格式需在 Dev Mode 点击 *Load (API Format)* |
 | 下载模型卡死或 `ConnectTimeout` | 无法直连 `huggingface.co` | 将 `hf_mirror` 选为 `https://hf-mirror.com (China Mirror)` 或填写本地模型路径 |
-| `Missing 'orbit-x2v>=0.5.4.1'` | 未安装核心引擎或版本过低 | 在 **ComfyUI 同一个 Python 环境** 下执行 `python -m pip install -U orbit-x2v` 拉取最新版并重启 ComfyUI（`0.5.4.1` 为最低兼容下限，`>=0.5.7` 启用全部新特性） |
+| `Missing 'orbit-x2v>=0.5.4.1'` | 未安装核心引擎或版本过低 | 在 **ComfyUI 同一个 Python 环境** 下执行 `python -m pip install -U orbit-x2v` 拉取最新版并重启 ComfyUI（`0.5.4.1` 为最低兼容下限，`>=0.5.8` 启用全部新特性） |
 | 缺 `lingbot_video` 或 `sdnq` | 未安装 SDNQ 支持 | 运行 `pip install git+https://github.com/Disty0/sdnq.git` |
 | 切换分辨率后显存报错 | 上次模型仍驻留显存 | 在 `Sampler` 勾选 `release_after = True` 或点击 ComfyUI 的 **Free** |

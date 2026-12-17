@@ -4928,6 +4928,166 @@ def test_release_streamer_state_legacy_engine_fallback(monkeypatch) -> None:
     assert not state.get("weights_evicted")
 
 
+@pytest.mark.requires_orbit_v057
+def test_pkgB_3tuple_rehydrate_sibling_stale_dm_and_partial_evict_failure(monkeypatch) -> None:
+    """Verify v0.5.8 fixes: 3-tuple cached_patcher_init, sibling dm_ref freshness, and mid-eviction safety."""
+    import orbit_x2v.dense.streaming as dense_streaming
+    from nodes import _attach_h3_block_streamer
+
+    class _EvictStreamer:
+        is_cuda = True
+
+        def __init__(self, dm, keep_gpu_blocks=2, device=None, auto_rebind=True):
+            self.dm = dm
+            self.device = torch.device("cpu")
+            dm._orbit_block_streamer = self
+
+        def close(self):
+            if getattr(self.dm, "_orbit_block_streamer", None) is self:
+                delattr(self.dm, "_orbit_block_streamer")
+
+    def _make_dm(tag: int, *, fail_sync: bool = False) -> torch.nn.Module:
+        dm = torch.nn.Module()
+        b0 = torch.nn.Linear(8, 8)
+        b1 = torch.nn.Linear(8, 8)
+        with torch.no_grad():
+            b0.weight.fill_(float(tag))
+            b1.weight.fill_(float(tag))
+        if fail_sync:
+            def _boom() -> None:
+                raise RuntimeError("injected mid-eviction sync error")
+            b1._sync_base_tensors = _boom  # type: ignore[attr-defined]
+        dm.blocks = torch.nn.ModuleList([b0, b1])
+        return dm
+
+    rehydrate_calls: list[int] = []
+    unpatch_devices: list[object] = []
+
+    class _FakeMP:
+        def __init__(self, tag: int = 1, *, use_3tuple: bool = False, fail_sync: bool = False):
+            self.model = types.SimpleNamespace(
+                diffusion_model=_make_dm(tag, fail_sync=fail_sync),
+                device=torch.device("cpu"),
+                model_loaded_weight_memory=0,
+                model_offload_buffer_memory=0,
+                current_weight_patches_uuid=None,
+            )
+            self.load_device = torch.device("cpu")
+            self.offload_device = torch.device("cpu")
+            self.patches = {}
+            self.patches_uuid = None
+            self.backup = {}
+            self.object_patches = {}
+            self.object_patches_backup = {}
+            self.hook_backup = {}
+            if use_3tuple:
+                self.cached_patcher_init = (self._reinit_tuple, (tag + 1,), 1)
+            else:
+                self.cached_patcher_init = (self._reinit_2tuple, (tag + 1,))
+
+        @staticmethod
+        def _reinit_2tuple(next_tag: int):
+            rehydrate_calls.append(next_tag)
+            return _FakeMP(next_tag, use_3tuple=False, fail_sync=False)
+
+        @staticmethod
+        def _reinit_tuple(next_tag: int):
+            rehydrate_calls.append(next_tag)
+            return ("unused_clip", _FakeMP(next_tag, use_3tuple=True, fail_sync=False))
+
+        def is_dynamic(self):
+            return False
+
+        def model_size(self):
+            return 1024
+
+        def load(self, *a, **kw):
+            pass
+
+        def unpatch_model(self, device_to=None, unpatch_weights=True):
+            unpatch_devices.append((device_to, unpatch_weights))
+            if device_to is not None:
+                for p in self.model.diffusion_model.parameters():
+                    assert p.device.type != "meta"
+
+        def detach(self, unpatch_all=True):
+            self.unpatch_model(self.offload_device, unpatch_weights=unpatch_all)
+
+        def clone(self):
+            c = _FakeMP.__new__(_FakeMP)
+            c.model = self.model
+            c.load_device = self.load_device
+            c.offload_device = self.offload_device
+            c.patches = {}
+            c.patches_uuid = None
+            c.backup = {}
+            c.object_patches = {}
+            c.object_patches_backup = {}
+            c.hook_backup = {}
+            c.cached_patcher_init = self.cached_patcher_init
+            return c
+
+    monkeypatch.setattr(dense_streaming, "FixedSlotBlockStreamer", _EvictStreamer)
+    monkeypatch.setattr(
+        dense_streaming,
+        "should_evict_weights_on_unload",
+        lambda _dm: (True, {"host_avail_bytes": 4 * (1024**3)}),
+    )
+
+    # 1. 3-tuple cached_patcher_init + sibling clone stale dm_ref with strong ref to old DM alive
+    rehydrate_calls.clear()
+    unpatch_devices.clear()
+    mp = _FakeMP(tag=1, use_3tuple=True)
+    _attach_h3_block_streamer(mp, mp.model.diffusion_model, keep_gpu_blocks=1)
+    mp2 = mp.clone()
+    stale_dm_strong_ref = mp.model.diffusion_model  # keep old DM alive intentionally
+
+    mp.load(torch.device("cpu"))
+    mp.unpatch_model(torch.device("cpu"), unpatch_weights=True)
+    assert mp._orbit_streamer_state["weights_evicted"] is True
+
+    # Reload via mp, then load & clone via sibling mp2: must see NEW DM, not stale_dm_strong_ref
+    mp.load(torch.device("cpu"))
+    new_dm = mp.model.diffusion_model
+    assert new_dm is not stale_dm_strong_ref
+    assert rehydrate_calls == [2]
+
+    mp2.load(torch.device("cpu"))
+    assert mp2.model.diffusion_model is new_dm
+    assert float(mp2.model.diffusion_model.blocks[0].weight[0, 0].item()) == 2.0
+    mp2_child = mp2.clone()
+    assert mp2_child.model.diffusion_model is new_dm
+    assert rehydrate_calls == [2]
+
+    # 2. Mid-eviction failure preserves weights_evicted=True and re-hydrates instead of falling back to CPU offload
+    rehydrate_calls.clear()
+    unpatch_devices.clear()
+    mp_fail = _FakeMP(tag=1, use_3tuple=False, fail_sync=True)
+    _attach_h3_block_streamer(mp_fail, mp_fail.model.diffusion_model, keep_gpu_blocks=1)
+    mp_fail.load(torch.device("cpu"))
+    mp_fail.unpatch_model(torch.device("cpu"), unpatch_weights=True)
+    assert mp_fail._orbit_streamer_state["weights_evicted"] is True
+    # Must NOT pass non-None device_to to orig_unpatch on half-evicted model
+    assert unpatch_devices[-1] == (None, True)
+    mp_fail.load(torch.device("cpu"))
+    assert rehydrate_calls == [2]
+    assert float(mp_fail.model.diffusion_model.blocks[0].weight[0, 0].item()) == 2.0
+
+
+def test_offload_patched_key_to_device_syncs_svdquant_base() -> None:
+    from nodes import _offload_patched_key_to_device
+    from orbit_x2v.dense.loader import SVDQuantBypassLinear
+
+    base = torch.nn.Linear(4, 4, bias=True)
+    wrap = SVDQuantBypassLinear(base)
+    root = torch.nn.Module()
+    root.proj = wrap
+
+    _offload_patched_key_to_device(root, "proj.weight", torch.device("meta"))
+    assert wrap._parameters["weight"].device.type == "meta"
+    assert wrap.base._parameters["weight"] is wrap._parameters["weight"]
+
+
 
 
 
