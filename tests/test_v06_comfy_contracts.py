@@ -205,6 +205,19 @@ x = torch.ones(1, 4, dtype=torch.float32)
 # 1. Load both clones, simulate active hook_backup on A1, and verify sibling detach(False) stays inside unload guard
 from comfy.patcher_extension import CallbacksMP
 mm.load_models_gpu([mp_a1])
+mp_a1_sib = mp_a1.clone()
+mp_a1_sib.load(torch.device("cpu"))
+res0 = mp_a1._orbit_streamer_state.get("residency")
+assert res0 is not None
+prev_active_owner = mp_a1._orbit_streamer_state["active_owner_ref"]()
+assert prev_active_owner is mp_a1_sib
+with res0.lease():
+    mp_a1.detach(unpatch_all=True)
+    refs_now = [r() for r in mp_a1._orbit_streamer_state.get("loaded_owner_refs", ()) if r() is not None]
+    assert mp_a1 in refs_now and mp_a1_sib in refs_now
+    assert mp_a1._orbit_streamer_state["active_owner_ref"]() is prev_active_owner
+mp_a1_sib.detach(unpatch_all=False)
+del mp_a1_sib
 mp_a2.load(torch.device("cpu"))
 detach_guard_states = []
 mp_a2.add_callback(CallbacksMP.ON_DETACH, lambda *_a, **_kw: detach_guard_states.append(nodes_mod.in_unload_callback()))
@@ -240,8 +253,6 @@ def _tracked_free(*a, **kw):
 mm.free_memory = _tracked_free
 
 # 1b. Active residency.lease() blocks detach/eviction without mutating owner, hook_backup, or weights
-res0 = mp_a1._orbit_streamer_state.get("residency")
-assert res0 is not None
 with res0.lease():
     mp_a1.detach(unpatch_all=True)
     assert res0.evict_deferred is True
@@ -356,4 +367,9 @@ def test_partial_meta_eviction_reports_residual_base_bytes() -> None:
     nodes_mod._release_streamer_state(state)
     assert state["weights_evicted"] is True
     assert residency.needs_rehydrate() is True
+    assert residency.reported_host_bytes >= 4 * 4 * 4
+    tok_p = residency.begin_rehydrate()
+    assert tok_p is not None
+    residency.fail_rehydrate(token=tok_p)
+    assert residency.phase == "evicted_meta"
     assert residency.reported_host_bytes >= 4 * 4 * 4

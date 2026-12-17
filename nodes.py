@@ -2810,6 +2810,8 @@ def _attach_h3_block_streamer(
             residency = state.get("residency")
             evict_claimed = False
             release_entered = False
+            if remaining_refs and should_release and residency is not None and not residency.request_evict():
+                return None
             if (
                 not remaining_refs
                 and should_release
