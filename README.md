@@ -1,6 +1,6 @@
-# ComfyUI-OrbitX2V (`v0.5.8`)
+# ComfyUI-OrbitX2V (`v0.6.0`)
 
-> **[中文安装与使用指南 / Chinese Guide](README_zh.md)** · [Release notes](CHANGELOG.md)
+> **[中文安装与使用指南 / Chinese Guide](README_zh.md)** · [Release notes](CHANGELOG.md) · [Engine `v0.6.0` Notes](https://github.com/OrientLuna/OrbitX2V/blob/main/docs/RELEASE_NOTES_v0.6.0.md)
 
 Native ComfyUI custom nodes for **[OrbitX2V](https://github.com/OrientLuna/OrbitX2V)**—run co-designed **`MiniMini-H3`** (`FL2VA` / `Ref2VA v1.1` / `Regen2K`, **`pi-H3` 2/4-step + DWD** & **`Plato's Key` `Qwen3.5-9B/2B` INT8 encoders**), **`FastH3-Omni`**, **`Sulphur-3`**, **`TriPrism`**, **`Wan2.2 A14B` / `VACE`**, **`HunyuanVideo 1.5`**, **`LTX-2.5 22B` (`16 GB` & `48 GB`)**, and **`LingBot-Video-MoE`** directly in ComfyUI, or plan **`MAGI-2`** deployments on your canvas.
 
@@ -25,9 +25,7 @@ Native ComfyUI custom nodes for **[OrbitX2V](https://github.com/OrientLuna/Orbit
 | **20–48 GB VRAM + 32–64 GB RAM** | `MiniMini-H3` (+ `pi-H3 DWD` / `1080p/2K`), `HunyuanVideo 1.5 FP8`, `Wan2.2 A14B`, `LTX-2.5 22B INT8` (`48 GB` E2E), `LingBot-30B`, `MAGI-2` (`48 GB`) | **`20 GB`**: `MiniMini-H3 576p×124f + pi-H3 DWD` Stage-1 auto `32B` unload (`16.86 GiB`) + Stage-2 (`26/50`, `15.52 GiB`); **`24 GB*`**: Official `MiniMax-H3` (`23.77 GiB`); **`48 GB`**: `MiniMini-H3` **`2.18×`** (`4.36×` `DP=2`), `LTX-2.5 22B` A+V E2E (`20.29 GiB`, `3.47 it/s`), `UlyssesSP SP=2` **`1.671×`** |
 | **128 GB+ Unified Memory (UMA)** | Full `MiniMini-H3` (incl. untiled `2K`), zero-swap `LingBot-30B` | Automatic `uma_resident`; **`1.84×`** at `576p` and **`1.10×`** untiled `1080p`/`2K` |
 
-\* Measured under simulated VRAM cap.
-
-   - **`LTX-2.5 22B` (`16 GB` 2-Stage & `48 GB`)**: `mixed_w6_w4_svdq32` + official `Gemma-4-12B INT8-ConvRot` verified E2E on physical **RTX 5060 Ti 16G** (`14.51 GiB` Base -> `x2 Spatial Upscaler` -> `13.95 GiB` `1536×1024×97` Refine -> `4.35 GiB` Tiled VAE, `17.01 GiB` peak RSS).
+\* Measured under simulated VRAM cap on physical 16 GB hardware. For `LTX-2.5 22B` (`16 GB` 2-Stage & `48 GB`), `mixed_w6_w4_svdq32` + official `Gemma-4-12B INT8-ConvRot` is verified E2E on physical **RTX 5060 Ti 16G** (`14.51 GiB` Base -> `x2 Spatial Upscaler` -> `13.95 GiB` `1536×1024×97` Refine -> `4.35 GiB` Tiled VAE, `17.01 GiB` peak RSS).
 ### Planned Support (Roadmap)
 - **Non-CUDA Backends (`ROCm` / `NPU` / `MPS` / `XPU`)**: Currently unavailable (abstraction contracts only).
 
@@ -50,7 +48,7 @@ pip install git+https://github.com/Disty0/sdnq.git
 
 ### Runtime Requirements
 
-- Core engine dependency: **`orbit-x2v >= 0.5.8`** recommended for full `0.5.8` features (minimum compatibility floor: `>= 0.5.4.1`, with `comfy-kitchen >= 0.2.42`).
+- Core engine dependency: **`orbit-x2v >= 0.6.0`** recommended for `ownership_mode` residency routing, single weight-load header bypass, and `schema_version = 3` diagnostics (minimum compatibility floor remains `>= 0.5.4.1`, with `comfy-kitchen >= 0.2.42`).
 - MiniMini-H3 checkpoints containing `w3a8_int8` layers require a ComfyUI build that supports that format.
 - On 10 GB GPUs, leave `keep_gpu_blocks = -1` (automatic) to reserve VRAM for sampling.
 - Primary accelerator execution targets **CUDA**; non-CUDA accelerator backends (`ROCm` / `NPU` / `MPS` / `XPU`) are currently unavailable (abstraction contracts only).
@@ -84,7 +82,7 @@ pip install git+https://github.com/Disty0/sdnq.git
 
 | Node | Purpose |
 | :--- | :--- |
-| **`OrbitX2VLoadH3UNET`** / **`OrbitX2VLoadDiT`** | Select a loading strategy based on model structure and available VRAM. Support text encoder offload, block streaming and hint caching for `Wan2.2-VACE`. |
+| **`OrbitX2VLoadH3UNET`** / **`OrbitX2VLoadDiT`** | Supports explicit `ownership_mode` (`auto` / `native` / `streamed`), header-first single weight-load bypass, native `ModelPatcher`/`aimdo` delegation or 2-slot block streaming, encoder offload, `Wan2.2-VACE` hint caching, and `schema_version = 3` diagnostics. |
 | **`OrbitX2VLoadTextEncoder`** | Dual-mode Stage-1 encoder (`auto` / `fidelity_32b` / `lightweight_plato`; `unload_after_encode` `auto`/`stage_end`/`always`/`never` controls encoder reuse) with recursive auto-discovery for `Qwen3.5-9B/2B + pk_lora_vision` and `Qwen3-VL-8B + ClipProj` |
 | **`OrbitX2VLoRALoader`** / **`OrbitX2VApplySVDQuantLoRA`** | Zero-repack runtime `LoRA / LoCon / LoHa / LoKr / DoRA` loader & ComfyUI hybrid bypass (zero-copy `.t()` + fused `addmm_`) |
 | **`OrbitX2VApplyPiH3Adapter`** | Applies `pi-H3` 2/4-step & `DWD` pixel head with recursive `ComfyUI/models/loras/` auto-discovery (`adapter_name="auto"`/`"none"`), live `comfy_kitchen` backend probing, external CUDA VRAM checkpoints, and full adapter/DWD `keep_gpu_blocks` auto-rebalance |
@@ -103,7 +101,7 @@ pip install git+https://github.com/Disty0/sdnq.git
 | Single-graph `minimini_h3_regen2k_1080p_balanced.json` OOM-killed on `≤32 GB` RAM | Dual-UNET + encoders simultaneously exceed host RAM without swap | Split Stage 1 & Stage 2 into separate runs, enable swap, or use `orbit-x2v dense` |
 | Dragging `example_workflows/api/*.json` into browser fails | API prompts require Dev Mode | Use `example_workflows/ui/` for browser drag-and-drop |
 | Download stalls or `ConnectTimeout` | Cannot reach `huggingface.co` directly | Select `https://hf-mirror.com (China Mirror)` in `hf_mirror` or pass a local path |
-| `Missing 'orbit-x2v>=0.5.4.1'` | Core engine not installed or outdated in ComfyUI's Python | Run `python -m pip install -U orbit-x2v` in the **exact Python environment** running ComfyUI and restart (`0.5.4.1` is the minimum baseline floor; `>=0.5.8` unlocks all current features) |
+| `Missing 'orbit-x2v>=0.5.4.1'` | Core engine not installed or outdated in ComfyUI's Python | Run `python -m pip install -U orbit-x2v` in the **exact Python environment** running ComfyUI and restart (`0.5.4.1` is the minimum baseline floor; `>=0.6.0` unlocks all v0.6.0 features) |
 | Missing `lingbot_video` or `sdnq` | `sdnq` runtime not installed | Run `pip install git+https://github.com/Disty0/sdnq.git` |
 | VRAM error after switching resolution on `32 GB` host | Previous workflow weights stayed resident | Enable `release_after = True` on `OrbitX2VLingBotSampler` or click ComfyUI **Free** |
 

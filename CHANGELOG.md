@@ -6,12 +6,12 @@
   - Wired `ownership_mode` (`"auto"`, `"native"`, `"streamed"`) through loader nodes so models that fit within available VRAM resolve cleanly to native ComfyUI `ModelPatcher` (`residency_owner = "comfy_model_patcher"` or `"comfy_aimdo"`), while tight-VRAM workloads resolve to OrbitX2V 2-slot streaming (`residency_owner = "orbit_streamer"`).
   - Enabled header-first checkpoint inspection before weight materialization, eliminating double disk loads (`load_calls == 1`) across MiniMini-H3 SVDQ, LTX-2.5 22B SVDQ, HunyuanVideo 1.5 FP8, and Wan2.2 Fun-VACE 14B FP8.
   - Upgraded node diagnostics to `schema_version = 3` with honest `estimated_host_peak_mib` (`None` under native offload, rather than conflating streamer staging estimates with native ComfyUI offload) and `orbit_streamer_host_peak_mib`, plus added a 3-tier `_load_orbit_lifecycle_module()` fallback for direct `spec_from_file_location` plugin imports.
-  - Added ComfyUI ownership routing and contract tests (`tests/test_v06_comfy_contracts.py`, `tests/test_v06_ownership_routing.py`) to GitHub Actions CI (`test-unit.yml` and `test-comfyui.yml`). Pair with **`orbit-x2v >= 0.6.0`** for full v0.6.0 ownership routing and schema v3 diagnostics (minimum engine floor remains `>= 0.5.4.1`).
+  - Added ComfyUI ownership routing, direct file-import isolation (`tests/conftest.py` CPU-mode init), and contract tests (`tests/test_v06_comfy_contracts.py`, `tests/test_v06_ownership_routing.py`) to GitHub Actions CI (`test-unit.yml` and `test-comfyui.yml`). Verified across Ubuntu/Windows `py3.11–3.13`, `min-engine-floor` (`orbit-x2v==0.5.4.1`), `ComfyUI v0.49.0` baseline probes, and multi-family physical RTX 5060 Ti 16 GB / RTX 3080 20 GB / CMP 90HX 10 GB runs. Pair with **`orbit-x2v >= 0.6.0`** for full v0.6.0 ownership routing and schema v3 diagnostics (minimum engine floor remains `>= 0.5.4.1`).
 
 - **所有权路由与单次加载旁路（`orbit_lifecycle.py`、`nodes.py`）**：
   - 在加载节点接入 `ownership_mode`（`auto` / `native` / `streamed`）：显存充裕时直接交由 ComfyUI 原生 `ModelPatcher` / `aimdo` 托管，显存受限时自动切换为 OrbitX2V 双槽流式管理。
   - 引入基于文件头的预判旁路，在实例化权重前识别需求，使仅加载一次完整权重即可完成架构识别与所有权决策（`load_calls == 1`），已覆盖 MiniMini-H3 SVDQ、LTX-2.5 22B SVDQ、HunyuanVideo 1.5 FP8 与 Wan2.2 Fun-VACE 14B FP8。
-  - 诊断 JSON 升级至 `schema_version = 3`，区分原生路径与流式路径的 `estimated_host_peak_mib` / `orbit_streamer_host_peak_mib` 上报（原生路径下不再误报流式预估值），并补充 `spec_from_file_location` 直接导入插件时的三层 `orbit_lifecycle` 回退加载与 CI 契约测试。建议搭配 **`orbit-x2v >= 0.6.0`** 获取完整的 v0.6.0 路由与架构特性（最低引擎下限保持 `>= 0.5.4.1`）。
+  - 诊断 JSON 升级至 `schema_version = 3`，区分原生路径与流式路径的 `estimated_host_peak_mib` / `orbit_streamer_host_peak_mib` 上报（原生路径下不再误报流式预估值），补充 `spec_from_file_location` 直接导入插件时的按路径哈希三层 `orbit_lifecycle` 回退加载及异常清理，并通过 Ubuntu/Windows `py3.11–3.13`、`orbit-x2v==0.5.4.1` 最低兼容下限、`ComfyUI v0.49.0` 实测基线以及 RTX 5060 Ti / RTX 3080 / CMP 90HX 多显卡真机矩阵验证。建议搭配 **`orbit-x2v >= 0.6.0`** 获取完整的 v0.6.0 路由与架构特性（最低引擎下限保持 `>= 0.5.4.1`）。
 
 ## v0.5.8 — 2026-12-17
 
