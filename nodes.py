@@ -33,6 +33,7 @@ HF_MIRROR_CHOICES = [
 
 try:
     from .orbit_lifecycle import (
+        ResidencyBusyError,
         in_unload_callback,
         is_valid_cached_patcher_init,
         maybe_create_residency_handle,
@@ -43,6 +44,7 @@ try:
     )
 except ImportError:
     from orbit_lifecycle import (
+        ResidencyBusyError,
         in_unload_callback,
         is_valid_cached_patcher_init,
         maybe_create_residency_handle,
@@ -2806,25 +2808,19 @@ def _attach_h3_block_streamer(
         with unload_reentrancy_guard():
             if state.get("unloading") is mp_ref or (not should_release and orig_fn is orig_unpatch_fn):
                 return _call_unwrapped(orig_fn, is_method, mp_cur, *args, **kwargs)
-            remaining_refs = [r for r in state.get("loaded_owner_refs", ()) if r() is not None and r() is not mp_cur]
             residency = state.get("residency")
             evict_claimed = False
             release_entered = False
-            if remaining_refs and should_release and residency is not None and not residency.request_evict():
-                return None
-            if (
-                not remaining_refs
-                and should_release
-                and residency is not None
-                and (state.get("streamer") is not None or state.get("offload_failed"))
-            ):
+            if should_release and residency is not None:
                 if not residency.begin_evict():
-                    # Active lease holds compute/copy rights: defer eviction without mutating owner/hooks/weights.
-                    return None
+                    # Fail loudly instead of silently returning None so LoadedModel.model_unload()
+                    # never removes an active resident model from ComfyUI's current_loaded_models.
+                    raise ResidencyBusyError("Cannot unload/detach model while residency lease or transition is active")
                 evict_claimed = True
             try:
-                remaining_empty = _release_loaded_owner(mp_cur)
-                if not remaining_empty:
+                remaining_refs = [r for r in state.get("loaded_owner_refs", ()) if r() is not None and r() is not mp_cur]
+                if remaining_refs:
+                    _release_loaded_owner(mp_cur)
                     # detach(False) still delivers Comfy callbacks, without touching
                     # weights that the remaining sibling uses.
                     if not should_release:
@@ -2836,20 +2832,30 @@ def _attach_h3_block_streamer(
                 prev_loaded_mem = getattr(m_cur, "model_loaded_weight_memory", None) if m_cur is not None else None
                 prev_offload_mem = getattr(m_cur, "model_offload_buffer_memory", None) if m_cur is not None else None
                 released_cleanly = True
+                if should_release:
+                    # Unpatch hooks BEFORE releasing owner or meta eviction so hook_backup copy_to_param
+                    # sees full-shape weights and hook errors leave loaded_owner_refs intact.
+                    if state.get("weights_evicted"):
+                        _clear_evicted_owner_hooks(mp_cur)
+                    else:
+                        _unpatch_owner_hooks(mp_cur)
+                _release_loaded_owner(mp_cur)
                 try:
                     if should_release:
-                        # Unpatch hooks BEFORE meta eviction so hook_backup copy_to_param sees full-shape weights.
-                        if state.get("weights_evicted"):
-                            _clear_evicted_owner_hooks(mp_cur)
+                        will_run_release = state.get("streamer") is not None or bool(state.get("offload_failed"))
+                        if will_run_release:
+                            try:
+                                release_entered = True
+                                released_cleanly = _release_streamer_state(state, _evict_already_claimed=evict_claimed)
+                            except Exception:
+                                if mp_cur is not None:
+                                    _register_loaded_owner(mp_cur)
+                                raise
                         else:
-                            _unpatch_owner_hooks(mp_cur)
-                        try:
-                            release_entered = True
-                            released_cleanly = _release_streamer_state(state, _evict_already_claimed=evict_claimed)
-                        except Exception:
-                            if mp_cur is not None:
-                                _register_loaded_owner(mp_cur)
-                            raise
+                            released_cleanly = _release_streamer_state(state, _evict_already_claimed=False)
+                            if evict_claimed and residency is not None:
+                                residency.cancel_evict()
+                                evict_claimed = False
                         had_failed_offload = not released_cleanly
                         state["active_owner_ref"] = None
                         if state.get("weights_evicted"):
@@ -2896,10 +2902,7 @@ def _attach_h3_block_streamer(
                             m_cur.model_offload_buffer_memory = prev_offload_mem
             finally:
                 if evict_claimed and not release_entered and residency is not None:
-                    residency.fail_evict(
-                        vram_bytes=int(state.get("streamed_vram_bytes", 0) or 0),
-                        host_bytes=int(state.get("full_model_size", 0) or 0),
-                    )
+                    residency.cancel_evict()
 
     @locked
     def _streamed_unpatch(*args, **kwargs):

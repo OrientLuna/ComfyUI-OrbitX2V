@@ -11,6 +11,12 @@ from typing import Any, Literal
 OwnershipMode = Literal["auto", "native", "streamed"]
 _VALID_OWNERSHIP_MODES: tuple[str, ...] = ("auto", "native", "streamed")
 
+try:
+    from orbit_x2v.dense.residency import ResidencyBusyError  # type: ignore
+except ImportError:
+    class ResidencyBusyError(RuntimeError):  # type: ignore[no-redef]
+        """Raised when unload/detach is rejected because an active residency lease or transition holds the model."""
+
 _TLS = threading.local()
 
 

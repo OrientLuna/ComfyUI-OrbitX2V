@@ -212,11 +212,57 @@ assert res0 is not None
 prev_active_owner = mp_a1._orbit_streamer_state["active_owner_ref"]()
 assert prev_active_owner is mp_a1_sib
 with res0.lease():
-    mp_a1.detach(unpatch_all=True)
+    try:
+        mp_a1.detach(unpatch_all=True)
+        raise AssertionError("Expected ResidencyBusyError on multi-owner detach(True) under lease")
+    except nodes_mod.ResidencyBusyError:
+        pass
     refs_now = [r() for r in mp_a1._orbit_streamer_state.get("loaded_owner_refs", ()) if r() is not None]
     assert mp_a1 in refs_now and mp_a1_sib in refs_now
     assert mp_a1._orbit_streamer_state["active_owner_ref"]() is prev_active_owner
-mp_a1_sib.detach(unpatch_all=False)
+
+# 1a-barrier. Multi-owner detach(True) holds begin_evict across _release_loaded_owner so concurrent lease() cannot race
+import threading
+entered_evict = threading.Event()
+allow_finish = threading.Event()
+lease_entered = threading.Event()
+orig_begin_evict = res0.begin_evict
+def _barrier_begin_evict():
+    ok = orig_begin_evict()
+    if ok:
+        entered_evict.set()
+        assert allow_finish.wait(timeout=2.0)
+    return ok
+res0.begin_evict = _barrier_begin_evict
+detach_errors = []
+lease_errors = []
+def _run_sib_detach():
+    try:
+        mp_a1_sib.detach(unpatch_all=True)
+    except BaseException as exc:
+        detach_errors.append(exc)
+def _run_concurrent_lease():
+    try:
+        with res0.lease():
+            lease_entered.set()
+    except BaseException as exc:
+        lease_errors.append(exc)
+th_detach = threading.Thread(target=_run_sib_detach, daemon=True)
+th_lease = threading.Thread(target=_run_concurrent_lease, daemon=True)
+th_detach.start()
+assert entered_evict.wait(timeout=1.0)
+th_lease.start()
+assert lease_entered.wait(timeout=0.05) is False
+allow_finish.set()
+th_detach.join(timeout=2.0)
+th_lease.join(timeout=2.0)
+res0.begin_evict = orig_begin_evict
+assert not detach_errors, f"Unexpected detach thread errors: {detach_errors}"
+assert not lease_errors, f"Unexpected lease thread errors: {lease_errors}"
+assert lease_entered.wait(timeout=1.0) is True
+refs_after_sib = [r() for r in mp_a1._orbit_streamer_state.get("loaded_owner_refs", ()) if r() is not None]
+assert mp_a1 in refs_after_sib and mp_a1_sib not in refs_after_sib
+assert res0.phase == "resident_streamed"
 del mp_a1_sib
 mp_a2.load(torch.device("cpu"))
 detach_guard_states = []
@@ -252,17 +298,45 @@ def _tracked_free(*a, **kw):
     return orig_free(*a, **kw)
 mm.free_memory = _tracked_free
 
-# 1b. Active residency.lease() blocks detach/eviction without mutating owner, hook_backup, or weights
+# 1b. Active residency.lease() blocks mm.free_memory()/detach loudly via ResidencyBusyError without desyncing ComfyUI
 with res0.lease():
-    mp_a1.detach(unpatch_all=True)
+    try:
+        mm.free_memory(1 << 40, torch.device("cpu"), keep_loaded=[])
+        raise AssertionError("Expected ResidencyBusyError on mm.free_memory() under lease")
+    except nodes_mod.ResidencyBusyError:
+        pass
+    assert len(mm.current_loaded_models) == 1
+    assert mm.current_loaded_models[0].model is mp_a1
+    assert mm.current_loaded_models[0].real_model() is mp_a1.model
     assert res0.evict_deferred is True
     assert mp_a1._orbit_streamer_state.get("streamer") is not None
     assert "diffusion_model.blocks.0.weight" in mp_a1.hook_backup
     assert any(r() is mp_a1 for r in mp_a1._orbit_streamer_state.get("loaded_owner_refs", ()))
 
+# 1c. Hook unpatch failure rolls back cleanly without stripping loaded_owner_refs or wedging residency
+def _failing_unpatch_hooks(*_a, **_kw):
+    raise RuntimeError("injected hook failure")
+mp_a1.unpatch_hooks = _failing_unpatch_hooks
+try:
+    try:
+        mm.free_memory(1 << 40, torch.device("cpu"), keep_loaded=[])
+        raise AssertionError("Expected injected hook failure")
+    except RuntimeError as exc:
+        assert "injected hook failure" in str(exc)
+    assert len(mm.current_loaded_models) == 1
+    assert any(r() is mp_a1 for r in mp_a1._orbit_streamer_state.get("loaded_owner_refs", ()))
+    assert mp_a1._orbit_streamer_state["active_owner_ref"]() is mp_a1
+    assert mp_a1._orbit_streamer_state.get("streamer") is not None
+    assert res0.phase == "resident_streamed"
+    with res0.lease():
+        pass
+finally:
+    mp_a1.unpatch_hooks = _test_unpatch_hooks
+
 # 2. Force ComfyUI unload of Model A into meta eviction (with active hook_backup unpatched cleanly beforehand)
 unloaded = mm.free_memory(1 << 40, torch.device("cpu"), keep_loaded=[])
 assert len(unloaded) == 1
+assert mm.current_loaded_models == []
 assert free_calls_in_unload == []
 assert not mp_a1.hook_backup
 assert mp_a1._orbit_streamer_state.get("weights_evicted") is True
