@@ -34,11 +34,14 @@ HF_MIRROR_CHOICES = [
 try:
     from .orbit_lifecycle import (
         ResidencyBusyError,
+        decide_comfy_ownership_safe,
+        header_requires_static_patcher_safe,
         in_loaded_model_unload,
         in_unload_callback,
         install_loaded_model_unload_guard,
         is_valid_cached_patcher_init,
         maybe_create_residency_handle,
+        plan_memory_budget_safe,
         rehydrate_from_cached_patcher_init,
         resolve_comfy_ownership_mode,
         streamed_partially_unload,
@@ -47,11 +50,14 @@ try:
 except ImportError:
     from orbit_lifecycle import (
         ResidencyBusyError,
+        decide_comfy_ownership_safe,
+        header_requires_static_patcher_safe,
         in_loaded_model_unload,
         in_unload_callback,
         install_loaded_model_unload_guard,
         is_valid_cached_patcher_init,
         maybe_create_residency_handle,
+        plan_memory_budget_safe,
         rehydrate_from_cached_patcher_init,
         resolve_comfy_ownership_mode,
         streamed_partially_unload,
@@ -3359,6 +3365,7 @@ def _load_dit_model_common(
     keep_gpu_blocks: int = -1,
     sage_fp8_attention: bool = False,
     step_cache_thresh: float = 0.0,
+    ownership_mode: str | None = None,
     *,
     expect_h3: bool = True,
     caller_name: str = "OrbitX2VLoadH3UNET",
@@ -3429,6 +3436,14 @@ def _load_dit_model_common(
     except Exception:
         pass
 
+    effective_ownership_req = resolve_comfy_ownership_mode(ownership_mode)
+    pre_disable_dynamic = header_requires_static_patcher_safe(
+        detected_quant_dict,
+        requested_mode=effective_ownership_req,
+        policy_offload=bool(policy.offload),
+        explicit_keep_or_paradigm=(int(keep_gpu_blocks) >= 0 or runtime_paradigm != "auto"),
+    )
+
     if policy.offload:
         # Always stage offload-policy models on CPU during construction to avoid HIGH_VRAM CUDA OOM before eviction
         model_options["offload_device"] = torch.device("cpu")
@@ -3439,9 +3454,7 @@ def _load_dit_model_common(
         unet_path,
         model_options=model_options,
         parallel_workers=int(parallel_workers),
-        **({"disable_dynamic": True} if policy.offload and (
-            int(keep_gpu_blocks) >= 0 or runtime_paradigm != "auto"
-        ) else {}),
+        **({"disable_dynamic": True} if pre_disable_dynamic else {}),
     )
     if int(mlp_chunk_size) > 0 and policy.paradigm != "uma_resident":
         install_sequence_chunked_mlp(model_patcher, chunk_size=int(mlp_chunk_size))
@@ -3533,21 +3546,40 @@ def _load_dit_model_common(
         is_quantized_dm=is_quantized_dm,
         orbit_streamer_owns_weights=False,
     )
-    defer_aimdo = bool(
-        str(runtime_paradigm).strip().lower() == "auto"
-        and int(keep_gpu_blocks) < 0
-        and policy.offload
-        and _adm_plan.delegate_aimdo
+    mem_plan = plan_memory_budget_safe(
+        fixed_bytes=fixed_bytes,
+        block_bytes=block_bytes,
+        vram_available_bytes=int(max(0.0, float(vram_gb)) * (1024**3)),
+        host_available_bytes=int(max(0.0, host_avail_gib) * (1024**3)),
+        activation_reserve_bytes=int(2.0 * (1024**3)),
+        vram_cap_bytes=(int(float(total_vram_gb) * (1024**3)) if total_vram_gb > 0 else None),
+        is_unified_memory=(policy.paradigm == "uma_resident"),
+        requested_keep_gpu_blocks=(None if req_keep == "auto" else int(req_keep)),
     )
-    will_stream = bool(dm is not None and n_blocks > 0 and policy.offload and resolved_keep < n_blocks and not defer_aimdo)
-    if defer_aimdo:
+    ownership_decision = decide_comfy_ownership_safe(
+        effective_ownership_req,
+        is_quantized=is_quantized_dm,
+        will_stream_by_budget=(resolved_keep < n_blocks),
+        aimdo_active=_detect_comfy_aimdo_active(model_patcher),
+        aimdo_verified=bool(_adm_plan.delegate_aimdo),
+        has_blocks=(dm is not None and n_blocks > 0),
+        policy_offload=bool(policy.offload),
+        is_unified_memory=(policy.paradigm == "uma_resident"),
+    )
+    defer_aimdo = bool(ownership_decision.delegate_aimdo)
+    will_stream = bool(ownership_decision.attach_streamer)
+    exec_opts["ownership_mode"] = ownership_decision.resolved_mode
+    exec_opts["ownership_requested"] = ownership_decision.requested_mode
+    if ownership_decision.reason == "auto_native_aimdo_verified":
         auto_decision_reason = "deferred_to_comfy_aimdo_standard_dense"
-    elif will_stream:
+    elif ownership_decision.reason == "auto_streamed_budget":
         auto_decision_reason = "orbit_x2v_2slot_streamer"
-    elif policy.paradigm == "uma_resident":
+    elif policy.paradigm == "uma_resident" and not will_stream:
         auto_decision_reason = "uma_resident"
-    else:
+    elif ownership_decision.requested_mode == "auto":
         auto_decision_reason = "resident_or_explicit_keep"
+    else:
+        auto_decision_reason = str(ownership_decision.reason)
 
     if will_stream:
         if _is_dynamic_patcher(model_patcher):
@@ -3591,6 +3623,14 @@ def _load_dit_model_common(
         "paradigm": policy.paradigm,
         "offload": bool(policy.offload),
         "keep_gpu_blocks": int(resolved_keep),
+        "ownership_requested": ownership_decision.requested_mode,
+        "ownership_resolved": ownership_decision.resolved_mode,
+        "ownership_reason": ownership_decision.reason,
+        "delegate_aimdo": bool(defer_aimdo),
+        "estimated_vram_peak_mib": round(float(mem_plan.estimated_vram_peak_bytes) / (1024.0**2), 2),
+        "estimated_host_peak_mib": round(float(mem_plan.estimated_host_peak_bytes) / (1024.0**2), 2),
+        "host_tight_evict_on_unload": bool(mem_plan.host_tight_evict_on_unload),
+        "allow_pinned_staging": bool(mem_plan.allow_pinned_staging),
         "exec_opts": dict(exec_opts),
     }
 
@@ -3657,6 +3697,19 @@ def _load_dit_model_common(
         logging.info("%s compatibility hint: %s", caller_name, hint_msg)
 
     diag_mod = _load_diagnostics_module()
+    memory_diag = {
+        "phase": "planned",
+        "keep_gpu_blocks": int(resolved_keep),
+        "will_stream": bool(will_stream),
+        "ownership_requested": ownership_decision.requested_mode,
+        "ownership_resolved": ownership_decision.resolved_mode,
+        "ownership_reason": ownership_decision.reason,
+        "delegate_aimdo": bool(defer_aimdo),
+        "estimated_vram_peak_mib": round(float(mem_plan.estimated_vram_peak_bytes) / (1024.0**2), 2),
+        "estimated_host_peak_mib": round(float(mem_plan.estimated_host_peak_bytes) / (1024.0**2), 2),
+        "host_tight_evict_on_unload": bool(mem_plan.host_tight_evict_on_unload),
+        "allow_pinned_staging": bool(mem_plan.allow_pinned_staging),
+    }
     info = diag_mod.build_model_info_v2(
         unet_name=unet_name,
         weight_dtype=weight_dtype,
@@ -3678,6 +3731,7 @@ def _load_dit_model_common(
         identity=detected_identity_dict,
         structure=detected_structure_dict,
         quantization=detected_quant_dict,
+        memory=memory_diag,
     )
     return model_patcher, info
 
@@ -3763,6 +3817,13 @@ def _dit_loader_input_types(default_example: str) -> dict[str, Any]:
             ),
             "sage_fp8_attention": ("BOOLEAN", {"default": False}),
             "step_cache_thresh": ("FLOAT", {"default": 0.0, "min": 0.0, "max": 0.30, "step": 0.01}),
+            "ownership_mode": (
+                ["auto", "native", "streamed"],
+                {
+                    "default": "auto",
+                    "tooltip": "auto = OrbitX2V decides safely (native aimdo for verified unquantized/FP8, 2-slot streamer for quantized/tight-VRAM); native = delegate residency to ComfyUI ModelPatcher; streamed = force OrbitX2V 2-slot FixedSlotBlockStreamer.",
+                },
+            ),
         },
     }
 
@@ -3789,6 +3850,7 @@ class OrbitX2VLoadH3UNET:
         keep_gpu_blocks: int = -1,
         sage_fp8_attention: bool = False,
         step_cache_thresh: float = 0.0,
+        ownership_mode: str = "auto",
     ):
         model_patcher, _ = _load_dit_model_common(
             unet_name=unet_name,
@@ -3799,6 +3861,7 @@ class OrbitX2VLoadH3UNET:
             keep_gpu_blocks=keep_gpu_blocks,
             sage_fp8_attention=sage_fp8_attention,
             step_cache_thresh=step_cache_thresh,
+            ownership_mode=(None if str(ownership_mode).strip().lower() == "auto" else ownership_mode),
             expect_h3=True,
             caller_name="OrbitX2VLoadH3UNET",
         )
@@ -3827,6 +3890,7 @@ class OrbitX2VLoadDiT:
         keep_gpu_blocks: int = -1,
         sage_fp8_attention: bool = False,
         step_cache_thresh: float = 0.0,
+        ownership_mode: str = "auto",
     ):
         model_patcher, info = _load_dit_model_common(
             unet_name=unet_name,
@@ -3837,6 +3901,7 @@ class OrbitX2VLoadDiT:
             keep_gpu_blocks=keep_gpu_blocks,
             sage_fp8_attention=sage_fp8_attention,
             step_cache_thresh=step_cache_thresh,
+            ownership_mode=(None if str(ownership_mode).strip().lower() == "auto" else ownership_mode),
             expect_h3=False,
             caller_name="OrbitX2VLoadDiT",
         )
