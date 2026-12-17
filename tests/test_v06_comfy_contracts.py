@@ -834,6 +834,109 @@ assert state["offload_failed"] is False
 assert res.phase == "unloaded"
 with res.lease():
     pass
+
+# Scenario C (R8 P1 #1): Repeated detach(True) when release_entered=False fails in _restore_owner_backups
+assert state["streamer"] is None
+mp.backup = {"diffusion_model.blocks.0.weight": types.SimpleNamespace(weight=torch.zeros(4, 4), inplace_update=True)}
+entered_repeat = threading.Event()
+allow_repeat_fail = threading.Event()
+lease_repeat_done = threading.Event()
+repeat_detach_errors = []
+repeat_lease_errors = []
+
+def _fail_repeat_restore():
+    entered_repeat.set()
+    assert allow_repeat_fail.wait(timeout=2.0)
+    raise RuntimeError("repeat detach restore error")
+
+mp.restore_loaded_backups = _fail_repeat_restore
+
+def _run_repeat_detach():
+    try:
+        mp.detach(unpatch_all=True)
+    except BaseException as exc:
+        repeat_detach_errors.append(exc)
+
+def _run_repeat_lease():
+    try:
+        with res.lease():
+            pass
+    except BaseException as exc:
+        repeat_lease_errors.append(exc)
+    finally:
+        lease_repeat_done.set()
+
+th_rep_detach = threading.Thread(target=_run_repeat_detach, daemon=True)
+th_rep_lease = threading.Thread(target=_run_repeat_lease, daemon=True)
+th_rep_detach.start()
+assert entered_repeat.wait(timeout=1.0)
+th_rep_lease.start()
+assert lease_repeat_done.wait(timeout=0.05) is False
+allow_repeat_fail.set()
+th_rep_detach.join(timeout=2.0)
+th_rep_lease.join(timeout=2.0)
+
+assert len(repeat_detach_errors) == 1 and "repeat detach restore error" in str(repeat_detach_errors[0])
+assert lease_repeat_done.is_set()
+assert len(repeat_lease_errors) == 1 and "offload_failed" in str(repeat_lease_errors[0])
+assert state["offload_failed"] is True
+assert res.phase == "offload_failed"
+assert any(r() is mp for r in state.get("loaded_owner_refs", ()))
+
+mp.restore_loaded_backups = _ok_restore_backups
+mp.detach(unpatch_all=True)
+assert state["offload_failed"] is False
+assert res.phase == "unloaded"
+assert [r() for r in state.get("loaded_owner_refs", ()) if r() is not None] == []
+with res.lease():
+    pass
+
+# Scenario D (R8 P1 #2): Exception after streamer=None and before CPU move marks offload_failed=True for retry
+mm.load_models_gpu([mp])
+assert state["streamer"] is not None
+assert res.phase == "resident_streamed"
+
+orig_should_evict = dense_streaming.should_evict_weights_on_unload
+orig_evict_flag = state.get("evict_on_unload")
+def _boom_should_evict(_dm):
+    raise RuntimeError("injected eviction check error")
+dense_streaming.should_evict_weights_on_unload = _boom_should_evict
+mp.cached_patcher_init = (lambda: None, ())
+state["evict_on_unload"] = None
+try:
+    try:
+        mm.free_memory(1 << 40, torch.device("cpu"), keep_loaded=[])
+        raise AssertionError("Expected injected eviction check error")
+    except RuntimeError as exc:
+        assert "injected eviction check error" in str(exc)
+finally:
+    dense_streaming.should_evict_weights_on_unload = orig_should_evict
+    mp.cached_patcher_init = None
+    state["evict_on_unload"] = orig_evict_flag
+
+assert state["streamer"] is None
+assert state["offload_failed"] is True
+assert res.phase == "offload_failed"
+assert len(mm.current_loaded_models) == 1 and mm.current_loaded_models[0].model is mp
+assert any(r() is mp for r in state.get("loaded_owner_refs", ()))
+
+move_calls = [0]
+orig_move_d = dense_streaming._move_module_to_device
+def _counted_move(mod, dev):
+    move_calls[0] += 1
+    return orig_move_d(mod, dev)
+dense_streaming._move_module_to_device = _counted_move
+try:
+    mm.free_memory(1 << 40, torch.device("cpu"), keep_loaded=[])
+finally:
+    dense_streaming._move_module_to_device = orig_move_d
+
+assert move_calls == [1], f"Expected retry to run CPU move once, got {move_calls}"
+assert mm.current_loaded_models == []
+assert state["offload_failed"] is False
+assert res.phase == "unloaded"
+with res.lease():
+    pass
 print("FAILED_OFFLOAD_AND_RESTORE_RETRY_PASS")
 """
     proc = subprocess.run(

@@ -864,6 +864,7 @@ def _release_streamer_state(
     if streamer is not None or state.get("offload_failed"):
         evict_claimed = bool(_evict_already_claimed and residency is not None)
         evict_finalized = False
+        release_completed = False
         if not evict_claimed and residency is not None:
             if not residency.begin_evict():
                 return False
@@ -966,6 +967,7 @@ def _release_streamer_state(
                         residual_vram_bytes = int(state.get("streamed_vram_bytes", 0) or 0)
                         residual_host_bytes = int(state.get("full_model_size", 0) or 0)
             state["offload_failed"] = not dm_moved
+            release_completed = True
             if evict_claimed and residency is not None:
                 if not dm_moved and not evicted_to_meta:
                     method_name = "fail_evict"
@@ -999,6 +1001,8 @@ def _release_streamer_state(
                 model_obj.model_loaded_weight_memory = 0
                 model_obj.model_offload_buffer_memory = 0
         finally:
+            if not release_completed and not state.get("weights_evicted"):
+                state["offload_failed"] = True
             if evict_claimed and not evict_finalized and residency is not None:
                 residency.fail_evict(
                     vram_bytes=int(state.get("streamed_vram_bytes", 0) or 0),
@@ -2855,6 +2859,7 @@ def _attach_h3_block_streamer(
             residency = state.get("residency")
             evict_claimed = False
             release_entered = False
+            post_release_entered = False
             post_release_ok = False
             deferred_residency: dict[str, Any] = {}
             if should_release and residency is not None:
@@ -2898,6 +2903,7 @@ def _attach_h3_block_streamer(
                                     _deferred_residency=deferred_residency,
                                 )
                             except Exception:
+                                had_failed_offload = True
                                 if mp_cur is not None:
                                     _register_loaded_owner(mp_cur)
                                 raise
@@ -2915,6 +2921,7 @@ def _attach_h3_block_streamer(
                             state["active_owner_ref"] = None
                         if state.get("weights_evicted"):
                             _clear_evicted_owner_hooks(mp_cur)
+                    post_release_entered = bool(should_release)
                     try:
                         with _suppress_owner_unpatch_hooks(mp_cur) if should_release else nullcontext():
                             if should_release:
@@ -2971,7 +2978,13 @@ def _attach_h3_block_streamer(
             finally:
                 if evict_claimed and residency is not None:
                     if not release_entered:
-                        residency.cancel_evict()
+                        if post_release_entered and not post_release_ok and not state.get("weights_evicted"):
+                            residency.fail_evict(
+                                vram_bytes=int(state.get("streamed_vram_bytes", 0) or 0),
+                                host_bytes=int(state.get("full_model_size", 0) or 0),
+                            )
+                        else:
+                            residency.cancel_evict()
                     elif not deferred_residency.get("finalized"):
                         action = deferred_residency.get("action")
                         if (post_release_ok or state.get("weights_evicted")) and action is not None:
