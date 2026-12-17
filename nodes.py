@@ -2426,6 +2426,7 @@ def _attach_h3_block_streamer(
             raise RuntimeError("Evicted model cannot be re-hydrated because cached_patcher_init is missing")
         residency = state.get("residency")
         rehydrate_token: int | None = None
+        rehydrate_token_box: list[int] = []
         prev_dm_ref = dm_ref
         prev_model_ref = model_ref
         prev_state_snapshot = {
@@ -2441,7 +2442,10 @@ def _attach_h3_block_streamer(
         rehydrate_committed = False
         try:
             if residency is not None:
-                rehydrate_token = residency.begin_rehydrate()
+                try:
+                    rehydrate_token = residency.begin_rehydrate(_token_box=rehydrate_token_box)
+                except TypeError:
+                    rehydrate_token = residency.begin_rehydrate()
                 if rehydrate_token is None:
                     raise RuntimeError("Evicted model re-hydration rejected: active lease or concurrent transition")
             reloaded_mp = rehydrate_from_cached_patcher_init(init_info)
@@ -2503,8 +2507,13 @@ def _attach_h3_block_streamer(
                 )
             rehydrate_committed = True
         finally:
+            active_token = (
+                rehydrate_token
+                if rehydrate_token is not None
+                else (rehydrate_token_box[0] if rehydrate_token_box else None)
+            )
             needs_rollback = (not rehydrate_committed) and (
-                residency is None or (rehydrate_token is not None and residency.needs_rehydrate())
+                residency is None or (active_token is not None and residency.needs_rehydrate())
             )
             if needs_rollback:
                 try:
@@ -2524,8 +2533,8 @@ def _attach_h3_block_streamer(
                         except Exception:
                             pass
                 finally:
-                    if residency is not None:
-                        residency.fail_rehydrate(token=rehydrate_token)
+                    if residency is not None and active_token is not None:
+                        residency.fail_rehydrate(token=active_token)
         logging.info(
             "OrbitX2V re-hydrated evicted model from disk (previous eviction=%.2f GiB)",
             float(state.get("last_evicted_bytes", 0)) / (1024.0**3),

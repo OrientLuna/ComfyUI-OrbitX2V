@@ -494,6 +494,27 @@ finally:
     mp_a2._orbit_streamer_state["owner_refs"] = orig_owner_refs
     del bad_setter_owner
 
+# KeyboardInterrupt on begin_rehydrate return event (before caller assigns rehydrate_token) must still roll back.
+fired_begin_ret = [False]
+def _trace_comfy_begin_ret(frame, event, arg):
+    if frame.f_code.co_name == "begin_rehydrate" and event == "return" and not fired_begin_ret[0]:
+        fired_begin_ret[0] = True
+        raise KeyboardInterrupt("trace return event after begin_rehydrate")
+    return _trace_comfy_begin_ret
+sys.settrace(_trace_comfy_begin_ret)
+try:
+    try:
+        mm.load_models_gpu([mp_a2])
+        raise AssertionError("Expected KeyboardInterrupt on begin_rehydrate return event")
+    except KeyboardInterrupt as exc:
+        assert "trace return event after begin_rehydrate" in str(exc)
+finally:
+    sys.settrace(None)
+assert fired_begin_ret == [True]
+assert res0._rehydrating is False
+assert res0.phase == "evicted_meta"
+assert mp_a2._orbit_streamer_state.get("weights_evicted") is True
+
 orig_commit_rehydrate = res0.commit_rehydrate
 def _commit_then_interrupt(*a, **kw):
     orig_commit_rehydrate(*a, **kw)
