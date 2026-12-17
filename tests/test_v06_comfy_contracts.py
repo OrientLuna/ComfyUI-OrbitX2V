@@ -465,6 +465,35 @@ try:
 finally:
     mp_a2.cached_patcher_init = orig_a2_init
 
+# Failing owner.model setter during rollback must still restore siblings and release rehydrate token.
+class _BadSetterOwner:
+    def __init__(self, cur_model):
+        self._cur_model = cur_model
+    @property
+    def model(self):
+        return self._cur_model
+    @model.setter
+    def model(self, _val):
+        raise RuntimeError("model setter broken")
+
+pre_bad_dm = mp_a1.model.diffusion_model
+bad_setter_owner = _BadSetterOwner(mp_a1.model)
+orig_owner_refs = list(mp_a2._orbit_streamer_state["owner_refs"])
+mp_a2._orbit_streamer_state["owner_refs"].append(weakref.ref(bad_setter_owner))
+try:
+    try:
+        mm.load_models_gpu([mp_a2])
+        raise AssertionError("Expected RuntimeError from _BadSetterOwner.model setter")
+    except RuntimeError as exc:
+        assert "model setter broken" in str(exc)
+    assert res0._rehydrating is False
+    assert res0.phase == "evicted_meta"
+    assert mp_a1.model.diffusion_model is pre_bad_dm
+    assert mp_a2._orbit_streamer_state.get("weights_evicted") is True
+finally:
+    mp_a2._orbit_streamer_state["owner_refs"] = orig_owner_refs
+    del bad_setter_owner
+
 orig_commit_rehydrate = res0.commit_rehydrate
 def _commit_then_interrupt(*a, **kw):
     orig_commit_rehydrate(*a, **kw)

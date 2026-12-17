@@ -2505,17 +2505,25 @@ def _attach_h3_block_streamer(
         finally:
             needs_rollback = (not rehydrate_committed) and (residency is None or residency.needs_rehydrate())
             if needs_rollback:
-                dm_ref = prev_dm_ref
-                model_ref = prev_model_ref
-                state.update(prev_state_snapshot)
-                for owner_obj, prev_owner_model, had_audit, prev_audit in touched_owners:
-                    owner_obj.model = prev_owner_model
-                    if had_audit:
-                        owner_obj._orbit_load_audit = prev_audit
-                    elif hasattr(owner_obj, "_orbit_load_audit"):
-                        delattr(owner_obj, "_orbit_load_audit")
-                if residency is not None:
-                    residency.fail_rehydrate(token=rehydrate_token)
+                try:
+                    dm_ref = prev_dm_ref
+                    model_ref = prev_model_ref
+                    state.update(prev_state_snapshot)
+                    for owner_obj, prev_owner_model, had_audit, prev_audit in touched_owners:
+                        try:
+                            owner_obj.model = prev_owner_model
+                        except Exception:
+                            pass
+                        try:
+                            if had_audit:
+                                owner_obj._orbit_load_audit = prev_audit
+                            elif hasattr(owner_obj, "_orbit_load_audit"):
+                                delattr(owner_obj, "_orbit_load_audit")
+                        except Exception:
+                            pass
+                finally:
+                    if residency is not None:
+                        residency.fail_rehydrate(token=rehydrate_token)
         logging.info(
             "OrbitX2V re-hydrated evicted model from disk (previous eviction=%.2f GiB)",
             float(state.get("last_evicted_bytes", 0)) / (1024.0**3),
