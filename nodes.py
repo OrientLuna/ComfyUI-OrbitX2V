@@ -1009,7 +1009,7 @@ def _release_streamer_state(
                 model_obj.model_loaded_weight_memory = 0
                 model_obj.model_offload_buffer_memory = 0
         finally:
-            if not release_completed and not state.get("weights_evicted"):
+            if not release_completed:
                 state["offload_failed"] = True
             if evict_claimed and not evict_finalized and residency is not None:
                 if state.get("weights_evicted"):

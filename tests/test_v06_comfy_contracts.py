@@ -377,32 +377,6 @@ mm.free_memory(
 assert len(mm.current_loaded_models) == 1 and mm.current_loaded_models[0].model is mp_a1
 del mp_idle_err_1, mp_idle_err_2
 
-# Also verify BaseException (KeyboardInterrupt) inside partial hook unpatching sets offload_failed and rejects leases.
-mp_a1.hook_backup["diffusion_model.blocks.1.weight"] = (
-    torch.full((4, 4), 1.0, dtype=torch.float32),
-    torch.device("cpu"),
-)
-def _kb_unpatch_hooks(*_a, **_kw):
-    mp_a1.hook_backup.pop("diffusion_model.blocks.1.weight", None)
-    raise KeyboardInterrupt("injected hook interrupt")
-mp_a1.unpatch_hooks = _kb_unpatch_hooks
-try:
-    try:
-        mm.free_memory(1 << 40, torch.device("cpu"), keep_loaded=[])
-        raise AssertionError("Expected KeyboardInterrupt during hook unpatching")
-    except KeyboardInterrupt as exc:
-        assert "injected hook interrupt" in str(exc)
-    assert len(mm.current_loaded_models) == 1 and mm.current_loaded_models[0].model is mp_a1
-    assert mp_a1._orbit_streamer_state.get("offload_failed") is True
-    assert res0.phase == "offload_failed"
-    try:
-        with res0.lease():
-            raise AssertionError("Expected offload_failed lease rejection after KeyboardInterrupt in hook")
-    except RuntimeError as exc:
-        assert "offload_failed" in str(exc)
-finally:
-    mp_a1.unpatch_hooks = _test_unpatch_hooks
-
 # 2. Force ComfyUI unload of Model A into meta eviction (with expired patched_owner_ref fallback, hook called once)
 import gc
 import weakref
@@ -528,6 +502,45 @@ out_a1_post = mp_a1.model.diffusion_model(x)
 assert torch.allclose(out_a1_post, torch.full((1, 4), 24.0)), f"Expected 24.0 after switching back to A1, got {out_a1_post}"
 
 mm.free_memory(1 << 40, torch.device("cpu"), keep_loaded=[])
+assert mm.current_loaded_models == []
+
+# 5. Isolated healthy model + idle candidate under KeyboardInterrupt inside partial hook unpatching
+_, mp_kb = _build_mp_a(10)
+mp_idle_kb = ModelPatcher(_WrapperModel(1.0), load_device=torch.device("cpu"), offload_device=torch.device("cpu"))
+mm.load_models_gpu([mp_idle_kb, mp_kb])
+assert len(mm.current_loaded_models) == 2
+res_kb = mp_kb._orbit_streamer_state["residency"]
+assert res_kb.phase == "resident_streamed"
+assert mp_kb._orbit_streamer_state.get("offload_failed") is False
+mp_kb.hook_backup["diffusion_model.blocks.0.weight"] = (torch.full((4, 4), 1.0, dtype=torch.float32), torch.device("cpu"))
+mp_kb.hook_backup["diffusion_model.blocks.1.weight"] = (torch.full((4, 4), 1.0, dtype=torch.float32), torch.device("cpu"))
+def _healthy_kb_hook(*_a, **_kw):
+    mp_kb.hook_backup.pop("diffusion_model.blocks.1.weight", None)
+    raise KeyboardInterrupt("healthy hook kb interrupt")
+orig_kb_unpatch = mp_kb.unpatch_hooks
+mp_kb.unpatch_hooks = _healthy_kb_hook
+try:
+    try:
+        mm.free_memory(1 << 40, torch.device("cpu"), keep_loaded=[])
+        raise AssertionError("Expected KeyboardInterrupt during healthy hook unpatching")
+    except KeyboardInterrupt as exc:
+        assert "healthy hook kb interrupt" in str(exc)
+    assert all(lm.real_model is not None for lm in mm.current_loaded_models)
+    mm.cleanup_models_gc()
+    mm.cleanup_models()
+    assert any(lm.model is mp_kb for lm in mm.current_loaded_models)
+    assert mp_kb._orbit_streamer_state.get("offload_failed") is True
+    assert res_kb.phase == "offload_failed"
+    assert any(r() is mp_kb for r in mp_kb._orbit_streamer_state.get("loaded_owner_refs", ()))
+    try:
+        with res_kb.lease():
+            raise AssertionError("Expected offload_failed lease rejection on interrupted healthy model")
+    except RuntimeError as exc:
+        assert "offload_failed" in str(exc)
+finally:
+    mp_kb.unpatch_hooks = orig_kb_unpatch
+mm.free_memory(1 << 40, torch.device("cpu"), keep_loaded=[])
+assert mm.current_loaded_models == []
 print("REAL_COMFYUI_DUAL_CLONE_CONTRACT_PASS")
 """
     proc = subprocess.run(
@@ -662,6 +675,53 @@ def test_partial_meta_eviction_reports_residual_base_bytes() -> None:
     tok_p3 = residency3.begin_rehydrate()
     assert tok_p3 is not None
     residency3.fail_rehydrate(token=tok_p3)
+
+    # KeyboardInterrupt inside evict_module_weights_to_meta sets offload_failed=True so retry finishes clearing CUDA weights.
+    dm4 = torch.nn.Module()
+    dm4.blocks = torch.nn.ModuleList([torch.nn.Linear(4, 4, bias=False)])
+    residency4 = ModelResidencyHandle(dm4, ownership_mode="streamed")
+    residency4.commit_load("resident_streamed", vram_bytes=1024, host_bytes=1024)
+    state4 = {
+        "streamer": _DummyStreamer(),
+        "dm_ref": weakref.ref(dm4),
+        "model_ref": None,
+        "residency": residency4,
+        "owner_refs": [lambda: types.SimpleNamespace(cached_patcher_init=(lambda: None, ()))],
+        "evict_on_unload": True,
+        "streamed_vram_bytes": 1024,
+        "full_model_size": 1024,
+    }
+    orig_evict = dense_streaming.evict_module_weights_to_meta
+    def _kb_evict(_mod):
+        raise KeyboardInterrupt("evict interrupted")
+    dense_streaming.evict_module_weights_to_meta = _kb_evict  # type: ignore[assignment]
+    try:
+        try:
+            nodes_mod._release_streamer_state(state4)
+            raise AssertionError("Expected KeyboardInterrupt during meta eviction")
+        except KeyboardInterrupt as exc:
+            assert "evict interrupted" in str(exc)
+    finally:
+        dense_streaming.evict_module_weights_to_meta = orig_evict  # type: ignore[assignment]
+    assert state4["streamer"] is None
+    assert state4["weights_evicted"] is True
+    assert state4["offload_failed"] is True
+    assert residency4.phase == "evicted_meta"
+
+    evict_calls = [0]
+    def _counted_evict(mod):
+        evict_calls[0] += 1
+        return orig_evict(mod)
+    dense_streaming.evict_module_weights_to_meta = _counted_evict  # type: ignore[assignment]
+    try:
+        moved4_retry = nodes_mod._release_streamer_state(state4)
+    finally:
+        dense_streaming.evict_module_weights_to_meta = orig_evict  # type: ignore[assignment]
+    assert moved4_retry is True
+    assert evict_calls == [1], f"Expected retry to run evict_module_weights_to_meta once, got {evict_calls}"
+    assert state4["offload_failed"] is False
+    assert residency4.phase == "evicted_meta"
+    assert dm4.blocks[0].weight.device.type == "meta"
 
 
 @pytest.mark.requires_orbit_v057
