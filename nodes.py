@@ -35,6 +35,7 @@ try:
     from .orbit_lifecycle import (
         ResidencyBusyError,
         in_unload_callback,
+        install_loaded_model_unload_guard,
         is_valid_cached_patcher_init,
         maybe_create_residency_handle,
         rehydrate_from_cached_patcher_init,
@@ -46,6 +47,7 @@ except ImportError:
     from orbit_lifecycle import (
         ResidencyBusyError,
         in_unload_callback,
+        install_loaded_model_unload_guard,
         is_valid_cached_patcher_init,
         maybe_create_residency_handle,
         rehydrate_from_cached_patcher_init,
@@ -2331,6 +2333,7 @@ def _attach_h3_block_streamer(
             _exec_opts.get("ownership_mode") if isinstance(_exec_opts, dict) else None
         )
         residency_handle = maybe_create_residency_handle(dm, ownership_mode=ownership_mode)
+        install_loaded_model_unload_guard()
         lifecycle_gate = _canonical_model_gate(dm)
         state = {
             "streamer": None,
@@ -2459,7 +2462,7 @@ def _attach_h3_block_streamer(
             if sib is not None and sib is not exclude_mp and hasattr(sib, "current_hooks"):
                 sib.current_hooks = None
 
-    def _unpatch_owner_hooks(owner: Any = None) -> None:
+    def _unpatch_owner_hooks(owner: Any = None, *, always_call_owner: bool = False) -> None:
         target = owner
         if target is None or not getattr(target, "hook_backup", None):
             for r in state.get("owner_refs", ()):
@@ -2467,11 +2470,19 @@ def _attach_h3_block_streamer(
                 if cand is not None and getattr(cand, "hook_backup", None):
                     target = cand
                     break
+        called_owner = False
         if target is not None and getattr(target, "hook_backup", None):
             unpatch_hooks_fn = getattr(target, "unpatch_hooks", None)
             if callable(unpatch_hooks_fn):
                 unpatch_hooks_fn()
+                if target is owner:
+                    called_owner = True
             _clear_sibling_current_hooks(target)
+        if always_call_owner and owner is not None and not called_owner:
+            owner_unpatch_hooks = getattr(owner, "unpatch_hooks", None)
+            if callable(owner_unpatch_hooks):
+                owner_unpatch_hooks()
+            _clear_sibling_current_hooks(owner)
 
     def _restore_owner_backups(owner: Any) -> None:
         if owner is None:
@@ -2838,7 +2849,7 @@ def _attach_h3_block_streamer(
                     if state.get("weights_evicted"):
                         _clear_evicted_owner_hooks(mp_cur)
                     else:
-                        _unpatch_owner_hooks(mp_cur)
+                        _unpatch_owner_hooks(mp_cur, always_call_owner=True)
                 _release_loaded_owner(mp_cur)
                 try:
                     if should_release:
@@ -2888,9 +2899,23 @@ def _attach_h3_block_streamer(
                         if m_cur is not None and not had_failed_offload:
                             m_cur.current_weight_patches_uuid = None
                     state["unloading"] = mp_ref
+                    had_custom_unpatch_hooks = False
+                    prev_unpatch_hooks = None
+                    if should_release and mp_cur is not None and hasattr(mp_cur, "__dict__"):
+                        had_custom_unpatch_hooks = "unpatch_hooks" in mp_cur.__dict__
+                        if had_custom_unpatch_hooks:
+                            prev_unpatch_hooks = mp_cur.__dict__["unpatch_hooks"]
+                        # Hooks were already unpatched before owner/streamer teardown; suppress
+                        # the redundant second unpatch_hooks() call inside ComfyUI detach/unpatch_model.
+                        mp_cur.unpatch_hooks = lambda *_a, **_kw: None
                     try:
                         return _call_unwrapped(orig_fn, is_method, mp_cur, *args, **kwargs)
                     finally:
+                        if should_release and mp_cur is not None and hasattr(mp_cur, "__dict__"):
+                            if had_custom_unpatch_hooks:
+                                mp_cur.__dict__["unpatch_hooks"] = prev_unpatch_hooks
+                            else:
+                                mp_cur.__dict__.pop("unpatch_hooks", None)
                         state["unloading"] = None
                 finally:
                     if had_failed_offload and m_cur is not None:

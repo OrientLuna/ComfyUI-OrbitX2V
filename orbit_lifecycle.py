@@ -17,6 +17,8 @@ except ImportError:
     class ResidencyBusyError(RuntimeError):  # type: ignore[no-redef]
         """Raised when unload/detach is rejected because an active residency lease or transition holds the model."""
 
+        _orbit_residency_busy = True
+
 _TLS = threading.local()
 
 
@@ -125,3 +127,39 @@ def streamed_partially_unload(
     """
     _ = mp_cur, state, device_to, memory_to_free, force_patch_weights
     return 0
+
+
+def install_loaded_model_unload_guard() -> bool:
+    """Wrap ComfyUI LoadedModel.model_unload so ResidencyBusyError cleanly aborts single-model unload.
+
+    ComfyUI free_memory() pops unloaded models only after finishing its candidate loop; letting an
+    exception escape mid-loop strands earlier unloaded models inside current_loaded_models with
+    real_model=None. Returning False when ResidencyBusyError occurs keeps the busy model active
+    and allows free_memory() to continue cleanly.
+    """
+    try:
+        import comfy.model_management as mm  # type: ignore
+    except ImportError:
+        return False
+
+    loaded_cls = getattr(mm, "LoadedModel", None)
+    if loaded_cls is None:
+        return False
+    orig = getattr(loaded_cls, "model_unload", None)
+    if orig is None:
+        return False
+    if getattr(orig, "_orbit_residency_busy_guarded", False):
+        return True
+
+    def _orbit_guarded_model_unload(self: Any, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return orig(self, *args, **kwargs)
+        except RuntimeError as exc:
+            if isinstance(exc, ResidencyBusyError) or getattr(exc, "_orbit_residency_busy", False):
+                return False
+            raise
+
+    _orbit_guarded_model_unload._orbit_residency_busy_guarded = True  # type: ignore[attr-defined]
+    _orbit_guarded_model_unload._orbit_wrapped_orig = orig  # type: ignore[attr-defined]
+    loaded_cls.model_unload = _orbit_guarded_model_unload  # type: ignore[method-assign]
+    return True

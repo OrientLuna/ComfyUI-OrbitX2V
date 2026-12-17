@@ -298,20 +298,37 @@ def _tracked_free(*a, **kw):
     return orig_free(*a, **kw)
 mm.free_memory = _tracked_free
 
-# 1b. Active residency.lease() blocks mm.free_memory()/detach loudly via ResidencyBusyError without desyncing ComfyUI
+# 1b. Active residency.lease() blocks detach loudly and LoadedModel guard prevents free_memory zombie entries
+mp_idle_before = ModelPatcher(_WrapperModel(1.0), load_device=torch.device("cpu"), offload_device=torch.device("cpu"))
+mp_idle_after = ModelPatcher(_WrapperModel(1.0), load_device=torch.device("cpu"), offload_device=torch.device("cpu"))
+mm.load_models_gpu([mp_idle_before, mp_a1, mp_idle_after])
+assert len(mm.current_loaded_models) == 3
+mp_a1.hook_backup["diffusion_model.blocks.0.weight"] = (
+    torch.full((4, 4), 1.0, dtype=torch.float32),
+    torch.device("cpu"),
+)
+mp_a1.unpatch_hooks = _test_unpatch_hooks
+
 with res0.lease():
     try:
-        mm.free_memory(1 << 40, torch.device("cpu"), keep_loaded=[])
-        raise AssertionError("Expected ResidencyBusyError on mm.free_memory() under lease")
+        mp_a1.detach(unpatch_all=True)
+        raise AssertionError("Expected ResidencyBusyError on direct detach(True) under lease")
     except nodes_mod.ResidencyBusyError:
         pass
+    unloaded_busy = mm.free_memory(1 << 40, torch.device("cpu"), keep_loaded=[])
+    assert len(unloaded_busy) == 2
     assert len(mm.current_loaded_models) == 1
     assert mm.current_loaded_models[0].model is mp_a1
     assert mm.current_loaded_models[0].real_model() is mp_a1.model
+    mm.cleanup_models_gc()
+    mm.cleanup_models()
+    assert len(mm.current_loaded_models) == 1
     assert res0.evict_deferred is True
     assert mp_a1._orbit_streamer_state.get("streamer") is not None
     assert "diffusion_model.blocks.0.weight" in mp_a1.hook_backup
     assert any(r() is mp_a1 for r in mp_a1._orbit_streamer_state.get("loaded_owner_refs", ()))
+
+del mp_idle_before, mp_idle_after
 
 # 1c. Hook unpatch failure rolls back cleanly without stripping loaded_owner_refs or wedging residency
 def _failing_unpatch_hooks(*_a, **_kw):
@@ -333,10 +350,22 @@ try:
 finally:
     mp_a1.unpatch_hooks = _test_unpatch_hooks
 
-# 2. Force ComfyUI unload of Model A into meta eviction (with active hook_backup unpatched cleanly beforehand)
-unloaded = mm.free_memory(1 << 40, torch.device("cpu"), keep_loaded=[])
-assert len(unloaded) == 1
-assert mm.current_loaded_models == []
+# 2. Force ComfyUI unload of Model A into meta eviction (verifying unpatch_hooks is invoked exactly once)
+hook_calls = [0]
+def _once_unpatch_hooks(*a, **kw):
+    hook_calls[0] += 1
+    if hook_calls[0] > 1:
+        raise RuntimeError("duplicate unpatch_hooks call")
+    return _test_unpatch_hooks(*a, **kw)
+mp_a1.unpatch_hooks = _once_unpatch_hooks
+try:
+    unloaded = mm.free_memory(1 << 40, torch.device("cpu"), keep_loaded=[])
+    assert hook_calls == [1], f"Expected single unpatch_hooks call, got {hook_calls}"
+    assert len(unloaded) == 1
+    assert mm.current_loaded_models == []
+    assert mp_a1.unpatch_hooks is _once_unpatch_hooks
+finally:
+    mp_a1.unpatch_hooks = _test_unpatch_hooks
 assert free_calls_in_unload == []
 assert not mp_a1.hook_backup
 assert mp_a1._orbit_streamer_state.get("weights_evicted") is True
