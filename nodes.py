@@ -2426,10 +2426,6 @@ def _attach_h3_block_streamer(
             raise RuntimeError("Evicted model cannot be re-hydrated because cached_patcher_init is missing")
         residency = state.get("residency")
         rehydrate_token: int | None = None
-        if residency is not None:
-            rehydrate_token = residency.begin_rehydrate()
-            if rehydrate_token is None:
-                raise RuntimeError("Evicted model re-hydration rejected: active lease or concurrent transition")
         prev_dm_ref = dm_ref
         prev_model_ref = model_ref
         prev_state_snapshot = {
@@ -2444,6 +2440,10 @@ def _attach_h3_block_streamer(
         touched_owners: list[tuple[Any, Any, bool, Any]] = []
         rehydrate_committed = False
         try:
+            if residency is not None:
+                rehydrate_token = residency.begin_rehydrate()
+                if rehydrate_token is None:
+                    raise RuntimeError("Evicted model re-hydration rejected: active lease or concurrent transition")
             reloaded_mp = rehydrate_from_cached_patcher_init(init_info)
             new_model = getattr(reloaded_mp, "model", None)
             new_dm = getattr(new_model, "diffusion_model", None)
@@ -2503,7 +2503,9 @@ def _attach_h3_block_streamer(
                 )
             rehydrate_committed = True
         finally:
-            needs_rollback = (not rehydrate_committed) and (residency is None or residency.needs_rehydrate())
+            needs_rollback = (not rehydrate_committed) and (
+                residency is None or (rehydrate_token is not None and residency.needs_rehydrate())
+            )
             if needs_rollback:
                 try:
                     dm_ref = prev_dm_ref
