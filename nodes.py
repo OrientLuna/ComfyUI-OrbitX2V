@@ -31,38 +31,46 @@ HF_MIRROR_CHOICES = [
 ]
 
 
-try:
-    from .orbit_lifecycle import (
-        ResidencyBusyError,
-        decide_comfy_ownership_safe,
-        header_requires_static_patcher_safe,
-        in_loaded_model_unload,
-        in_unload_callback,
-        install_loaded_model_unload_guard,
-        is_valid_cached_patcher_init,
-        maybe_create_residency_handle,
-        plan_memory_budget_safe,
-        rehydrate_from_cached_patcher_init,
-        resolve_comfy_ownership_mode,
-        streamed_partially_unload,
-        unload_reentrancy_guard,
-    )
-except ImportError:
-    from orbit_lifecycle import (
-        ResidencyBusyError,
-        decide_comfy_ownership_safe,
-        header_requires_static_patcher_safe,
-        in_loaded_model_unload,
-        in_unload_callback,
-        install_loaded_model_unload_guard,
-        is_valid_cached_patcher_init,
-        maybe_create_residency_handle,
-        plan_memory_budget_safe,
-        rehydrate_from_cached_patcher_init,
-        resolve_comfy_ownership_mode,
-        streamed_partially_unload,
-        unload_reentrancy_guard,
-    )
+def _load_orbit_lifecycle_module() -> Any:
+    try:
+        from . import orbit_lifecycle as ol_mod  # type: ignore
+
+        return ol_mod
+    except ImportError:
+        try:
+            import orbit_lifecycle as ol_mod  # type: ignore
+
+            return ol_mod
+        except ImportError:
+            import importlib.util
+
+            mod_name = "_orbitx2v_lifecycle_local"
+            if mod_name in sys.modules:
+                return sys.modules[mod_name]
+            ol_path = Path(__file__).resolve().parent / "orbit_lifecycle.py"
+            spec = importlib.util.spec_from_file_location(mod_name, str(ol_path))
+            if spec is None or spec.loader is None:
+                raise ImportError(f"Cannot load orbit_lifecycle module from {ol_path}")
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[mod_name] = mod
+            spec.loader.exec_module(mod)
+            return mod
+
+
+_ol_mod = _load_orbit_lifecycle_module()
+ResidencyBusyError = _ol_mod.ResidencyBusyError
+decide_comfy_ownership_safe = _ol_mod.decide_comfy_ownership_safe
+header_requires_static_patcher_safe = _ol_mod.header_requires_static_patcher_safe
+in_loaded_model_unload = _ol_mod.in_loaded_model_unload
+in_unload_callback = _ol_mod.in_unload_callback
+install_loaded_model_unload_guard = _ol_mod.install_loaded_model_unload_guard
+is_valid_cached_patcher_init = _ol_mod.is_valid_cached_patcher_init
+maybe_create_residency_handle = _ol_mod.maybe_create_residency_handle
+plan_memory_budget_safe = _ol_mod.plan_memory_budget_safe
+rehydrate_from_cached_patcher_init = _ol_mod.rehydrate_from_cached_patcher_init
+resolve_comfy_ownership_mode = _ol_mod.resolve_comfy_ownership_mode
+streamed_partially_unload = _ol_mod.streamed_partially_unload
+unload_reentrancy_guard = _ol_mod.unload_reentrancy_guard
 
 
 def _apply_hf_mirror(hf_mirror: str) -> str | None:

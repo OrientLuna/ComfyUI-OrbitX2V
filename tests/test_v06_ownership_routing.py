@@ -38,6 +38,25 @@ def test_dit_loader_input_types_expose_ownership_mode() -> None:
         assert meta["default"] == "auto"
 
 
+def test_direct_nodes_file_import_without_plugin_root_on_syspath() -> None:
+    """Verify loading nodes.py via spec_from_file_location succeeds even without PLUGIN_ROOT on sys.path."""
+    probe = f"""
+import importlib.util
+import sys
+from pathlib import Path
+
+plugin_str = {str(PLUGIN_ROOT)!r}
+sys.path[:] = [p for p in sys.path if p != plugin_str]
+spec = importlib.util.spec_from_file_location("isolated_orbit_nodes", str(Path(plugin_str) / "nodes.py"))
+mod = importlib.util.module_from_spec(spec)
+sys.modules["isolated_orbit_nodes"] = mod
+spec.loader.exec_module(mod)
+assert hasattr(mod, "OrbitX2VLoadDiT")
+"""
+    proc = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"STDERR:\n{proc.stderr}"
+
+
 def test_min_engine_floor_fallbacks_when_phase2_symbols_absent(monkeypatch) -> None:
     """Verify orbit_lifecycle Phase 2 helpers degrade gracefully when orbit-x2v lacks new symbols (0.5.4.1 floor)."""
     import orbit_lifecycle as ol
