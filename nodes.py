@@ -943,14 +943,21 @@ def _release_streamer_state(
                         )
                         evicted_to_meta = True
                         if callable(measure_module_device_bytes):
-                            rem = measure_module_device_bytes(dm_obj)
-                            residual_vram_bytes = int(rem.get("cuda", 0))
-                            residual_host_bytes = int(rem.get("cpu", 0))
+                            try:
+                                rem = measure_module_device_bytes(dm_obj)
+                                residual_vram_bytes = int(rem.get("cuda", 0))
+                                residual_host_bytes = int(rem.get("cpu", 0))
+                            except Exception:
+                                residual_vram_bytes = int(state.get("streamed_vram_bytes", 0) or 0)
+                                residual_host_bytes = int(state.get("full_model_size", 0) or 0)
                         else:
                             residual_vram_bytes = int(state.get("streamed_vram_bytes", 0) or 0)
                             residual_host_bytes = int(state.get("full_model_size", 0) or 0)
                         dm_moved = residual_vram_bytes == 0
-                        malloc_trim()
+                        try:
+                            malloc_trim()
+                        except Exception:
+                            pass
                         if torch.cuda.is_available():
                             try:
                                 torch.cuda.empty_cache()
@@ -1004,10 +1011,17 @@ def _release_streamer_state(
             if not release_completed and not state.get("weights_evicted"):
                 state["offload_failed"] = True
             if evict_claimed and not evict_finalized and residency is not None:
-                residency.fail_evict(
-                    vram_bytes=int(state.get("streamed_vram_bytes", 0) or 0),
-                    host_bytes=int(state.get("full_model_size", 0) or 0),
-                )
+                if state.get("weights_evicted"):
+                    residency.commit_evict(
+                        to_meta=True,
+                        vram_bytes=int(state.get("streamed_vram_bytes", 0) or 0),
+                        host_bytes=int(state.get("full_model_size", 0) or 0),
+                    )
+                else:
+                    residency.fail_evict(
+                        vram_bytes=int(state.get("streamed_vram_bytes", 0) or 0),
+                        host_bytes=int(state.get("full_model_size", 0) or 0),
+                    )
                 if _deferred_residency is not None:
                     _deferred_residency["finalized"] = True
     return dm_moved
@@ -2415,26 +2429,33 @@ def _attach_h3_block_streamer(
             rehydrate_token = residency.begin_rehydrate()
             if rehydrate_token is None:
                 raise RuntimeError("Evicted model re-hydration rejected: active lease or concurrent transition")
+        rehydrate_committed = False
         try:
             reloaded_mp = rehydrate_from_cached_patcher_init(init_info)
-        except Exception:
+            new_model = getattr(reloaded_mp, "model", None)
+            new_dm = getattr(new_model, "diffusion_model", None)
+            if new_model is None or new_dm is None:
+                raise RuntimeError("Re-hydration loader returned a model without diffusion_model")
+            try:
+                model_ref = weakref.ref(new_model)
+            except TypeError:
+                model_ref = None
+            try:
+                dm_ref = weakref.ref(new_dm)
+            except TypeError:
+                dm_ref = None
+            if state.get("lifecycle_gate") is not None and hasattr(new_dm, "__dict__"):
+                new_dm._orbit_lifecycle_gate = state["lifecycle_gate"]
             if residency is not None:
+                residency.commit_rehydrate(
+                    new_dm,
+                    host_bytes=int(state.get("full_model_size", 0) or 0),
+                    token=rehydrate_token,
+                )
+            rehydrate_committed = True
+        finally:
+            if residency is not None and not rehydrate_committed:
                 residency.fail_rehydrate(token=rehydrate_token)
-            raise
-        new_model = getattr(reloaded_mp, "model", None)
-        new_dm = getattr(new_model, "diffusion_model", None)
-        if new_model is None or new_dm is None:
-            if residency is not None:
-                residency.fail_rehydrate(token=rehydrate_token)
-            raise RuntimeError("Re-hydration loader returned a model without diffusion_model")
-        try:
-            model_ref = weakref.ref(new_model)
-        except TypeError:
-            model_ref = None
-        try:
-            dm_ref = weakref.ref(new_dm)
-        except TypeError:
-            dm_ref = None
         state["model_ref"] = model_ref
         state["dm_ref"] = dm_ref
         state["weights_evicted"] = False
@@ -2442,14 +2463,6 @@ def _attach_h3_block_streamer(
         state["patched_owner_ref"] = None
         state["patched_unpatch"] = None
         state["offload_failed"] = False
-        if state.get("lifecycle_gate") is not None and hasattr(new_dm, "__dict__"):
-            new_dm._orbit_lifecycle_gate = state["lifecycle_gate"]
-        if residency is not None:
-            residency.commit_rehydrate(
-                new_dm,
-                host_bytes=int(state.get("full_model_size", 0) or 0),
-                token=rehydrate_token,
-            )
         new_dm._orbit_streamer_state = state
         reloaded_audit = getattr(reloaded_mp, "_orbit_load_audit", None)
         if reloaded_audit is None and new_dm is not None:
@@ -2859,6 +2872,7 @@ def _attach_h3_block_streamer(
             residency = state.get("residency")
             evict_claimed = False
             release_entered = False
+            hook_unpatch_failed = False
             post_release_entered = False
             post_release_ok = False
             deferred_residency: dict[str, Any] = {}
@@ -2885,11 +2899,17 @@ def _attach_h3_block_streamer(
                 released_cleanly = True
                 if should_release:
                     # Unpatch hooks BEFORE releasing owner or meta eviction so hook_backup copy_to_param
-                    # sees full-shape weights and hook errors leave loaded_owner_refs intact.
-                    if state.get("weights_evicted"):
-                        _clear_evicted_owner_hooks(mp_cur)
-                    else:
-                        _unpatch_owner_hooks(mp_cur, always_call_owner=True)
+                    # sees full-shape weights and hook errors mark offload_failed instead of freeing leases.
+                    try:
+                        if state.get("weights_evicted"):
+                            _clear_evicted_owner_hooks(mp_cur)
+                        else:
+                            _unpatch_owner_hooks(mp_cur, always_call_owner=True)
+                    except Exception:
+                        hook_unpatch_failed = True
+                        if not state.get("weights_evicted"):
+                            state["offload_failed"] = True
+                        raise
                 _release_loaded_owner(mp_cur)
                 try:
                     if should_release:
@@ -2978,7 +2998,9 @@ def _attach_h3_block_streamer(
             finally:
                 if evict_claimed and residency is not None:
                     if not release_entered:
-                        if post_release_entered and not post_release_ok and not state.get("weights_evicted"):
+                        if (hook_unpatch_failed or (post_release_entered and not post_release_ok)) and not state.get(
+                            "weights_evicted"
+                        ):
                             residency.fail_evict(
                                 vram_bytes=int(state.get("streamed_vram_bytes", 0) or 0),
                                 host_bytes=int(state.get("full_model_size", 0) or 0),

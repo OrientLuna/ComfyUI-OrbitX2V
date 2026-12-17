@@ -339,7 +339,12 @@ mp_a1.hook_backup["diffusion_model.blocks.0.weight"] = (
     torch.full((4, 4), 1.0, dtype=torch.float32),
     torch.device("cpu"),
 )
+mp_a1.hook_backup["diffusion_model.blocks.1.weight"] = (
+    torch.full((4, 4), 1.0, dtype=torch.float32),
+    torch.device("cpu"),
+)
 def _failing_unpatch_hooks(*_a, **_kw):
+    mp_a1.hook_backup.pop("diffusion_model.blocks.1.weight", None)
     raise RuntimeError("injected hook failure")
 mp_a1.unpatch_hooks = _failing_unpatch_hooks
 try:
@@ -355,9 +360,13 @@ try:
     assert any(r() is mp_a1 for r in mp_a1._orbit_streamer_state.get("loaded_owner_refs", ()))
     assert mp_a1._orbit_streamer_state["active_owner_ref"]() is mp_a1
     assert mp_a1._orbit_streamer_state.get("streamer") is not None
-    assert res0.phase == "resident_streamed"
-    with res0.lease():
-        pass
+    assert mp_a1._orbit_streamer_state.get("offload_failed") is True
+    assert res0.phase == "offload_failed"
+    try:
+        with res0.lease():
+            raise AssertionError("Expected offload_failed lease rejection after partial hook failure")
+    except RuntimeError as exc:
+        assert "offload_failed" in str(exc)
 finally:
     mp_a1.unpatch_hooks = _test_unpatch_hooks
 mm.free_memory(
@@ -423,6 +432,38 @@ assert mp_a2._orbit_streamer_state.get("weights_evicted") is True
 res = mp_a2._orbit_streamer_state.get("residency")
 if res is not None:
     assert res.needs_rehydrate() is True
+
+orig_a2_init = mp_a2.cached_patcher_init
+try:
+    def _kb_interrupt_init(*_a):
+        raise KeyboardInterrupt("simulated interrupt")
+    mp_a2.cached_patcher_init = (_kb_interrupt_init, ())
+    try:
+        mm.load_models_gpu([mp_a2])
+        raise AssertionError("Expected KeyboardInterrupt during rehydration")
+    except KeyboardInterrupt as exc:
+        assert "simulated interrupt" in str(exc)
+    assert res0._rehydrating is False
+    assert res0.phase == "evicted_meta"
+    assert mp_a2._orbit_streamer_state.get("weights_evicted") is True
+
+    class _BadModelHolder:
+        @property
+        def model(self):
+            raise RuntimeError("bad model attr")
+    def _bad_attr_init(*_a):
+        return _BadModelHolder()
+    mp_a2.cached_patcher_init = (_bad_attr_init, ())
+    try:
+        mm.load_models_gpu([mp_a2])
+        raise AssertionError("Expected RuntimeError reading model attribute")
+    except RuntimeError as exc:
+        assert "bad model attr" in str(exc)
+    assert res0._rehydrating is False
+    assert res0.phase == "evicted_meta"
+    assert mp_a2._orbit_streamer_state.get("weights_evicted") is True
+finally:
+    mp_a2.cached_patcher_init = orig_a2_init
 
 mm.load_models_gpu([mp_a2])
 new_dm = mp_a2.model.diffusion_model
@@ -505,6 +546,35 @@ def test_partial_meta_eviction_reports_residual_base_bytes() -> None:
     residency.fail_rehydrate(token=tok_p)
     assert residency.phase == "evicted_meta"
     assert residency.reported_host_bytes >= 4 * 4 * 4
+
+    # If measure_module_device_bytes also raises during partial meta eviction, fall back to evicted_meta cleanly.
+    residency2 = ModelResidencyHandle(dm, ownership_mode="streamed")
+    residency2.commit_load("resident_streamed", vram_bytes=1024, host_bytes=1024)
+    state2 = {
+        "streamer": _DummyStreamer(),
+        "dm_ref": weakref.ref(dm),
+        "model_ref": None,
+        "residency": residency2,
+        "owner_refs": [lambda: types.SimpleNamespace(cached_patcher_init=(lambda: None, ()))],
+        "evict_on_unload": True,
+        "streamed_vram_bytes": 1024,
+        "full_model_size": 1024,
+    }
+    orig_measure = dense_streaming.measure_module_device_bytes
+    def _measure_boom(_mod):
+        raise RuntimeError("measure boom")
+    dense_streaming.measure_module_device_bytes = _measure_boom  # type: ignore[assignment]
+    try:
+        nodes_mod._release_streamer_state(state2)
+    finally:
+        dense_streaming.measure_module_device_bytes = orig_measure  # type: ignore[assignment]
+    assert state2["weights_evicted"] is True
+    assert residency2.phase == "evicted_meta"
+    assert residency2.reported_vram_bytes == 1024
+    assert residency2.reported_host_bytes == 1024
+    tok_p2 = residency2.begin_rehydrate()
+    assert tok_p2 is not None
+    residency2.fail_rehydrate(token=tok_p2)
 
 
 @pytest.mark.requires_orbit_v057
