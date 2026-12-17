@@ -31,6 +31,11 @@ def in_unload_callback() -> bool:
     return _get_unload_depth() > 0
 
 
+def in_loaded_model_unload() -> bool:
+    """Return True when the current thread is inside ComfyUI LoadedModel.model_unload()."""
+    return int(getattr(_TLS, "loaded_model_unload_depth", 0) or 0) > 0
+
+
 @contextmanager
 def unload_reentrancy_guard() -> Iterator[None]:
     """Prevent recursive free_memory() calls from inside unload/detach callbacks on the same thread."""
@@ -152,6 +157,8 @@ def install_loaded_model_unload_guard() -> bool:
         return True
 
     def _orbit_guarded_model_unload(self: Any, *args: Any, **kwargs: Any) -> Any:
+        prev_depth = int(getattr(_TLS, "loaded_model_unload_depth", 0) or 0)
+        _TLS.loaded_model_unload_depth = prev_depth + 1
         try:
             return orig(self, *args, **kwargs)
         except Exception as exc:
@@ -164,6 +171,8 @@ def install_loaded_model_unload_guard() -> bool:
             if isinstance(cur_list, list):
                 cur_list[:] = [lm for lm in cur_list if getattr(lm, "real_model", None) is not None]
             raise
+        finally:
+            _TLS.loaded_model_unload_depth = prev_depth
 
     _orbit_guarded_model_unload._orbit_residency_busy_guarded = True  # type: ignore[attr-defined]
     _orbit_guarded_model_unload._orbit_wrapped_orig = orig  # type: ignore[attr-defined]

@@ -34,6 +34,7 @@ HF_MIRROR_CHOICES = [
 try:
     from .orbit_lifecycle import (
         ResidencyBusyError,
+        in_loaded_model_unload,
         in_unload_callback,
         install_loaded_model_unload_guard,
         is_valid_cached_patcher_init,
@@ -46,6 +47,7 @@ try:
 except ImportError:
     from orbit_lifecycle import (
         ResidencyBusyError,
+        in_loaded_model_unload,
         in_unload_callback,
         install_loaded_model_unload_guard,
         is_valid_cached_patcher_init,
@@ -2853,6 +2855,7 @@ def _attach_h3_block_streamer(
             residency = state.get("residency")
             evict_claimed = False
             release_entered = False
+            post_release_ok = False
             deferred_residency: dict[str, Any] = {}
             if should_release and residency is not None:
                 if not residency.begin_evict():
@@ -2901,43 +2904,62 @@ def _attach_h3_block_streamer(
                         else:
                             released_cleanly = _release_streamer_state(state, _evict_already_claimed=False)
                         had_failed_offload = not released_cleanly
-                        state["active_owner_ref"] = None
+                        if had_failed_offload:
+                            if mp_cur is not None:
+                                _register_loaded_owner(mp_cur)
+                            if in_loaded_model_unload():
+                                raise ResidencyBusyError(
+                                    "CPU offload failed; keeping model registered in ComfyUI for retry"
+                                )
+                        else:
+                            state["active_owner_ref"] = None
                         if state.get("weights_evicted"):
                             _clear_evicted_owner_hooks(mp_cur)
-                    with _suppress_owner_unpatch_hooks(mp_cur) if should_release else nullcontext():
-                        if should_release:
-                            dm_rel = _resolve_dm_cur(mp_cur)
-                            if dm_rel is not None and getattr(dm_rel, "_orbit_native_bypass_sig", None) is not None:
-                                _clear_native_comfy_bypass_adapters(mp_cur, dm_rel)
-                            patched_owner = state["patched_owner_ref"]() if state.get("patched_owner_ref") is not None else None
-                            if (patched_owner is not None and patched_owner is not mp_cur) or (
-                                patched_owner is None and state.get("patched_uuid") is not None
-                            ):
-                                _unpatch_previous_cpu_patches(fallback_owner=mp_cur)
-                            if state.get("weights_evicted"):
-                                if getattr(mp_cur, "backup", None):
-                                    mp_cur.backup.clear()
-                                state["patched_uuid"] = None
-                                state["patched_owner_ref"] = None
-                                state["patched_unpatch"] = None
-                                if orig_fn is orig_unpatch_fn:
-                                    if "device_to" in kwargs:
-                                        kwargs = dict(kwargs, device_to=None)
-                                    elif len(args) >= 1 and args[0] is not None:
-                                        args = (None,) + args[1:]
-                            else:
-                                _restore_owner_backups(mp_cur)
-                                if patched_owner is None or patched_owner is mp_cur:
+                    try:
+                        with _suppress_owner_unpatch_hooks(mp_cur) if should_release else nullcontext():
+                            if should_release:
+                                dm_rel = _resolve_dm_cur(mp_cur)
+                                if dm_rel is not None and getattr(dm_rel, "_orbit_native_bypass_sig", None) is not None:
+                                    _clear_native_comfy_bypass_adapters(mp_cur, dm_rel)
+                                patched_owner = state["patched_owner_ref"]() if state.get("patched_owner_ref") is not None else None
+                                if (patched_owner is not None and patched_owner is not mp_cur) or (
+                                    patched_owner is None and state.get("patched_uuid") is not None
+                                ):
+                                    _unpatch_previous_cpu_patches(fallback_owner=mp_cur)
+                                if state.get("weights_evicted"):
+                                    if getattr(mp_cur, "backup", None):
+                                        mp_cur.backup.clear()
                                     state["patched_uuid"] = None
                                     state["patched_owner_ref"] = None
                                     state["patched_unpatch"] = None
-                            if m_cur is not None and not had_failed_offload:
-                                m_cur.current_weight_patches_uuid = None
-                        state["unloading"] = mp_ref
-                        try:
-                            return _call_unwrapped(orig_fn, is_method, mp_cur, *args, **kwargs)
-                        finally:
-                            state["unloading"] = None
+                                    if orig_fn is orig_unpatch_fn:
+                                        if "device_to" in kwargs:
+                                            kwargs = dict(kwargs, device_to=None)
+                                        elif len(args) >= 1 and args[0] is not None:
+                                            args = (None,) + args[1:]
+                                else:
+                                    _restore_owner_backups(mp_cur)
+                                    if patched_owner is None or patched_owner is mp_cur:
+                                        state["patched_uuid"] = None
+                                        state["patched_owner_ref"] = None
+                                        state["patched_unpatch"] = None
+                                if m_cur is not None and not had_failed_offload:
+                                    m_cur.current_weight_patches_uuid = None
+                            state["unloading"] = mp_ref
+                            try:
+                                res = _call_unwrapped(orig_fn, is_method, mp_cur, *args, **kwargs)
+                                post_release_ok = True
+                                return res
+                            finally:
+                                state["unloading"] = None
+                    except Exception:
+                        if should_release:
+                            had_failed_offload = True
+                            if not state.get("weights_evicted"):
+                                state["offload_failed"] = True
+                            if mp_cur is not None:
+                                _register_loaded_owner(mp_cur)
+                        raise
                 finally:
                     if had_failed_offload and m_cur is not None:
                         if prev_dev is not None:
@@ -2952,7 +2974,7 @@ def _attach_h3_block_streamer(
                         residency.cancel_evict()
                     elif not deferred_residency.get("finalized"):
                         action = deferred_residency.get("action")
-                        if action is not None:
+                        if (post_release_ok or state.get("weights_evicted")) and action is not None:
                             method_name, method_kwargs = action
                             getattr(residency, method_name)(**method_kwargs)
                         else:

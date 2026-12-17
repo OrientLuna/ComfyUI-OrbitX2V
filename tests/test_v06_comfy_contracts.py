@@ -642,3 +642,205 @@ print("CPU_OFFLOAD_HOLDS_EVICTING_PASS")
     )
     assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
     assert "CPU_OFFLOAD_HOLDS_EVICTING_PASS" in proc.stdout
+
+
+@pytest.mark.requires_orbit_v057
+def test_failed_cpu_offload_and_backup_restore_error_retry() -> None:
+    """Verify R7 P1: CPU move failure and post-move backup restore failure preserve ComfyUI/Orbit sync and support retry."""
+    comfy_root = _resolve_local_comfyui_root()
+    if comfy_root is None:
+        pytest.skip("Real local ComfyUI checkout not present")
+
+    script = """
+import os
+import sys
+import threading
+import types
+from contextlib import nullcontext
+import torch
+import torch.nn as nn
+
+comfy_root = sys.argv[1]
+plugin_root = sys.argv[2]
+sys.path.insert(0, comfy_root)
+sys.path.insert(0, plugin_root)
+
+import comfy.cli_args as cli_args
+cli_args.args.cpu = True
+import comfy.model_management as mm
+from comfy.model_patcher import ModelPatcher
+
+import importlib.util
+spec = importlib.util.spec_from_file_location("comfy_orbit_offload_retry_nodes", os.path.join(plugin_root, "nodes.py"))
+nodes_mod = importlib.util.module_from_spec(spec)
+sys.modules["comfy_orbit_offload_retry_nodes"] = nodes_mod
+spec.loader.exec_module(nodes_mod)
+import orbit_x2v.dense.streaming as dense_streaming
+
+class _TinyDM(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.blocks = nn.ModuleList([nn.Linear(4, 4, bias=False)])
+    def forward(self, x):
+        return self.blocks[0](x)
+
+class _WrapperModel(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.diffusion_model = _TinyDM()
+        self.device = torch.device("cpu")
+        self.load_device = torch.device("cpu")
+        self.model_loaded_weight_memory = 0
+        self.model_offload_buffer_memory = 0
+        self.current_weight_patches_uuid = None
+    def model_size(self):
+        return sum(p.numel() * p.element_size() for p in self.parameters())
+
+os.environ["ORBIT_EVICT_ON_UNLOAD"] = "0"
+dense_streaming.should_evict_weights_on_unload = lambda _dm: (False, {"host_avail_bytes": 1 << 40})
+
+class _DummyStreamer:
+    is_cuda = True
+    def __init__(self, dm, keep_gpu_blocks=1, device=None, auto_rebind=True):
+        self.dm = dm
+        self.device = torch.device("cpu")
+        dm._orbit_block_streamer = self
+    def close(self):
+        if getattr(self.dm, "_orbit_block_streamer", None) is self:
+            delattr(self.dm, "_orbit_block_streamer")
+    def refresh_offloaded_blocks(self):
+        pass
+    def restore_host_refs(self):
+        pass
+    def cloning(self):
+        return nullcontext()
+
+dense_streaming.FixedSlotBlockStreamer = _DummyStreamer
+
+m = _WrapperModel()
+mp = ModelPatcher(m, load_device=torch.device("cpu"), offload_device=torch.device("cpu"))
+nodes_mod._attach_h3_block_streamer(mp, m.diffusion_model, keep_gpu_blocks=1)
+mp.cached_patcher_init = None
+mp_idle = ModelPatcher(_WrapperModel(), load_device=torch.device("cpu"), offload_device=torch.device("cpu"))
+mm.load_models_gpu([mp_idle, mp])
+assert len(mm.current_loaded_models) == 2
+
+state = mp._orbit_streamer_state
+res = state["residency"]
+assert res.phase == "resident_streamed"
+
+# Scenario A: CPU _move_module_to_device failure during multi-model free_memory() + clean retry
+orig_move = dense_streaming._move_module_to_device
+def _boom_move(_mod, _dev):
+    raise RuntimeError("injected cpu move error")
+dense_streaming._move_module_to_device = _boom_move
+try:
+    unloaded = mm.free_memory(1 << 40, torch.device("cpu"), keep_loaded=[])
+finally:
+    dense_streaming._move_module_to_device = orig_move
+
+assert len(unloaded) == 1 and unloaded[0].model is mp_idle
+assert len(mm.current_loaded_models) == 1
+assert mm.current_loaded_models[0].model is mp
+assert mm.current_loaded_models[0].real_model() is mp.model
+mm.cleanup_models_gc()
+mm.cleanup_models()
+assert len(mm.current_loaded_models) == 1
+assert any(r() is mp for r in state.get("loaded_owner_refs", ()))
+assert state["active_owner_ref"]() is mp
+assert state["offload_failed"] is True
+assert res.phase == "offload_failed"
+try:
+    with res.lease():
+        raise AssertionError("Expected lease() rejection during offload_failed")
+except RuntimeError as exc:
+    assert "offload_failed" in str(exc)
+
+unloaded_retry = mm.free_memory(1 << 40, torch.device("cpu"), keep_loaded=[])
+assert len(unloaded_retry) == 1 and unloaded_retry[0].model is mp
+assert mm.current_loaded_models == []
+assert [r() for r in state.get("loaded_owner_refs", ()) if r() is not None] == []
+assert state["offload_failed"] is False
+assert res.phase == "unloaded"
+with res.lease():
+    pass
+del mp_idle
+
+# Scenario B: CPU move succeeds, then backup restore fails while lease() thread waits -> offload_failed + retry
+mp_idle_2 = ModelPatcher(_WrapperModel(), load_device=torch.device("cpu"), offload_device=torch.device("cpu"))
+mm.load_models_gpu([mp_idle_2, mp])
+assert len(mm.current_loaded_models) == 2
+assert res.phase == "resident_streamed"
+
+mp.backup = {"diffusion_model.blocks.0.weight": types.SimpleNamespace(weight=torch.zeros(4, 4), inplace_update=True)}
+entered_restore = threading.Event()
+allow_fail = threading.Event()
+lease_done = threading.Event()
+free_errors = []
+lease_errors = []
+
+def _fail_restore_backups():
+    entered_restore.set()
+    assert allow_fail.wait(timeout=2.0)
+    raise RuntimeError("injected backup restore error")
+
+mp.restore_loaded_backups = _fail_restore_backups
+
+def _run_free():
+    try:
+        mm.free_memory(1 << 40, torch.device("cpu"), keep_loaded=[])
+    except BaseException as exc:
+        free_errors.append(exc)
+
+def _run_wait_lease():
+    try:
+        with res.lease():
+            pass
+    except BaseException as exc:
+        lease_errors.append(exc)
+    finally:
+        lease_done.set()
+
+th_free = threading.Thread(target=_run_free, daemon=True)
+th_lease = threading.Thread(target=_run_wait_lease, daemon=True)
+th_free.start()
+assert entered_restore.wait(timeout=1.0)
+th_lease.start()
+assert lease_done.wait(timeout=0.05) is False
+allow_fail.set()
+th_free.join(timeout=2.0)
+th_lease.join(timeout=2.0)
+
+assert len(free_errors) == 1 and "injected backup restore error" in str(free_errors[0])
+assert lease_done.is_set()
+assert len(lease_errors) == 1 and "offload_failed" in str(lease_errors[0])
+assert all(lm.real_model is not None for lm in mm.current_loaded_models)
+mm.cleanup_models_gc()
+mm.cleanup_models()
+assert any(lm.model is mp for lm in mm.current_loaded_models)
+assert any(r() is mp for r in state.get("loaded_owner_refs", ()))
+assert state["active_owner_ref"]() is mp
+assert state["offload_failed"] is True
+assert res.phase == "offload_failed"
+
+def _ok_restore_backups():
+    mp.backup.clear()
+
+mp.restore_loaded_backups = _ok_restore_backups
+mm.free_memory(1 << 40, torch.device("cpu"), keep_loaded=[])
+assert mm.current_loaded_models == []
+assert [r() for r in state.get("loaded_owner_refs", ()) if r() is not None] == []
+assert state["offload_failed"] is False
+assert res.phase == "unloaded"
+with res.lease():
+    pass
+print("FAILED_OFFLOAD_AND_RESTORE_RETRY_PASS")
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script, str(comfy_root), str(PLUGIN_ROOT)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "FAILED_OFFLOAD_AND_RESTORE_RETRY_PASS" in proc.stdout
