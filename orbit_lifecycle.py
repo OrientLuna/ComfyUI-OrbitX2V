@@ -79,7 +79,7 @@ def rehydrate_from_cached_patcher_init(info: Any) -> Any:
     init_fn, init_args, idx = parse_cached_patcher_init(info)
     loaded = init_fn(*init_args)
     if idx is not None:
-        if not isinstance(loaded, (tuple, list)) or idx < 0 or idx >= len(loaded):
+        if not isinstance(loaded, (tuple, list)) or not (-len(loaded) <= idx < len(loaded)):
             raise RuntimeError(
                 f"Re-hydration loader 3-tuple index {idx} out of range for {type(loaded).__name__}"
             )

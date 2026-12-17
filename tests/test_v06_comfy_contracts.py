@@ -38,10 +38,15 @@ def test_orbit_lifecycle_helpers_and_guards(monkeypatch) -> None:
 
     loader_3tuple = (lambda path: ("clip_stub", f"mp:{path}"), ("/a.safetensors",), 1)
     assert ol.rehydrate_from_cached_patcher_init(loader_3tuple) == "mp:/a.safetensors"
+    loader_neg_idx = (lambda path: ("clip_stub", f"mp_neg:{path}"), ("/b.safetensors",), -1)
+    assert ol.rehydrate_from_cached_patcher_init(loader_neg_idx) == "mp_neg:/b.safetensors"
 
     bad_idx = (lambda: ("only_one",), (), 2)
     with pytest.raises(RuntimeError, match="out of range"):
         ol.rehydrate_from_cached_patcher_init(bad_idx)
+    bad_neg_idx = (lambda: ("only_one",), (), -2)
+    with pytest.raises(RuntimeError, match="out of range"):
+        ol.rehydrate_from_cached_patcher_init(bad_neg_idx)
 
     assert ol.resolve_comfy_ownership_mode() == "auto"
     monkeypatch.setenv("ORBIT_COMFY_OWNERSHIP_MODE", "NATIVE")
@@ -60,6 +65,32 @@ def test_orbit_lifecycle_helpers_and_guards(monkeypatch) -> None:
 
     # Honest full-model eviction granularity: partially_unload returns 0 so ComfyUI falls through to detach().
     assert ol.streamed_partially_unload(object(), {"streamed_vram_bytes": 4096}, memory_to_free=1024) == 0
+
+
+def test_package_import_as_comfyui_custom_node() -> None:
+    """Verify ComfyUI package-style loading via __init__.py succeeds without plugin root on sys.path."""
+    probe = f"""
+import importlib.util
+import sys
+from pathlib import Path
+
+plugin_root = Path({str(PLUGIN_ROOT)!r}).resolve()
+sys.path[:] = [p for p in sys.path if Path(p or ".").resolve() != plugin_root]
+spec = importlib.util.spec_from_file_location(
+    "ComfyUI_OrbitX2V_pkg_probe",
+    plugin_root / "__init__.py",
+    submodule_search_locations=[str(plugin_root)],
+)
+assert spec is not None and spec.loader is not None
+mod = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = mod
+spec.loader.exec_module(mod)
+assert "OrbitX2VLoadDiT" in mod.NODE_CLASS_MAPPINGS
+print("PACKAGE_IMPORT_OK")
+"""
+    proc = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "PACKAGE_IMPORT_OK" in proc.stdout
 
 
 @pytest.mark.requires_orbit_v057
@@ -171,8 +202,27 @@ mp_a2.add_patches({"diffusion_model.blocks.0.weight": (delta,)}, strength_patch=
 orig_dm = mp_a1.model.diffusion_model
 x = torch.ones(1, 4, dtype=torch.float32)
 
-# 1. Load clone A1 through real ComfyUI load_models_gpu
+# 1. Load both clones, simulate active hook_backup on A1, and verify sibling detach(False) stays inside unload guard
+from comfy.patcher_extension import CallbacksMP
 mm.load_models_gpu([mp_a1])
+mp_a2.load(torch.device("cpu"))
+detach_guard_states = []
+mp_a2.add_callback(CallbacksMP.ON_DETACH, lambda *_a, **_kw: detach_guard_states.append(nodes_mod.in_unload_callback()))
+mp_a2.detach(unpatch_all=False)
+assert detach_guard_states == [True], f"Expected detach(False) inside unload guard, got {detach_guard_states}"
+mm.load_models_gpu([mp_a1])
+
+mp_a1.hook_backup["diffusion_model.blocks.0.weight"] = (
+    torch.full((4, 4), 1.0, dtype=torch.float32),
+    torch.device("cpu"),
+)
+def _test_unpatch_hooks(*_a, **_kw):
+    bk = mp_a1.hook_backup.pop("diffusion_model.blocks.0.weight", None)
+    if bk is not None:
+        # Mimics ComfyUI copy_to_param onto full-shape weights; fails if already shrunk to 0-element meta.
+        assert mp_a1.model.diffusion_model.blocks[0].weight.shape == bk[0].shape
+mp_a1.unpatch_hooks = _test_unpatch_hooks
+
 out_a1_pre = mp_a1.model.diffusion_model(x)
 # block0 weight = 1 + 0.5 = 1.5 -> [6,6,6,6]; block1 weight = 1.0 -> [24,24,24,24]
 assert torch.allclose(out_a1_pre, torch.full((1, 4), 24.0)), f"Expected 24.0, got {out_a1_pre}"
@@ -189,10 +239,11 @@ def _tracked_free(*a, **kw):
     return orig_free(*a, **kw)
 mm.free_memory = _tracked_free
 
-# 2. Force ComfyUI unload of Model A into meta eviction
+# 2. Force ComfyUI unload of Model A into meta eviction (with active hook_backup unpatched cleanly beforehand)
 unloaded = mm.free_memory(1 << 40, torch.device("cpu"), keep_loaded=[])
 assert len(unloaded) == 1
 assert free_calls_in_unload == []
+assert not mp_a1.hook_backup
 assert mp_a1._orbit_streamer_state.get("weights_evicted") is True
 assert all(p.device.type == "meta" for p in orig_dm.parameters())
 
@@ -206,12 +257,16 @@ except RuntimeError as exc:
 assert mp_a2._orbit_streamer_state.get("weights_evicted") is True
 res = mp_a2._orbit_streamer_state.get("residency")
 if res is not None:
-    assert res.begin_rehydrate() is True
+    assert res.needs_rehydrate() is True
 
 mm.load_models_gpu([mp_a2])
 new_dm = mp_a2.model.diffusion_model
 assert new_dm is not orig_dm
 assert mp_a1.model.diffusion_model is new_dm
+assert dense_streaming.model_lifecycle_lock(new_dm) is dense_streaming.model_lifecycle_lock(orig_dm)
+mp_a3 = mp_a2.clone()
+assert mp_a3.model.diffusion_model is new_dm
+assert mp_a3._orbit_streamer_state.get("lifecycle_gate") is mp_a1._orbit_streamer_state.get("lifecycle_gate")
 # block0 weight = 1 + 2.0 = 3.0 -> [12,12,12,12]; block1 weight = 1.0 -> [48,48,48,48]
 out_a2 = new_dm(x)
 assert torch.allclose(out_a2, torch.full((1, 4), 48.0)), f"Expected 48.0, got {out_a2}"
