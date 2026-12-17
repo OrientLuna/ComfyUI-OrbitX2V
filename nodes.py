@@ -3546,11 +3546,12 @@ def _load_dit_model_common(
         is_quantized_dm=is_quantized_dm,
         orbit_streamer_owns_weights=False,
     )
+    host_avail_bytes_opt = int(host_avail_gib * (1024**3)) if host_avail_gib > 0.0 else None
     mem_plan = plan_memory_budget_safe(
         fixed_bytes=fixed_bytes,
         block_bytes=block_bytes,
         vram_available_bytes=int(max(0.0, float(vram_gb)) * (1024**3)),
-        host_available_bytes=int(max(0.0, host_avail_gib) * (1024**3)),
+        host_available_bytes=host_avail_bytes_opt,
         activation_reserve_bytes=int(2.0 * (1024**3)),
         vram_cap_bytes=(int(float(total_vram_gb) * (1024**3)) if total_vram_gb > 0 else None),
         is_unified_memory=(policy.paradigm == "uma_resident"),
@@ -3568,6 +3569,17 @@ def _load_dit_model_common(
     )
     defer_aimdo = bool(ownership_decision.delegate_aimdo)
     will_stream = bool(ownership_decision.attach_streamer)
+    active_keep_blocks = int(resolved_keep) if will_stream else int(n_blocks)
+    exec_mem_plan = plan_memory_budget_safe(
+        fixed_bytes=fixed_bytes,
+        block_bytes=block_bytes,
+        vram_available_bytes=int(max(0.0, float(vram_gb)) * (1024**3)),
+        host_available_bytes=host_avail_bytes_opt,
+        activation_reserve_bytes=int(2.0 * (1024**3)),
+        vram_cap_bytes=(int(float(total_vram_gb) * (1024**3)) if total_vram_gb > 0 else None),
+        is_unified_memory=(policy.paradigm == "uma_resident"),
+        requested_keep_gpu_blocks=active_keep_blocks,
+    )
     exec_opts["ownership_mode"] = ownership_decision.resolved_mode
     exec_opts["ownership_requested"] = ownership_decision.requested_mode
     if ownership_decision.reason == "auto_native_aimdo_verified":
@@ -3627,10 +3639,12 @@ def _load_dit_model_common(
         "ownership_resolved": ownership_decision.resolved_mode,
         "ownership_reason": ownership_decision.reason,
         "delegate_aimdo": bool(defer_aimdo),
-        "estimated_vram_peak_mib": round(float(mem_plan.estimated_vram_peak_bytes) / (1024.0**2), 2),
-        "estimated_host_peak_mib": round(float(mem_plan.estimated_host_peak_bytes) / (1024.0**2), 2),
-        "host_tight_evict_on_unload": bool(mem_plan.host_tight_evict_on_unload),
-        "allow_pinned_staging": bool(mem_plan.allow_pinned_staging),
+        "estimated_vram_peak_mib": round(float(exec_mem_plan.estimated_vram_peak_bytes) / (1024.0**2), 2),
+        "estimated_host_peak_mib": (
+            round(float(exec_mem_plan.estimated_host_peak_bytes) / (1024.0**2), 2) if will_stream else 0.0
+        ),
+        "host_tight_evict_on_unload": bool(exec_mem_plan.host_tight_evict_on_unload),
+        "allow_pinned_staging": bool(exec_mem_plan.allow_pinned_staging),
         "exec_opts": dict(exec_opts),
     }
 
@@ -3699,16 +3713,22 @@ def _load_dit_model_common(
     diag_mod = _load_diagnostics_module()
     memory_diag = {
         "phase": "planned",
-        "keep_gpu_blocks": int(resolved_keep),
+        "keep_gpu_blocks": int(active_keep_blocks),
         "will_stream": bool(will_stream),
         "ownership_requested": ownership_decision.requested_mode,
         "ownership_resolved": ownership_decision.resolved_mode,
         "ownership_reason": ownership_decision.reason,
         "delegate_aimdo": bool(defer_aimdo),
-        "estimated_vram_peak_mib": round(float(mem_plan.estimated_vram_peak_bytes) / (1024.0**2), 2),
-        "estimated_host_peak_mib": round(float(mem_plan.estimated_host_peak_bytes) / (1024.0**2), 2),
-        "host_tight_evict_on_unload": bool(mem_plan.host_tight_evict_on_unload),
-        "allow_pinned_staging": bool(mem_plan.allow_pinned_staging),
+        "estimated_vram_peak_mib": round(float(exec_mem_plan.estimated_vram_peak_bytes) / (1024.0**2), 2),
+        "estimated_host_peak_mib": (
+            round(float(exec_mem_plan.estimated_host_peak_bytes) / (1024.0**2), 2) if will_stream else 0.0
+        ),
+        "host_tight_evict_on_unload": bool(exec_mem_plan.host_tight_evict_on_unload),
+        "allow_pinned_staging": bool(exec_mem_plan.allow_pinned_staging),
+        "budget_recommendation": {
+            "recommended_keep_gpu_blocks": int(mem_plan.recommended_keep_gpu_blocks),
+            "reason": mem_plan.reason,
+        },
     }
     info = diag_mod.build_model_info_v2(
         unet_name=unet_name,

@@ -72,6 +72,17 @@ def test_min_engine_floor_fallbacks_when_phase2_symbols_absent(monkeypatch) -> N
     assert 0 <= plan.recommended_keep_gpu_blocks < 10
     assert plan.allow_pinned_staging is True
 
+    p_exhausted = ol.plan_memory_budget_safe(
+        fixed_bytes=0,
+        block_bytes=[1024**3],
+        vram_available_bytes=0,
+        host_available_bytes=16 * 1024**3,
+        activation_reserve_bytes=512 * 1024**2,
+        vram_cap_bytes=10 * 1024**3,
+    )
+    assert p_exhausted.vram_budget_bytes == 0
+    assert p_exhausted.recommended_keep_gpu_blocks == 0
+
 
 def test_real_comfyui_load_dit_ownership_routing_and_single_load_bypass(tmp_path: Path) -> None:
     """Run _load_dit_model_common against real ComfyUI ModelPatcher for auto/native/streamed and header bypass."""
@@ -197,6 +208,9 @@ assert info2["will_stream"] is False
 assert info2["memory"]["ownership_requested"] == "native"
 assert info2["memory"]["ownership_resolved"] == "native"
 assert info2["memory"]["delegate_aimdo"] is True
+assert info2["memory"]["will_stream"] is False
+assert info2["memory"]["estimated_host_peak_mib"] == 0.0
+assert "budget_recommendation" in info2["memory"]
 assert not hasattr(mp2, "_orbit_streamer_state")
 assert mp2._orbit_nonstreamed_hook_wrapped is True
 
