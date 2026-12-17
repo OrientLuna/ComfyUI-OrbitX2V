@@ -38,22 +38,25 @@ def test_dit_loader_input_types_expose_ownership_mode() -> None:
         assert meta["default"] == "auto"
 
 
-def test_direct_nodes_file_import_without_plugin_root_on_syspath() -> None:
+def test_direct_nodes_file_import_without_plugin_root_on_syspath(tmp_path: Path) -> None:
     """Verify loading nodes.py via spec_from_file_location succeeds even without PLUGIN_ROOT on sys.path."""
     probe = f"""
 import importlib.util
 import sys
 from pathlib import Path
 
-plugin_str = {str(PLUGIN_ROOT)!r}
-sys.path[:] = [p for p in sys.path if p != plugin_str]
-spec = importlib.util.spec_from_file_location("isolated_orbit_nodes", str(Path(plugin_str) / "nodes.py"))
+plugin_resolved = Path({str(PLUGIN_ROOT)!r}).resolve()
+sys.path[:] = [p for p in sys.path if p not in ("", ".") and Path(p).resolve() != plugin_resolved]
+spec = importlib.util.spec_from_file_location("isolated_orbit_nodes", str(plugin_resolved / "nodes.py"))
 mod = importlib.util.module_from_spec(spec)
 sys.modules["isolated_orbit_nodes"] = mod
 spec.loader.exec_module(mod)
 assert hasattr(mod, "OrbitX2VLoadDiT")
+expected_ol = (plugin_resolved / "orbit_lifecycle.py").resolve()
+assert Path(mod._ol_mod.__file__).resolve() == expected_ol
+assert mod._ol_mod.__name__.startswith("_orbitx2v_lifecycle_local_")
 """
-    proc = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=False)
+    proc = subprocess.run([sys.executable, "-c", probe], cwd=str(tmp_path), capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"STDERR:\n{proc.stderr}"
 
 

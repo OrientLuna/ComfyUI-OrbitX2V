@@ -42,18 +42,26 @@ def _load_orbit_lifecycle_module() -> Any:
 
             return ol_mod
         except ImportError:
+            import hashlib
             import importlib.util
 
-            mod_name = "_orbitx2v_lifecycle_local"
-            if mod_name in sys.modules:
-                return sys.modules[mod_name]
-            ol_path = Path(__file__).resolve().parent / "orbit_lifecycle.py"
+            ol_path = (Path(__file__).resolve().parent / "orbit_lifecycle.py").resolve()
+            path_hash = hashlib.sha256(str(ol_path).encode("utf-8")).hexdigest()[:12]
+            mod_name = f"_orbitx2v_lifecycle_local_{path_hash}"
+            cached = sys.modules.get(mod_name)
+            cached_file = getattr(cached, "__file__", None)
+            if cached is not None and cached_file and Path(cached_file).resolve() == ol_path:
+                return cached
             spec = importlib.util.spec_from_file_location(mod_name, str(ol_path))
             if spec is None or spec.loader is None:
                 raise ImportError(f"Cannot load orbit_lifecycle module from {ol_path}")
             mod = importlib.util.module_from_spec(spec)
             sys.modules[mod_name] = mod
-            spec.loader.exec_module(mod)
+            try:
+                spec.loader.exec_module(mod)
+            except Exception:
+                sys.modules.pop(mod_name, None)
+                raise
             return mod
 
 

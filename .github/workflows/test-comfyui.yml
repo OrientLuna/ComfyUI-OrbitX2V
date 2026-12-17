@@ -134,7 +134,12 @@ jobs:
             tests/test_nodes_cpu.py::test_clone_load_audit_attribution_streamed_and_nonstreamed \
             tests/test_nodes_cpu.py::test_release_streamer_state_legacy_engine_fallback
           if [ -n "${ORBIT_X2V_REF}" ]; then
-            COMFYUI_ROOT="$COMFY_DIR" PYTHONPATH="$COMFY_DIR" "$PY" -m pytest -q -rs -m "requires_orbit_v057 or requires_orbit_v060" tests/test_nodes_cpu.py tests/test_v06_comfy_contracts.py tests/test_v06_ownership_routing.py
+            PASS2_EXPR="requires_orbit_v057 or requires_orbit_v060"
+          else
+            PASS2_EXPR=$("$PY" -c "import importlib.metadata as m; from packaging.version import Version; v = Version(m.version('orbit-x2v')); print('requires_orbit_v057 or requires_orbit_v060' if v >= Version('0.6.0') else ('requires_orbit_v057 and not requires_orbit_v060' if v >= Version('0.5.7') else ''))")
+          fi
+          if [ -n "$PASS2_EXPR" ]; then
+            COMFYUI_ROOT="$COMFY_DIR" PYTHONPATH="$COMFY_DIR" "$PY" -m pytest -q -rs -m "$PASS2_EXPR" tests/test_nodes_cpu.py tests/test_v06_comfy_contracts.py tests/test_v06_ownership_routing.py
           fi
 
       - name: Load nodes in Windows Embeddable Python 3.13

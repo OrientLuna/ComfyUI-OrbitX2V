@@ -10,7 +10,7 @@
 
 - **所有权路由与单次加载旁路（`orbit_lifecycle.py`、`nodes.py`）**：
   - 在加载节点接入 `ownership_mode`（`auto` / `native` / `streamed`）：显存充裕时直接交由 ComfyUI 原生 `ModelPatcher` / `aimdo` 托管，显存受限时自动切换为 OrbitX2V 双槽流式管理。
-  - 引入基于文件头的预判旁路，在单次磁盘读取内完成架构识别与所有权决策（`load_calls == 1`），已覆盖 MiniMini-H3 SVDQ、LTX-2.5 22B SVDQ、HunyuanVideo 1.5 FP8 与 Wan2.2 Fun-VACE 14B FP8。
+  - 引入基于文件头的预判旁路，在实例化权重前识别需求，使仅加载一次完整权重即可完成架构识别与所有权决策（`load_calls == 1`），已覆盖 MiniMini-H3 SVDQ、LTX-2.5 22B SVDQ、HunyuanVideo 1.5 FP8 与 Wan2.2 Fun-VACE 14B FP8。
   - 诊断 JSON 升级至 `schema_version = 3`，区分原生路径与流式路径的 `estimated_host_peak_mib` / `orbit_streamer_host_peak_mib` 上报（原生路径下不再误报流式预估值），并补充 `spec_from_file_location` 直接导入插件时的三层 `orbit_lifecycle` 回退加载与 CI 契约测试。建议搭配 **`orbit-x2v >= 0.6.0`** 获取完整的 v0.6.0 路由与架构特性（最低引擎下限保持 `>= 0.5.4.1`）。
 
 ## v0.5.8 — 2026-12-17
