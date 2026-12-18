@@ -5283,6 +5283,87 @@ class OrbitX2VLoadTextEncoder:
         return (proxy, json.dumps(info, indent=2, ensure_ascii=False))
 
 
+class OrbitX2VFastVAEDecode:
+    """Budget-aware adaptive VAE decoder preferring full-spatial temporal chunking with bounded OOM backoff."""
+
+    CATEGORY = "OrbitX2V"
+    RETURN_TYPES = ("IMAGE", "STRING")
+    RETURN_NAMES = ("images", "decode_info_json")
+    FUNCTION = "decode"
+
+    @classmethod
+    def INPUT_TYPES(cls) -> dict[str, Any]:
+        return {
+            "required": {
+                "samples": ("LATENT",),
+                "vae": ("VAE",),
+            },
+            "optional": {
+                "strategy": (
+                    ["auto", "prefer_full_spatial", "whole_clip", "low_vram"],
+                    {
+                        "default": "auto",
+                        "tooltip": "auto = whole-clip when safe, else full-spatial + largest temporal chunk; whole_clip = force untiled with fallback; low_vram = smaller temporal/spatial tiles.",
+                    },
+                ),
+                "vram_reserve_gb": (
+                    "FLOAT",
+                    {"default": 2.0, "min": 0.5, "max": 8.0, "step": 0.25},
+                ),
+                "max_retries": (
+                    "INT",
+                    {"default": 3, "min": 0, "max": 5, "step": 1},
+                ),
+            },
+        }
+
+    def decode(
+        self,
+        samples: Any,
+        vae: Any,
+        strategy: str = "auto",
+        vram_reserve_gb: float = 2.0,
+        max_retries: int = 3,
+    ):
+        from orbit_x2v.vae_scheduler import execute_fast_vae_decode
+
+        res = execute_fast_vae_decode(
+            vae,
+            samples,
+            strategy=str(strategy),
+            vram_reserve_gb=float(vram_reserve_gb),
+            max_retries=int(max_retries),
+        )
+        sel = res.selected_candidate
+        info = {
+            "capability": {
+                "family_kind": res.capability.family_kind,
+                "supports_tiling": res.capability.supports_tiling,
+                "handles_internal_tiling": res.capability.handles_internal_tiling,
+                "spatial_compression": res.capability.spatial_compression,
+                "temporal_compression": res.capability.temporal_compression,
+                "model_class": res.capability.model_class,
+            },
+            "selected": {
+                "mode": sel.mode,
+                "tile_px": sel.tile_px,
+                "temporal_frames": sel.temporal_frames,
+                "tile_xy_lat": sel.tile_xy_lat,
+                "tile_t_lat": sel.tile_t_lat,
+                "estimated_gib": round(sel.estimated_bytes / float(1024**3), 3),
+                "reason": sel.reason,
+            },
+            "oom_retries": res.oom_retries,
+            "elapsed_s": res.elapsed_s,
+            "peak_vram_gib": res.peak_vram_gib,
+            "was_nested_av": res.was_nested_av,
+            "perf_line": res.perf_line,
+            "images_shape": [int(x) for x in res.images.shape],
+            "attempts": res.attempted_candidates,
+        }
+        return (res.images, json.dumps(info, indent=2, ensure_ascii=False))
+
+
 NODE_CLASS_MAPPINGS = {
     "OrbitX2VLingBotLoader": OrbitX2VLingBotLoader,
     "OrbitX2VLingBotSampler": OrbitX2VLingBotSampler,
@@ -5293,6 +5374,7 @@ NODE_CLASS_MAPPINGS = {
     "OrbitX2VLoRALoader": OrbitX2VLoRALoader,
     "OrbitX2VApplyPiH3Adapter": OrbitX2VApplyPiH3Adapter,
     "OrbitX2VApplyFastH3Preset": OrbitX2VApplyFastH3Preset,
+    "OrbitX2VFastVAEDecode": OrbitX2VFastVAEDecode,
     "OrbitX2VMagi2Planner": OrbitX2VMagi2Planner,
     "OrbitX2VHardwareProbe": OrbitX2VHardwareProbe,
 }
@@ -5307,6 +5389,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "OrbitX2VLoRALoader": "OrbitX2V LoRA Loader (Universal / Quantized)",
     "OrbitX2VApplyPiH3Adapter": "OrbitX2V Apply pi-H3 Adapter (2/4-Step + DWD)",
     "OrbitX2VApplyFastH3Preset": "OrbitX2V Apply FastH3 / Omni Preset",
+    "OrbitX2VFastVAEDecode": "OrbitX2V Fast VAE Decode (Adaptive)",
     "OrbitX2VMagi2Planner": "OrbitX2V MAGI-2 114B Planner (CPU)",
     "OrbitX2VHardwareProbe": "OrbitX2V Hardware Probe",
 }

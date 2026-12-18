@@ -1,0 +1,110 @@
+{
+  "last_node_id": 8,
+  "last_link_id": 7,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "VAELoader",
+      "pos": [40, 80],
+      "size": [360, 60],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [{"name": "VAE", "type": "VAE", "links": [1]}],
+      "title": "Full-Fidelity Video VAE (Final Render)",
+      "properties": {"Node name for S&R": "VAELoader"},
+      "widgets_values": ["ltx-2.5-video-vae-bf16.safetensors"]
+    },
+    {
+      "id": 2,
+      "type": "VAELoader",
+      "pos": [40, 200],
+      "size": [360, 60],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [{"name": "VAE", "type": "VAE", "links": [2]}],
+      "title": "Community Tiny Approx VAE (vae_approx/taeltx_2 or taeh3)",
+      "properties": {"Node name for S&R": "VAELoader"},
+      "widgets_values": ["taeltx_2.safetensors"]
+    },
+    {
+      "id": 3,
+      "type": "OrbitX2VFastVAEDecode",
+      "pos": [480, 60],
+      "size": [380, 170],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [
+        {"name": "samples", "type": "LATENT", "link": 5},
+        {"name": "vae", "type": "VAE", "link": 1}
+      ],
+      "outputs": [
+        {"name": "images", "type": "IMAGE", "links": [3]},
+        {"name": "decode_info_json", "type": "STRING", "links": [6]}
+      ],
+      "title": "OrbitX2V Fast VAE Decode (Adaptive Final)",
+      "properties": {"Node name for S&R": "OrbitX2VFastVAEDecode"},
+      "widgets_values": ["auto", 2.0, 3]
+    },
+    {
+      "id": 4,
+      "type": "OrbitX2VFastVAEDecode",
+      "pos": [480, 280],
+      "size": [380, 170],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [
+        {"name": "samples", "type": "LATENT", "link": 7},
+        {"name": "vae", "type": "VAE", "link": 2}
+      ],
+      "outputs": [
+        {"name": "images", "type": "IMAGE", "links": [4]},
+        {"name": "decode_info_json", "type": "STRING", "links": null}
+      ],
+      "title": "OrbitX2V Fast Preview Branch (Approx Direct)",
+      "properties": {"Node name for S&R": "OrbitX2VFastVAEDecode"},
+      "widgets_values": ["auto", 2.0, 1]
+    },
+    {
+      "id": 5,
+      "type": "PreviewImage",
+      "pos": [920, 280],
+      "size": [300, 240],
+      "flags": {},
+      "order": 4,
+      "mode": 0,
+      "inputs": [{"name": "images", "type": "IMAGE", "link": 4}],
+      "outputs": [],
+      "title": "Fast Approx Preview Frames",
+      "properties": {"Node name for S&R": "PreviewImage"}
+    },
+    {
+      "id": 6,
+      "type": "PreviewImage",
+      "pos": [920, 40],
+      "size": [300, 200],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [{"name": "images", "type": "IMAGE", "link": 3}],
+      "outputs": [],
+      "title": "Full-Fidelity Final Frames",
+      "properties": {"Node name for S&R": "PreviewImage"}
+    }
+  ],
+  "links": [
+    [1, 1, 0, 3, 1, "VAE"],
+    [2, 2, 0, 4, 1, "VAE"],
+    [3, 3, 0, 6, 0, "IMAGE"],
+    [4, 4, 0, 5, 0, "IMAGE"]
+  ],
+  "groups": [],
+  "config": {},
+  "extra": {"note": "Connect sampled LATENT output to both OrbitX2VFastVAEDecode nodes (links 5 and 7). Mute the Full-Fidelity branch while iterating seeds, then unmute for lossless adaptive decode."},
+  "version": 0.4
+}

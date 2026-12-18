@@ -55,6 +55,7 @@ def test_node_mappings_and_hf_mirror_schema() -> None:
         "OrbitX2VLoRALoader",
         "OrbitX2VApplyPiH3Adapter",
         "OrbitX2VApplyFastH3Preset",
+        "OrbitX2VFastVAEDecode",
         "OrbitX2VMagi2Planner",
         "OrbitX2VHardwareProbe",
     }
