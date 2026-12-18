@@ -125,6 +125,7 @@ jobs:
             --require-cpu-torch
           COMFYUI_ROOT="$COMFY_DIR" PYTHONPATH="$COMFY_DIR" "$PY" -m pytest -q -rs \
             tests/test_native_lora_bypass_regression.py \
+            tests/test_fast_vae_decode.py \
             tests/test_comfyui_contracts.py \
             tests/test_lifecycle.py \
             tests/test_v06_comfy_contracts.py \
@@ -156,7 +157,8 @@ jobs:
           @("python313.zip", ".", $site, "import site") | Set-Content "$dir\python313._pth" -Encoding utf8NoBOM
           $env:PYTHONPATH = ""
           & "$dir\python.exe" -c "import sys; assert sys.flags.isolated and sys.version_info[:2] == (3, 13)"
-          & "$dir\python.exe" ci/verify_real_comfyui.py --comfyui-dir "$env:RUNNER_TEMP\ComfyUI" --node-dir "$env:RUNNER_TEMP\ComfyUI\custom_nodes\ComfyUI-OrbitX2V" --report-out "$env:RUNNER_TEMP\portable.json" --channel "${{ matrix.channel }}" --sha "${{ steps.resolve.outputs.sha }}" --require-cpu-torch
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\reports" | Out-Null
+          & "$dir\python.exe" ci/verify_real_comfyui.py --comfyui-dir "$env:RUNNER_TEMP\ComfyUI" --node-dir "$env:RUNNER_TEMP\ComfyUI\custom_nodes\ComfyUI-OrbitX2V" --report-out "$env:RUNNER_TEMP\reports\portable-${{ matrix.channel }}-${{ matrix.os }}-py${{ matrix.python }}.json" --channel "${{ matrix.channel }}" --sha "${{ steps.resolve.outputs.sha }}" --require-cpu-torch
 
       - name: Record failed probe including setup and portable failures
         if: failure()

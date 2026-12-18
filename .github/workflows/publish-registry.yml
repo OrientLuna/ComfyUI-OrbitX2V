@@ -27,6 +27,15 @@ jobs:
         run: |
           if [[ "${{ github.ref_type }}" == "tag" ]]; then
             python ci/check_version.py --tag "$GITHUB_REF_NAME"
+            python - <<'PY' "$GITHUB_REF_NAME"
+          import json, sys, urllib.request
+          ver = sys.argv[1].lstrip("v")
+          url = f"https://pypi.org/pypi/orbit-x2v/{ver}/json"
+          with urllib.request.urlopen(url, timeout=20) as resp:
+              data = json.load(resp)
+          assert data["info"]["version"] == ver, f"PyPI orbit-x2v {ver} missing!"
+          print(f"Verified PyPI live release orbit-x2v=={ver}")
+          PY
           else
             python ci/check_version.py
           fi
@@ -45,12 +54,12 @@ jobs:
     name: Publish Custom Node to Comfy Registry
     needs: [check-version, gate-unit, gate-comfyui]
     runs-on: ubuntu-24.04
-    if: github.repository_owner == 'OrientLuna'
+    if: github.repository_owner == 'OrientLuna' && github.ref_type == 'tag'
     steps:
       - name: Check out code
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Publish to Comfy Registry
-        uses: Comfy-Org/publish-node-action@main
+        uses: Comfy-Org/publish-node-action@d2366e7abb6ab16f3bb03e3520ae25c8cf749bc9 # main
         with:
           personal_access_token: ${{ secrets.REGISTRY_ACCESS_TOKEN }}

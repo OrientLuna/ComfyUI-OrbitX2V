@@ -74,3 +74,57 @@ def test_fast_vae_node_registered_and_executes_with_telemetry() -> None:
     assert info["selected"]["mode"] == "tiled"
     assert info["selected"]["tile_px"] == 1536
     assert info["oom_retries"] == 0
+
+
+def test_fast_vae_node_oom_backoff_succeeds_on_smaller_tile() -> None:
+    nodes_mod = _load_nodes()
+
+    class _VideoVAE:
+        pass
+
+    class _Patcher:
+        current_device = "cpu"
+
+        def get_free_memory(self, _d):
+            return int(12.0 * (1024**3))
+
+        def model_size(self):
+            return int(1.4 * (1024**3))
+
+    attempts: list[tuple[int, int]] = []
+
+    class _Vae:
+        first_stage_model = _VideoVAE()
+        handles_tiling = False
+        latent_dim = 3
+        latent_channels = 128
+        device = "cuda:0"
+        output_device = torch.device("cpu")
+        vae_dtype = torch.bfloat16
+        patcher = _Patcher()
+
+        def spacial_compression_decode(self):
+            return 32
+
+        def temporal_compression_decode(self):
+            return 8
+
+        def memory_used_decode(self, shape, _dtype):
+            return int(1200 * shape[2] * shape[3] * shape[4] * (8 * 8 * 8) * 2)
+
+        def decode(self, samples):
+            raise RuntimeError("CUDA out of memory")
+
+        def decode_tiled(self, samples, tile_x=512, temporal_size=32, **_kw):
+            attempts.append((int(tile_x), int(temporal_size)))
+            if len(attempts) == 1:
+                raise RuntimeError("CUDA out of memory")
+            return torch.zeros((1, 65, 896, 1536, 3), dtype=torch.float32)
+
+    node = nodes_mod.OrbitX2VFastVAEDecode()
+    imgs, info_s = node.decode({"samples": torch.zeros((1, 128, 9, 28, 48))}, _Vae(), strategy="auto", max_retries=3)
+    info = json.loads(info_s)
+    assert len(attempts) == 2
+    assert attempts[1][0] <= attempts[0][0]
+    assert info["oom_retries"] == 1
+    assert tuple(imgs.shape) == (65, 896, 1536, 3)

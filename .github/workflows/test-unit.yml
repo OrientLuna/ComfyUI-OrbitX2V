@@ -65,7 +65,7 @@ jobs:
               MARKER_ARGS=(-m "$FILTER_EXPR")
             fi
           fi
-          "$PY" -m pytest -q -rs "${MARKER_ARGS[@]}" tests/test_nodes_cpu.py tests/test_comfyui_contracts.py tests/test_lifecycle.py tests/test_v06_comfy_contracts.py tests/test_v06_ownership_routing.py --junitxml=junit-nodes.xml
+          "$PY" -m pytest -q -rs "${MARKER_ARGS[@]}" tests/test_nodes_cpu.py tests/test_fast_vae_decode.py tests/test_comfyui_contracts.py tests/test_lifecycle.py tests/test_v06_comfy_contracts.py tests/test_v06_ownership_routing.py --junitxml=junit-nodes.xml
 
       - name: Upload JUnit report
         if: always()
@@ -120,5 +120,10 @@ jobs:
           test -n "$ENGINE_FLOOR"
           uv pip install --python "$PY" --index-url https://download.pytorch.org/whl/cpu torch
           uv pip install --python "$PY" -r requirements.txt "orbit-x2v==${ENGINE_FLOOR}" pytest
-          "$PY" -c "import importlib.metadata as m; assert m.version('orbit-x2v') == '${ENGINE_FLOOR}'"
-          "$PY" -m pytest -q -rs -m "not requires_orbit_v057 and not requires_orbit_v060" tests/test_nodes_cpu.py tests/test_comfyui_contracts.py tests/test_lifecycle.py tests/test_v06_comfy_contracts.py tests/test_v06_ownership_routing.py
+          "$PY" -c "import importlib.metadata as m, orbit_x2v.vae_scheduler, orbit_x2v.perf_telemetry; assert m.version('orbit-x2v') == '${ENGINE_FLOOR}'"
+          FLOOR_FILTER=$("$PY" -c "import importlib.metadata as m; from packaging.version import Version; v = Version(m.version('orbit-x2v')); print('not requires_orbit_v057 and not requires_orbit_v060' if v < Version('0.5.7') else ('not requires_orbit_v060' if v < Version('0.6.0') else ''))")
+          FLOOR_ARGS=()
+          if [ -n "$FLOOR_FILTER" ]; then
+            FLOOR_ARGS=(-m "$FLOOR_FILTER")
+          fi
+          "$PY" -m pytest -q -rs "${FLOOR_ARGS[@]}" tests/test_nodes_cpu.py tests/test_fast_vae_decode.py tests/test_comfyui_contracts.py tests/test_lifecycle.py tests/test_v06_comfy_contracts.py tests/test_v06_ownership_routing.py
