@@ -1857,12 +1857,14 @@ def _apply_h3_exec_options(
     if bool(exec_opts.get("sage_fp8_attention", False)):
         from orbit_x2v.dense.fast_attention import install_dense_sage_fp8
 
-        install_dense_sage_fp8(model_patcher)
+        model_patcher._orbit_sage_handle = install_dense_sage_fp8(model_patcher)
     step_cache_thresh = float(exec_opts.get("step_cache_thresh", 0.0) or 0.0)
     if step_cache_thresh > 0.0:
         from orbit_x2v.dense.step_cache import install_dense_step_cache
 
         handle = install_dense_step_cache(model_patcher, thresh=step_cache_thresh)
+        if hasattr(handle, "auto_distilled_guard"):
+            handle.auto_distilled_guard = True
         model_patcher._orbit_step_cache = handle
         dm = getattr(getattr(model_patcher, "model", None), "diffusion_model", None)
         if dm is not None and (callable(getattr(dm, "forward_vace", None)) or bool(getattr(dm, "vace_blocks", None))):
@@ -3676,9 +3678,19 @@ def _load_dit_model_common(
         if will_apply_sage:
             from orbit_x2v.dense.fast_attention import install_dense_sage_fp8
 
-            install_dense_sage_fp8(model_patcher)
-            sage_applied = True
+            sage_handle = install_dense_sage_fp8(model_patcher)
+            model_patcher._orbit_sage_handle = sage_handle
+            sage_applied = bool(getattr(sage_handle, "static_fallback", "none") == "none")
         else:
+            from orbit_x2v.perf_telemetry import emit_perf_line
+
+            emit_perf_line(
+                "attention",
+                fast_path=False,
+                backend="native_sdpa",
+                fallback=f"family_policy:{detected_family}",
+                patched_blocks=0,
+            )
             logging.info(
                 "%s skipped MiniMax-H3 SageFP8 attention install for generic family '%s'.",
                 caller_name,
@@ -3692,6 +3704,8 @@ def _load_dit_model_common(
         from orbit_x2v.dense.step_cache import install_dense_step_cache
 
         sc_handle = install_dense_step_cache(model_patcher, thresh=float(step_cache_thresh))
+        if hasattr(sc_handle, "auto_distilled_guard"):
+            sc_handle.auto_distilled_guard = True
         model_patcher._orbit_step_cache = sc_handle
         dense_hook_active = callable(getattr(dm, "_run_blocks", None))
         step_cache_mode = "hook" if dense_hook_active else "adapter_helper"
