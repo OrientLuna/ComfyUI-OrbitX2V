@@ -1,5 +1,16 @@
 # ComfyUI-OrbitX2V
 
+## v0.6.1 — 2026-12-18
+
+- **Adaptive Budget-Aware `OrbitX2VFastVAEDecode` Node & Dual Preview Workflow (`nodes.py`, `example_workflows/ui/orbitx2v_fast_vae_dual_preview.json`)**:
+  - Added the `OrbitX2VFastVAEDecode` node (`auto` / `prefer_full_spatial` / `whole_clip` / `low_vram`, `vram_reserve_gb`, `max_retries`) backed by `orbit_x2v.vae_scheduler`, outputting `images` and rich JSON diagnostics (`decode_info_json`) alongside single-line `[orbit:perf]` telemetry.
+  - Added Swiss Aperture light/dark vector branding (`assets/brand/`) and refreshed EN/ZH READMEs with `v0.6.1` FastVAE (`-28.9%` LTX-2.5 / `3.60×` H3 INT8-ConvRot) & Zero-Repack Multi-LoRA NVFP4 highlights.
+  - Minimum engine compatibility floor remains `orbit-x2v >= 0.5.4.1`; pair with **`orbit-x2v >= 0.6.1`** for `OrbitX2VFastVAEDecode` and `[orbit:perf]` telemetry.
+
+- **自适应预算 `OrbitX2VFastVAEDecode` 节点与双预览工作流（`nodes.py`、`example_workflows/ui/orbitx2v_fast_vae_dual_preview.json`）**：
+  - 新增 `OrbitX2VFastVAEDecode` 节点（支持 `auto` / `prefer_full_spatial` / `whole_clip` / `low_vram` 策略、`vram_reserve_gb` 与 `max_retries` 阶梯退避），输出解码图像与 `decode_info_json` 并打印 `[orbit:perf]` 零静默回退遥测。
+  - 引入瑞士工业镜头风矢量 SVG 品牌标识（`assets/brand/`）并重构中英文 README 与效果演示区。最低引擎下限保持 `orbit-x2v >= 0.5.4.1`，建议搭配 **`orbit-x2v >= 0.6.1`** 使用完整 `v0.6.1` 特性。
+
 ## v0.6.0 — 2026-12-17
 
 - **Ownership-Routed Residency & Single-Load Bypass (`orbit_lifecycle.py`, `nodes.py`)**:
