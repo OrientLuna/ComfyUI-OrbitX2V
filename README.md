@@ -7,10 +7,10 @@
 
   <h2>OrbitX2V for ComfyUI</h2>
 
-  <p><strong>Run large video models directly in ComfyUI.</strong></p>
+  <p><strong>Run large video models directly in ComfyUI — up to 1.72× faster.</strong></p>
 
   <p>
-    <a href="CHANGELOG.md">v0.6.1</a>
+    <a href="CHANGELOG.md">v0.7.0</a>
     &nbsp;·&nbsp;
     <a href="#quickstart">Install</a>
     &nbsp;·&nbsp;
@@ -18,25 +18,38 @@
     &nbsp;·&nbsp;
     <a href="README_zh.md">简体中文</a>
   </p>
+
+  <a href="#benchmarks">
+    <picture>
+      <source media="(prefers-color-scheme: light)" srcset="assets/brand/hero_v070_light.png">
+      <source media="(prefers-color-scheme: dark)" srcset="assets/brand/hero_v070_dark.png">
+      <img src="assets/brand/hero_v070_dark.png"
+           width="840"
+           alt="Physical 10 GB GPU floor and 1.72x E2E speedup on RTX 5060 Ti in OrbitX2V v0.7.0">
+    </picture>
+  </a>
 </div>
 
-- **Automatic VRAM management.** Keep `ownership_mode="auto"` to let ComfyUI manage weights when they fit, or stream blocks when memory is tight down to 10 GB GPUs.
-- **Adaptive OOM-safe VAE decoding.** Drop in `OrbitX2VFastVAEDecode` to prioritize full-spatial temporal chunking over tiny spatial tiles with automatic OOM backoff.
+- **Runs end-to-end down to 10 GB VRAM.** Keep `ownership_mode="auto"` to let ComfyUI manage weights when they fit, or switch automatically to block streaming (verified on physical 10 GB GPUs across HunyuanVideo 1.5, Wan2.2 A14B, and MiniMini-H3).
+- **Built for RTX 30 / 40 / 50 series &amp; UMA, with one-toggle speedup.** Every CUDA GPU benefits from audio-guarded `step_cache_thresh` and `OrbitX2VFastVAEDecode`; RTX 50 series GPUs additionally unlock `sage_fp8_attention` for up to 1.72× E2E speedup, while 4–8 step distilled checkpoints are guarded automatically.
 
 <a id="demos"></a>
 
 ## Demos
 
-### Stack two LoRAs on a 4-bit model: no OOM, 3.7% latency cost
+### One RTX 5060 Ti (16 GB) across the full MiniMax-H3 derivative family
 
-Conventional LoRA loaders often dequantize 4-bit / NVFP4 weights back to BF16 (spiking VRAM until OOM) or require offline merging. OrbitX2V stacks multiple LoRAs dynamically right on quantized layers with essentially flat VRAM (MiniMini-H3-NVFP4 · RTX 5060 Ti · 16 GB):
-
-| Base Model | +2 Stacked LoRAs |
+| MiniMini-H3-FL2VA NVFP4 (First-Last Audio-Video) | MiniMini-H3-Ref2VA NVFP4 (Character Ref + Dialogue) |
 | :---: | :---: |
-| <img src="assets/gifs/v061_h3_nvfp4_base.gif" width="400" alt="NVFP4 Base Model"> | <img src="assets/gifs/v061_h3_nvfp4_2lora.gif" width="400" alt="NVFP4 Stacked LoRAs"> |
-| 246.37 s · 12.11 GiB | **255.46 s · 12.03 GiB** |
+| <img src="assets/gifs/v070_scene_d_v070.gif" width="400" alt="MiniMini-H3-FL2VA Coastal Viaduct Dawn"> | <img src="assets/gifs/v070_scene_e_sunrise_terminal.gif" width="400" alt="MiniMini-H3-Ref2VA Morning Terminal Dialogue"> |
+| **161.28 s (1.72× E2E · 28.42 dB)** — 20-step fast stack | **166.07 s (1.67× E2E · 6 audio vetoes)** — English lip-sync |
 
-[More model demos & visual comparisons →](https://github.com/OrientLuna/OrbitX2V#demos)
+| FastH3-Omni (8-Step Distilled Audio-Video) | MiniMini-H3-NVFP4 + 2 LoRAs (Zero-Repack Stack) |
+| :---: | :---: |
+| <img src="assets/gifs/v070_fasth3_8step_dawn.gif" width="400" alt="FastH3-Omni 8-Step Guarded Output"> | <img src="assets/gifs/v061_h3_nvfp4_2lora.gif" width="400" alt="NVFP4 Zero-Repack 2-LoRA Stack"> |
+| **108.25 s · 124 frames** — VSA &amp; short-step auto-guarded | **12.03 GiB flat (+3.7% latency)** — 2 LoRAs, 0 BF16 dequant |
+
+The same node suite also includes **Regen2K 1080p 3-step refinement** and **pi-H3 DWD low-VRAM acceleration** (**8.40 GiB** E2E on a physical 10 GB GPU); [view baseline parity &amp; multi-family benchmarks →](https://github.com/OrientLuna/OrbitX2V#demos)
 
 <a id="quickstart"></a>
 
@@ -94,7 +107,7 @@ Keep default settings on first run; if you ever need to trace backend selection 
 
 <a id="hardware-weights"></a>
 
-## Supported Models & Hardware
+## Supported Models &amp; Hardware
 
 | VRAM | Verified Models &amp; Floor Examples |
 | :--- | :--- |
@@ -114,10 +127,12 @@ Keep default settings on first run; if you ever need to trace backend selection 
 RTX 5060 Ti · 16 GB
 
 | Benchmark | Baseline | Optimized | Change |
-| :--- | ---: | ---: | ---: |
-| LTX-2.5 22B VAE decode | 39.93 s | 28.40 s | **28.9% faster (VRAM −41.6%)** |
-| MiniMax-H3 VAE decode | 13.85 s | 3.85 s | **3.60× (VRAM −54.3%)** |
-| Quantized 2-LoRA stack | 246.37 s | 255.46 s | **+3.7% latency (0 dequant)** |
+| :--- | ---: | ---: | :--- |
+| MiniMini-H3 NVFP4 E2E (Scene D) | 276.89 s | **161.28 s** | **1.72× E2E (−41.8%, 28.42 dB)** |
+| MiniMini-H3 NVFP4 A+V (Scene E) | 276.93 s | **166.07 s** | **1.67× E2E (6 audio vetoes)** |
+| LTX-2.5 22B VAE decode | 39.93 s | **28.40 s** | **28.9% faster (VRAM −41.6%)** |
+| MiniMax-H3 VAE decode | 13.85 s | **3.85 s** | **3.60× (VRAM −54.3%)** |
+| Quantized 2-LoRA stack | 246.37 s | **255.46 s** | **+3.7% latency (0 dequant)** |
 
 [Full low-VRAM floor, tight host RAM &amp; PSNR tables →](https://github.com/OrientLuna/OrbitX2V#benchmarks)
 
@@ -138,9 +153,9 @@ Inspect `memory.residency_owner` in `model_info_json`.
 
 Use JSONs from `example_workflows/ui/` in the UI; files under `example_workflows/api/` are for API prompts.
 
-**Missing the Fast VAE node?**
+**SageFP8 or StepCache did not skip steps on FastH3-Omni?**
 
-Confirm both `ComfyUI-OrbitX2V` and `orbit-x2v` are updated to `v0.6.1` (`orbit-x2v >= 0.6.1`) and restart ComfyUI.
+That is intentional: `vsa_gate_active` and short-step distilled guards automatically protect 4–8 step checkpoints from quality degradation. Confirm both `ComfyUI-OrbitX2V` and `orbit-x2v` are on `v0.7.0` and restart ComfyUI.
 
 </details>
 

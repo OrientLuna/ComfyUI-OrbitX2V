@@ -1,5 +1,16 @@
 # ComfyUI-OrbitX2V
 
+## v0.7.0 — 2026-12-18
+
+- **SM120 `SageFP8` Attention Toggle & Auto Distilled `StepCache` Guard (`nodes.py`, `orbit_lifecycle.py`)**:
+  - Exposed `sage_fp8_attention` and `step_cache_thresh` across `OrbitX2VLoadDiT` and `OrbitX2VLoadH3UNET`, routing MiniMax-H3 runs through Blackwell SM120 FP8 attention and audio-drift-guarded StepCache while keeping VSA-gated distilled checkpoints (`FastH3-Omni`) and generic families (`ltx2_av_dit`) protected from accidental quality regressions.
+  - Verified full RTX 5060 Ti Scene D (`MiniMini-H3-FL2VA NVFP4`, `276.89 s → 161.28 s`, **`1.72×` E2E**, `28.42 dB` PSNR) and Scene E (`Ref2VA` A+V dialogue, `276.93 s → 166.07 s`, **`1.67×` E2E**, `6 audio_vetoes`) end-to-end with `[orbit:perf]` single-line telemetry and `+0.000 MiB` cleanup delta.
+  - Updated dual-theme hero banners and a 2×2 MiniMax-H3 family GIF demo grid (`assets/gifs/v070_*.gif`). Unified minimum engine dependency floor at **`orbit-x2v >= 0.6.1`** (`OrbitX2VFastVAEDecode` + `[orbit:perf]`), and recommend **`orbit-x2v >= 0.7.0`** for `SageFP8`, `audio_drift_guard`, and automatic distilled StepCache protection.
+
+- **SM120 `SageFP8` 注意力开关与蒸馏模型 `StepCache` 自动防护（`nodes.py`、`orbit_lifecycle.py`）**：
+  - 在 `OrbitX2VLoadDiT` 与 `OrbitX2VLoadH3UNET` 接入 `sage_fp8_attention` 及受 `distilled_short_step_guard` 保护的 `step_cache_thresh`，为 Blackwell 显卡开启 `SageFP8` + 音画双流保护 `StepCache`，同时自动隔离 VSA 门控蒸馏模型（`FastH3-Omni`）及保守家族（`ltx2_av_dit`）。
+  - 完成 RTX 5060 Ti Scene D（`276.89 s → 161.28 s`，端到端 **`1.72×`**，`28.42 dB` PSNR）与 Scene E（音画对话 **`1.67×`**、`6` 次防漂移否决）端到端闭环实测与 `+0.000 MiB` 卸载验证，并在 README 新增 MiniMax-H3 衍生家族 2×2 场景对比。最低引擎依赖已统一提升至 **`orbit-x2v >= 0.6.1`**，建议搭配 **`orbit-x2v >= 0.7.0`**。
+
 ## v0.6.1 — 2026-12-18
 
 - **Adaptive Budget-Aware `OrbitX2VFastVAEDecode` Node & Dual Preview Workflow (`nodes.py`, `example_workflows/ui/orbitx2v_fast_vae_dual_preview.json`)**:
