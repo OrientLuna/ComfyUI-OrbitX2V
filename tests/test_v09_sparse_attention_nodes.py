@@ -101,8 +101,9 @@ def test_apply_h3_exec_opts_installs_sparse_attention(monkeypatch):
     assert hasattr(patcher, "_orbit_sage_handle")
 
 
-def test_apply_fasth3_preset_accepts_vsa2():
+def test_apply_fasth3_preset_accepts_vsa2(monkeypatch):
     mod = _load_nodes_module()
+    import orbit_x2v.kernels_vsa as kvsa
 
     class _FakeDM:
         _orbit_ckpt_path = "fasth3_omni.safetensors"
@@ -124,9 +125,19 @@ def test_apply_fasth3_preset_accepts_vsa2():
             return _FakeSampling()
 
     node = mod.OrbitX2VApplyFastH3Preset()
+
+    monkeypatch.setattr(kvsa, "is_vsa2_attn_available", lambda: True)
     _, _, _, guidance, info_raw = node.apply_fasth3(_FakeModel(), variant="omni_8step", attention_backend="vsa2")
     info = json.loads(info_raw)
     assert guidance == 1.0
     assert info["attention_backend"] == "vsa2"
     assert info["has_vsa_gates"] is True
     assert any("experimental" in w for w in info["warnings"])
+
+    monkeypatch.setattr(kvsa, "is_vsa2_attn_available", lambda: False)
+    _, _, _, guidance_fb, info_fb_raw = node.apply_fasth3(_FakeModel(), variant="omni_8step", attention_backend="vsa2")
+    info_fb = json.loads(info_fb_raw)
+    assert guidance_fb == 1.0
+    assert info_fb["attention_backend"] == "dense"
+    assert info_fb["has_vsa_gates"] is True
+    assert any("unavailable" in w for w in info_fb["warnings"])
