@@ -102,6 +102,7 @@ V07_NODE_CONTRACT = {
         "optional_keys": [
             "parallel_workers", "mlp_chunk_size", "runtime_paradigm",
             "keep_gpu_blocks", "sage_fp8_attention", "step_cache_thresh", "ownership_mode",
+            "sparse_attention",
         ],
     },
     "OrbitX2VLoadH3UNET": {
@@ -112,6 +113,7 @@ V07_NODE_CONTRACT = {
         "optional_keys": [
             "parallel_workers", "mlp_chunk_size", "runtime_paradigm",
             "keep_gpu_blocks", "sage_fp8_attention", "step_cache_thresh", "ownership_mode",
+            "sparse_attention",
         ],
     },
     "OrbitX2VLoadTextEncoder": {

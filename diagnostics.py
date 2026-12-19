@@ -125,6 +125,7 @@ def build_model_info_v2(
     quantization: dict[str, Any] | None = None,
     memory: dict[str, Any] | None = None,
     multilora_overhead: Mapping[str, Any] | None = None,
+    attention: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble backwards-compatible v1 + structured schema_version=2 model_info payload."""
     step_cache_requested = float(step_cache_thresh) > 0.0
@@ -176,4 +177,6 @@ def build_model_info_v2(
     }
     if multilora_overhead is not None:
         payload["multilora"] = dict(multilora_overhead)
+    if attention is not None:
+        payload["attention"] = dict(attention)
     return payload

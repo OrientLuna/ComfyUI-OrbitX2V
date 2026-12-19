@@ -1841,11 +1841,41 @@ def _sync_native_comfy_patches_via_bypass(
     return intercepted, remaining, True
 
 
+_SPARSE_ATTENTION_MODES = ("none", "sol_attn", "sol_attn_fast", "sla", "vsa2")
+
+
+def _resolve_fast_attention_config(sparse_attention: str = "none", sage_fp8_attention: bool = False) -> dict[str, Any] | None:
+    """Resolve ComfyUI node inputs into `install_dense_fast_attention` kwargs."""
+    mode = str(sparse_attention or "none").strip().lower()
+    if mode not in _SPARSE_ATTENTION_MODES:
+        raise ValueError(f"Unsupported sparse_attention={sparse_attention!r}; expected one of {_SPARSE_ATTENTION_MODES}")
+    if mode == "none":
+        return {"backend": "sage_fp8"} if bool(sage_fp8_attention) else None
+    if mode == "sol_attn":
+        return {"backend": "sol_attn", "sol_tau": 1.0, "dense_blocks": (0, 1), "key_order_from": None}
+    if mode == "sol_attn_fast":
+        return {"backend": "sol_attn", "sol_tau": 1.5, "dense_blocks": (0, 1), "key_order_from": None}
+    if mode == "sla":
+        return {"backend": "sla", "sla_topk_ratio": 0.25, "dense_blocks": (0, 1), "key_order_from": None}
+    return {"backend": "vsa2", "vsa_topk": 16, "dense_blocks": (0, 1)}
+
+
+def _install_fast_attn_from_cfg(model_patcher: Any, cfg: dict[str, Any]) -> Any:
+    """Install fast/sparse attention onto a ModelPatcher using orbit_x2v."""
+    if str(cfg.get("backend", "sage_fp8")) == "sage_fp8":
+        from orbit_x2v.dense.fast_attention import install_dense_sage_fp8
+
+        return install_dense_sage_fp8(model_patcher)
+    from orbit_x2v.dense.fast_attention import install_dense_fast_attention
+
+    return install_dense_fast_attention(model_patcher, **cfg)
+
+
 def _apply_h3_exec_options(
     model_patcher: Any,
     exec_opts: dict[str, Any] | None,
 ) -> None:
-    """Apply saved OrbitX2V H3 execution options (chunked MLP, SageFP8, StepCache) onto a fresh patcher."""
+    """Apply saved OrbitX2V H3 execution options (chunked MLP, fast/sparse attention, StepCache) onto a fresh patcher."""
     if not exec_opts or model_patcher is None:
         return
     from orbit_x2v.dense.streaming import install_sequence_chunked_mlp
@@ -1854,7 +1884,10 @@ def _apply_h3_exec_options(
     paradigm = exec_opts.get("paradigm")
     if mlp_chunk_size > 0 and paradigm != "uma_resident":
         install_sequence_chunked_mlp(model_patcher, chunk_size=mlp_chunk_size)
-    if bool(exec_opts.get("sage_fp8_attention", False)):
+    fast_attn_cfg = exec_opts.get("fast_attn_cfg")
+    if isinstance(fast_attn_cfg, dict):
+        model_patcher._orbit_sage_handle = _install_fast_attn_from_cfg(model_patcher, fast_attn_cfg)
+    elif bool(exec_opts.get("sage_fp8_attention", False)):
         from orbit_x2v.dense.fast_attention import install_dense_sage_fp8
 
         model_patcher._orbit_sage_handle = install_dense_sage_fp8(model_patcher)
@@ -3384,6 +3417,7 @@ def _load_dit_model_common(
     sage_fp8_attention: bool = False,
     step_cache_thresh: float = 0.0,
     ownership_mode: str | None = None,
+    sparse_attention: str = "none",
     *,
     expect_h3: bool = True,
     caller_name: str = "OrbitX2VLoadH3UNET",
@@ -3535,11 +3569,16 @@ def _load_dit_model_common(
         block_bytes=(block_bytes if sum(block_bytes) > 0 else None),
         fixed_bytes=fixed_bytes,
     )
-    will_apply_sage = bool(sage_fp8_attention) and (expect_h3 or detected_family.startswith("minimax_h3"))
+    fast_attn_cfg = _resolve_fast_attention_config(sparse_attention, sage_fp8_attention)
+    is_h3_family = expect_h3 or detected_family.startswith("minimax_h3")
+    will_apply_fast_attn = fast_attn_cfg is not None and is_h3_family
+    will_apply_sage = will_apply_fast_attn and str(fast_attn_cfg.get("backend")) == "sage_fp8"
     exec_opts = {
         "mlp_chunk_size": int(mlp_chunk_size),
         "paradigm": policy.paradigm,
         "sage_fp8_attention": will_apply_sage,
+        "sparse_attention": str(sparse_attention or "none").strip().lower(),
+        "fast_attn_cfg": (dict(fast_attn_cfg) if will_apply_fast_attn and fast_attn_cfg is not None else None),
         "step_cache_thresh": float(step_cache_thresh),
         "vram_gb": float(vram_gb),
         "keep_was_auto": bool(req_keep == "auto"),
@@ -3674,16 +3713,25 @@ def _load_dit_model_common(
     }
 
     sage_applied = False
-    if bool(sage_fp8_attention):
-        if will_apply_sage:
-            from orbit_x2v.dense.fast_attention import install_dense_sage_fp8
-
-            sage_handle = install_dense_sage_fp8(model_patcher)
-            model_patcher._orbit_sage_handle = sage_handle
-            sage_applied = bool(getattr(sage_handle, "static_fallback", "none") == "none")
+    attn_diag: dict[str, Any] = {
+        "requested": str(sparse_attention or "none").strip().lower(),
+        "backend": str(fast_attn_cfg.get("backend")) if fast_attn_cfg is not None else "native_sdpa",
+        "applied": False,
+        "static_fallback": "none",
+    }
+    if fast_attn_cfg is not None:
+        if will_apply_fast_attn:
+            attn_handle = _install_fast_attn_from_cfg(model_patcher, fast_attn_cfg)
+            model_patcher._orbit_sage_handle = attn_handle
+            static_fb = str(getattr(attn_handle, "static_fallback", "none") or "none")
+            attn_applied = static_fb == "none"
+            attn_diag["applied"] = attn_applied
+            attn_diag["static_fallback"] = static_fb
+            sage_applied = attn_applied and str(fast_attn_cfg.get("backend")) == "sage_fp8"
         else:
             from orbit_x2v.perf_telemetry import emit_perf_line
 
+            attn_diag["static_fallback"] = f"family_policy:{detected_family}"
             emit_perf_line(
                 "attention",
                 fast_path=False,
@@ -3692,8 +3740,9 @@ def _load_dit_model_common(
                 patched_blocks=0,
             )
             logging.info(
-                "%s skipped MiniMax-H3 SageFP8 attention install for generic family '%s'.",
+                "%s skipped MiniMax-H3 fast/sparse attention '%s' install for generic family '%s'.",
                 caller_name,
+                fast_attn_cfg.get("backend"),
                 detected_family,
             )
 
@@ -3789,6 +3838,7 @@ def _load_dit_model_common(
         structure=detected_structure_dict,
         quantization=detected_quant_dict,
         memory=memory_diag,
+        attention=attn_diag,
     )
     return model_patcher, info
 
@@ -3881,6 +3931,13 @@ def _dit_loader_input_types(default_example: str) -> dict[str, Any]:
                     "tooltip": "auto = OrbitX2V decides safely (native aimdo for verified unquantized/FP8, 2-slot streamer for quantized/tight-VRAM); native = delegate residency to ComfyUI ModelPatcher; streamed = force OrbitX2V 2-slot FixedSlotBlockStreamer.",
                 },
             ),
+            "sparse_attention": (
+                list(_SPARSE_ATTENTION_MODES),
+                {
+                    "default": "none",
+                    "tooltip": "Optional v0.9 sparse attention backend (overrides sage_fp8_attention when not 'none'; keeps blocks 0-1 dense). sol_attn (tau=1.0), sol_attn_fast (tau=1.5), sla (topk=0.25, no key-order), vsa2 (requires thw metadata).",
+                },
+            ),
         },
     }
 
@@ -3908,6 +3965,7 @@ class OrbitX2VLoadH3UNET:
         sage_fp8_attention: bool = False,
         step_cache_thresh: float = 0.0,
         ownership_mode: str = "auto",
+        sparse_attention: str = "none",
     ):
         model_patcher, _ = _load_dit_model_common(
             unet_name=unet_name,
@@ -3919,6 +3977,7 @@ class OrbitX2VLoadH3UNET:
             sage_fp8_attention=sage_fp8_attention,
             step_cache_thresh=step_cache_thresh,
             ownership_mode=(None if str(ownership_mode).strip().lower() == "auto" else ownership_mode),
+            sparse_attention=sparse_attention,
             expect_h3=True,
             caller_name="OrbitX2VLoadH3UNET",
         )
@@ -3948,6 +4007,7 @@ class OrbitX2VLoadDiT:
         sage_fp8_attention: bool = False,
         step_cache_thresh: float = 0.0,
         ownership_mode: str = "auto",
+        sparse_attention: str = "none",
     ):
         model_patcher, info = _load_dit_model_common(
             unet_name=unet_name,
@@ -3959,6 +4019,7 @@ class OrbitX2VLoadDiT:
             sage_fp8_attention=sage_fp8_attention,
             step_cache_thresh=step_cache_thresh,
             ownership_mode=(None if str(ownership_mode).strip().lower() == "auto" else ownership_mode),
+            sparse_attention=sparse_attention,
             expect_h3=False,
             caller_name="OrbitX2VLoadDiT",
         )
@@ -4974,7 +5035,7 @@ class OrbitX2VApplyFastH3Preset:
             "required": {
                 "model": ("MODEL",),
                 "variant": (["auto", "omni_8step", "preview_4step"], {"default": "auto"}),
-                "attention_backend": (["auto", "dense", "vsa"], {"default": "auto"}),
+                "attention_backend": (["auto", "dense", "vsa", "vsa2"], {"default": "auto"}),
                 "video_shift": ("FLOAT", {"default": 12.0, "min": 0.1, "max": 30.0, "step": 0.5}),
                 "audio_shift": ("FLOAT", {"default": 3.0, "min": 0.1, "max": 30.0, "step": 0.5}),
                 "steps_override": ("INT", {"default": 0, "min": 0, "max": 50}),
