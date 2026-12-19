@@ -51,11 +51,8 @@ def test_resolve_fast_attention_config_modes():
         "dense_blocks": (0, 1),
         "key_order_from": None,
     }
-    assert mod._resolve_fast_attention_config("vsa2", False) == {
-        "backend": "vsa2",
-        "vsa_topk": 16,
-        "dense_blocks": (0, 1),
-    }
+    with pytest.raises(ValueError, match="Unsupported sparse_attention"):
+        mod._resolve_fast_attention_config("vsa2", False)
     with pytest.raises(ValueError, match="Unsupported sparse_attention"):
         mod._resolve_fast_attention_config("bogus", False)
 
@@ -67,7 +64,7 @@ def test_load_dit_input_types_keeps_backward_compat():
     assert opt["sage_fp8_attention"][1]["default"] is False
     assert "sparse_attention" in opt
     choices, meta = opt["sparse_attention"]
-    assert choices == ["none", "sol_attn", "sol_attn_fast", "sla", "vsa2"]
+    assert choices == ["none", "sol_attn", "sol_attn_fast", "sla"]
     assert meta["default"] == "none"
 
     fasth3_req = mod.OrbitX2VApplyFastH3Preset.INPUT_TYPES()["required"]
@@ -132,3 +129,4 @@ def test_apply_fasth3_preset_accepts_vsa2():
     assert guidance == 1.0
     assert info["attention_backend"] == "vsa2"
     assert info["has_vsa_gates"] is True
+    assert any("experimental" in w for w in info["warnings"])

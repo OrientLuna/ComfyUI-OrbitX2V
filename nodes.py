@@ -1841,7 +1841,7 @@ def _sync_native_comfy_patches_via_bypass(
     return intercepted, remaining, True
 
 
-_SPARSE_ATTENTION_MODES = ("none", "sol_attn", "sol_attn_fast", "sla", "vsa2")
+_SPARSE_ATTENTION_MODES = ("none", "sol_attn", "sol_attn_fast", "sla")
 
 
 def _resolve_fast_attention_config(sparse_attention: str = "none", sage_fp8_attention: bool = False) -> dict[str, Any] | None:
@@ -1855,9 +1855,7 @@ def _resolve_fast_attention_config(sparse_attention: str = "none", sage_fp8_atte
         return {"backend": "sol_attn", "sol_tau": 1.0, "dense_blocks": (0, 1), "key_order_from": None}
     if mode == "sol_attn_fast":
         return {"backend": "sol_attn", "sol_tau": 1.5, "dense_blocks": (0, 1), "key_order_from": None}
-    if mode == "sla":
-        return {"backend": "sla", "sla_topk_ratio": 0.25, "dense_blocks": (0, 1), "key_order_from": None}
-    return {"backend": "vsa2", "vsa_topk": 16, "dense_blocks": (0, 1)}
+    return {"backend": "sla", "sla_topk_ratio": 0.25, "dense_blocks": (0, 1), "key_order_from": None}
 
 
 def _install_fast_attn_from_cfg(model_patcher: Any, cfg: dict[str, Any]) -> Any:
@@ -3935,7 +3933,7 @@ def _dit_loader_input_types(default_example: str) -> dict[str, Any]:
                 list(_SPARSE_ATTENTION_MODES),
                 {
                     "default": "none",
-                    "tooltip": "Optional v0.9 sparse attention backend (overrides sage_fp8_attention when not 'none'; keeps blocks 0-1 dense). sol_attn (tau=1.0), sol_attn_fast (tau=1.5), sla (topk=0.25, no key-order), vsa2 (requires thw metadata).",
+                    "tooltip": "Optional experimental v0.9 sparse attention backend (overrides sage_fp8_attention when not 'none'; keeps blocks 0-1 dense). Requires PyTorch cu130+ with comfy_kitchen CUDA backend.",
                 },
             ),
         },
@@ -5076,6 +5074,12 @@ class OrbitX2VApplyFastH3Preset:
             has_vsa = detected.has_vsa_gates if detected is not None else False
 
         eff_backend, attn_warn = resolve_fasth3_attention_backend(attention_backend, has_vsa_gates=has_vsa)
+        warnings_list = [attn_warn] if attn_warn else []
+        if eff_backend == "vsa2":
+            warnings_list.append(
+                "vsa2 is experimental and requires per-call THW/gate/token_order wiring in the runtime; "
+                "this preset node reports the resolved backend only and does not install a VSA2 patch."
+            )
         model_sampling = model.get_model_object("model_sampling")
         vid_sigmas, aud_sigmas = build_fasth3_sigmas(
             model_sampling,
@@ -5093,7 +5097,7 @@ class OrbitX2VApplyFastH3Preset:
             "audio_shift": float(audio_shift),
             "attention_backend": eff_backend,
             "has_vsa_gates": has_vsa,
-            "warnings": ([attn_warn] if attn_warn else []),
+            "warnings": warnings_list,
         }
         return (model, vid_sigmas, aud_sigmas, 1.0, json.dumps(info, indent=2, ensure_ascii=False))
 
