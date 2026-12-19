@@ -3714,7 +3714,7 @@ def _load_dit_model_common(
     attn_diag: dict[str, Any] = {
         "requested": str(sparse_attention or "none").strip().lower(),
         "backend": str(fast_attn_cfg.get("backend")) if fast_attn_cfg is not None else "native_sdpa",
-        "applied": False,
+        "hook_installed": False,
         "static_fallback": "none",
     }
     if fast_attn_cfg is not None:
@@ -3722,10 +3722,10 @@ def _load_dit_model_common(
             attn_handle = _install_fast_attn_from_cfg(model_patcher, fast_attn_cfg)
             model_patcher._orbit_sage_handle = attn_handle
             static_fb = str(getattr(attn_handle, "static_fallback", "none") or "none")
-            attn_applied = static_fb == "none"
-            attn_diag["applied"] = attn_applied
+            hook_installed = static_fb == "none"
+            attn_diag["hook_installed"] = hook_installed
             attn_diag["static_fallback"] = static_fb
-            sage_applied = attn_applied and str(fast_attn_cfg.get("backend")) == "sage_fp8"
+            sage_applied = hook_installed and str(fast_attn_cfg.get("backend")) == "sage_fp8"
         else:
             from orbit_x2v.perf_telemetry import emit_perf_line
 
