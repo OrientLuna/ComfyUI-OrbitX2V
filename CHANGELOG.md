@@ -1,5 +1,17 @@
 # ComfyUI-OrbitX2V
 
+## v0.8.0 — 2026-12-20
+
+- **Frozen 12-Node Contract Verification & Expanded CI Matrix (`tests/test_v07_node_contract_snapshot.py`, `.github/workflows/test-unit.yml`)**:
+  - Preserved all 12 public ComfyUI node contracts with zero breaking changes, backed by a frozen snapshot test added to both CI unit jobs.
+  - Verified live on `RTX 4090 D 24 GB` (`OrbitX2VFastVAEDecode`: `1.034–1.058 s`, `3.502 GiB`, `oom_retries=0`) and cross-platform CI.
+  - Minimum engine dependency floor remains **`orbit-x2v >= 0.6.1`**; **`orbit-x2v >= 0.8.0`** is recommended for the decoupled headless CLI, pixel TUI, Playbooks, and unified `[orbit:perf]` telemetry.
+
+- **12 个公开节点契约冻结验证与 CI 矩阵扩展（`tests/test_v07_node_contract_snapshot.py`、`.github/workflows/test-unit.yml`）**：
+  - 保持全部 12 个公开 ComfyUI 节点契约零破坏性变更，并将契约快照测试纳入 CI 双任务矩阵。
+  - 已在 `RTX 4090 D 24 GB` 实机端到端回归通过（`OrbitX2VFastVAEDecode`：`1.034–1.058 s`，`3.502 GiB`，`oom_retries=0`）。
+  - 最低引擎依赖下限保持 **`orbit-x2v >= 0.6.1`**；推荐搭配 **`orbit-x2v >= 0.8.0`** 以获取独立无头 CLI、像素风 TUI、Playbooks 与统一 `[orbit:perf]` 遥测。
+
 ## v0.7.0 — 2026-12-18
 
 - **SM120 `SageFP8` Attention Toggle & Auto Distilled `StepCache` Guard (`nodes.py`, `orbit_lifecycle.py`)**:
