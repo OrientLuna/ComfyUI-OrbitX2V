@@ -1,6 +1,6 @@
 # ComfyUI-OrbitX2V
 
-## v0.9.0 — Unreleased (Pre-release)
+## v0.9.0 — 2026-12-20
 
 - **Sparse Attention Controls & FastH3 `vsa2` Preset (`nodes.py`)**:
   - Exposed `sparse_attention` (`Sol-Attn` / `SLA` / `VSA2`) and FastH3 `vsa2` options with `cu128`/CPU fallback guards and diagnostic key `attn_diag["hook_installed"]`.

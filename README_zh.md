@@ -10,7 +10,7 @@
   <p><strong>在 ComfyUI 中生成视频或带声音的视频。</strong></p>
 
   <p>
-    <a href="CHANGELOG.md">v0.9.0 (预发布)</a>
+    <a href="CHANGELOG.md">v0.9.0</a>
     &nbsp;·&nbsp;
     <a href="#quickstart">安装</a>
     &nbsp;·&nbsp;

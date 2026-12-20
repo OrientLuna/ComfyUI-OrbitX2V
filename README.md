@@ -10,7 +10,7 @@
   <p><strong>Generate video or video with audio in ComfyUI.</strong></p>
 
   <p>
-    <a href="CHANGELOG.md">v0.9.0 (pre-release)</a>
+    <a href="CHANGELOG.md">v0.9.0</a>
     &nbsp;·&nbsp;
     <a href="#quickstart">Install</a>
     &nbsp;·&nbsp;
