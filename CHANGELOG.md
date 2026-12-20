@@ -27,7 +27,7 @@
 
 - **Adaptive Budget-Aware `OrbitX2VFastVAEDecode` Node & Dual Preview Workflow (`nodes.py`, `example_workflows/ui/orbitx2v_fast_vae_dual_preview.json`)**:
   - Added the `OrbitX2VFastVAEDecode` node (`auto` / `prefer_full_spatial` / `whole_clip` / `low_vram`, `vram_reserve_gb`, `max_retries`) backed by `orbit_x2v.vae_scheduler`, outputting `images` and rich JSON diagnostics (`decode_info_json`) alongside single-line `[orbit:perf]` telemetry.
-  - Added Swiss Aperture light/dark vector branding (`assets/brand/`) and refreshed EN/ZH READMEs with `v0.6.1` FastVAE (`-28.9%` LTX-2.5 / `3.60×` H3 INT8-ConvRot) & Zero-Repack Multi-LoRA NVFP4 highlights.
+  - Added Swiss Aperture light/dark vector branding (`assets/brand/`) and refreshed EN/ZH READMEs with `v0.6.1` FastVAE (`-28.9%` LTX-2.5; H3 90f `Comfy-Org INT8-ConvRot` VAE `3.85 s / 2.47 GiB` vs FP16 VAE `13.85 s / 5.40 GiB`) & 4-bit Multi-LoRA NVFP4 (`+3.7%`, no full-base dequantization on attach) highlights.
   - Minimum engine compatibility floor remains `orbit-x2v >= 0.5.4.1`; pair with **`orbit-x2v >= 0.6.1`** for `OrbitX2VFastVAEDecode` and `[orbit:perf]` telemetry.
 
 - **自适应预算 `OrbitX2VFastVAEDecode` 节点与双预览工作流（`nodes.py`、`example_workflows/ui/orbitx2v_fast_vae_dual_preview.json`）**：

@@ -7,49 +7,50 @@
 
   <h2>OrbitX2V for ComfyUI</h2>
 
-  <p><strong>在 ComfyUI 画布中高速运行大型视频生成模型（提速高达 1.70×）。</strong></p>
+  <p><strong>在 ComfyUI 中生成视频或带声音的视频。</strong></p>
 
   <p>
     <a href="CHANGELOG.md">v0.8.0</a>
     &nbsp;·&nbsp;
     <a href="#quickstart">安装</a>
     &nbsp;·&nbsp;
-    <a href="example_workflows/ui/orbitx2v_fast_vae_dual_preview.json"><strong>下载示例工作流</strong></a>
+    <a href="example_workflows/ui/orbitx2v_fast_vae_dual_preview.json"><strong>查看示例工作流</strong></a>
     &nbsp;·&nbsp;
     <a href="README.md">English</a>
   </p>
 
   <a href="#benchmarks">
     <picture>
-      <source media="(prefers-color-scheme: light)" srcset="assets/brand/hero_v070_light.png">
-      <source media="(prefers-color-scheme: dark)" srcset="assets/brand/hero_v070_dark.png">
-      <img src="assets/brand/hero_v070_dark.png"
+      <source media="(prefers-color-scheme: light)" srcset="assets/brand/comfy_hero_v080_light.png">
+      <source media="(prefers-color-scheme: dark)" srcset="assets/brand/comfy_hero_v080_dark.png">
+      <img src="assets/brand/comfy_hero_v080_dark.png"
            width="840"
-           alt="物理 10 GB 显卡下限与 RTX 5060 Ti 端到端 1.70 倍提速指标图">
+           alt="CMP 90HX 10 GB 跑通三个模型工作流；RTX 5060 Ti 16 GB 生成 MiniMini-H3 FL2VA NVFP4 音视频（124 帧、20 步）耗时 164.09 秒">
     </picture>
   </a>
 </div>
 
-- **最低 10 GB 显卡即可端到端跑通。** 保持 `ownership_mode="auto"`，显存充裕时交由 ComfyUI 原生托管，紧显存时自动切至零 Swap 流式加载（已在物理 10 GB 显卡跑通 HunyuanVideo 1.5、Wan2.2 A14B 与 MiniMini-H3）。
-- **全面适配 RTX 30 / 40 / 50 系与统一内存，并支持一键协同加速。** 全系 NVIDIA CUDA 显卡均可使用 `step_cache_thresh` 音画保护跳步与 `OrbitX2VFastVAEDecode` 自适应解码；RTX 50 系还可开启 `sage_fp8_attention` 获得最高 1.70× 端到端提速，蒸馏 4–8 步模型会自动受保护回退以防掉质。
+- **在 10 GB 物理显存上运行 ComfyUI 工作流。** 保留默认的 `ownership_mode="auto"`，显存充足时由 ComfyUI 管理模型，显存紧张时自动按块加载。已在 10 GB 卡（CMP 90HX）上跑通 HunyuanVideo 1.5、Wan2.2 A14B 和 MiniMini-H3 FL2VA。
+- **按显卡选量化权重。** RTX 30、40、50 系及统一内存设备可查硬件矩阵，选择对应配置支持的 W4A8、INT8 或 FP8 权重。RTX 50 系另有 Blackwell NVFP4 工作流，可启用 SageFP8 注意力。
+- **音视频采样和 VAE 解码可分别调节。** 用 `step_cache_thresh` 调节 AV StepCache 跳步阈值（可根据音频信号否决跳步），FastH3-Omni 等受保护的 4–8 步蒸馏模型会自动限制跳步；`OrbitX2VFastVAEDecode` 提供自适应 VAE 解码。
 
 <a id="demos"></a>
 
 ## 效果演示
 
-### 同一张 RTX 5060 Ti（16 GB），覆盖 MiniMax-H3 全衍生家族场景
+### RTX 5060 Ti 16 GB 上的 H3 音视频生成示例
 
 | MiniMini-H3-FL2VA NVFP4（首尾帧音视频） | MiniMini-H3-Ref2VA NVFP4（角色参考 + 英文对话） |
 | :---: | :---: |
 | <img src="assets/gifs/v070_scene_d_v070.gif" width="400" alt="MiniMini-H3-FL2VA 晨曦海岸高架桥"> | <img src="assets/gifs/v070_scene_e_sunrise_terminal.gif" width="400" alt="MiniMini-H3-Ref2VA 旭日站台英文敬礼"> |
-| **164.09 s（端到端 1.70× · 0 回退）** — 20 步协同加速 | **166.07 s（端到端 1.67× · 6 次音频否决）** — 语音口型同步 |
+| **164.09 秒** · 832 × 480 · 124 帧 · 20 步 | **166.07 秒** · 英文对白与口型同步；音频保护阻止了 6 次跳步 |
 
-| FastH3-Omni（8 步蒸馏极速成片） | MiniMini-H3-NVFP4 + 双 LoRA（零重打包直挂） |
+| FastH3-Omni（8 步蒸馏） | MiniMini-H3-NVFP4 + 双 LoRA |
 | :---: | :---: |
-| <img src="assets/gifs/v070_fasth3_8step_dawn.gif" width="400" alt="FastH3-Omni 8 步极速预览"> | <img src="assets/gifs/v061_h3_nvfp4_2lora.gif" width="400" alt="NVFP4 量化底座直挂双 LoRA"> |
-| **109.11 s · 124 帧** — 8 步直出，自动触发 VSA / 短步双防护 | **12.03 GiB 稳态（+3.7% 耗时）** — 4-bit 层直挂 2 LoRA 零反量化 |
+| <img src="assets/gifs/v070_fasth3_8step_dawn.gif" width="400" alt="FastH3-Omni 8 步输出"> | <img src="assets/gifs/v061_h3_nvfp4_2lora.gif" width="400" alt="NVFP4 双 LoRA 叠加"> |
+| **109.11 秒** · 124 帧 · 已触发短步保护 | 双 LoRA 耗时 **255.46 秒**，稳态显存 12.03 GiB（无 LoRA 时为 246.37 秒） |
 
-此外，工作流还支持 **Regen2K 1080p 3 步精修**与 **pi-H3 DWD 低显存加速**（物理 10 GB 独显峰值 **8.40 GiB**）；[点击查看对比原图与多家族矩阵 →](https://github.com/OrientLuna/OrbitX2V#demos)
+Regen2K 支持 1080p、3 步精修；MiniMini-H3 FL2VA 加载 pi-H3 DWD 后，在 10 GB 卡上生成 22 帧耗时 50.73 秒，采样峰值为 8.40 GiB。[对比原图与模型实测表 →](https://github.com/OrientLuna/OrbitX2V#demos)
 
 <a id="quickstart"></a>
 
@@ -70,7 +71,7 @@ python -m pip install -r requirements.txt
 安装完成后重启 ComfyUI。
 
 <details>
-<summary>Windows 便携版安装命令</summary>
+<summary>Windows 便携版：克隆节点后，在含 `python_embeded` 的根目录执行</summary>
 
 ```powershell
 .\python_embeded\python.exe -m pip install -U orbit-x2v
@@ -89,7 +90,7 @@ ComfyUI/models/
 └── loras/
 ```
 
-[获取 MiniMini-H3 权重](https://huggingface.co/OrientLuna) · [获取 NVFP4 权重](https://huggingface.co/OrientLuna/MiniMini-H3-NVFP4)
+[浏览 OrientLuna 发布的权重](https://huggingface.co/OrientLuna) · [MiniMini-H3-NVFP4](https://huggingface.co/OrientLuna/MiniMini-H3-NVFP4)
 
 ### 3. 导入工作流
 
@@ -109,12 +110,12 @@ ComfyUI/models/
 
 ## 支持的模型与硬件
 
-| 显存 | 已验证模型与下限示例 |
+| 显存 | 已验证模型与配置 |
 | :--- | :--- |
-| 10 GB（物理卡，约等于 RTX 3080 10 GB） | HunyuanVideo 1.5（6.33 GiB）、Wan2.2 A14B（7.02 GiB）、MiniMini-H3 轻量配置（8.40 GiB） |
-| 12 GB*（模拟限额） | MiniMini-H3 FL2VA（8.08 GiB）、NVFP4 FL2VA 端到端闭环（33/33 压测全通过） |
+| 10 GB（物理卡 CMP 90HX） | HunyuanVideo 1.5（6.33 GiB）、Wan2.2 A14B（7.02 GiB）、MiniMini-H3 FL2VA 56 帧（7.46 GiB）/ +DWD 22 帧（8.40 GiB） |
+| 12 GB*（16 GB 卡模拟限额） | MiniMini-H3 FL2VA（8.08 GiB）、NVFP4 FL2VA 完成 33/33 次测试 |
 | 16 GB | MiniMini-H3、LTX-2.5 22B（1536 × 896 两阶段）、LingBot-30B |
-| 20–48 GB | 更高分辨率及更多模型原生常驻配置 |
+| 24 GB（RTX 4090 D） | TriPrism 8 步 960 × 544（98.77 s）、LTX-2.5 22B 768 × 448（83.86 s） |
 
 \* 标有 `*` 的档位在物理 16 GB 显卡模拟显存上限条件下测得；运行需要 CUDA。
 
@@ -126,15 +127,24 @@ ComfyUI/models/
 
 RTX 5060 Ti · 16 GB
 
-| 测试 | 基线 | 优化后 | 变化 |
-| :--- | ---: | ---: | :--- |
-| MiniMini-H3 NVFP4 端到端（Scene D） | 278.27 s | **164.09 s** | **1.70× 端到端（−41.0%，0 回退）** |
-| MiniMini-H3 NVFP4 音画对话（Scene E） | 276.93 s | **166.07 s** | **1.67× 端到端（6 次音频否决）** |
-| LTX-2.5 22B VAE 解码 | 39.93 s | **28.40 s** | **耗时减少 28.9%（显存 −41.6%）** |
-| MiniMax-H3 VAE 解码 | 13.85 s | **3.85 s** | **3.60×（显存 −54.3%）** |
-| 量化底座叠加 2 个 LoRA | 246.37 s | **255.46 s** | **耗时仅增 3.7%（零反量化）** |
+### LoRA 挂载、DiT 采样与 VAE 解码
 
-[完整低显存下限、紧内存与画质数据 →](https://github.com/OrientLuna/OrbitX2V#benchmarks)
+| 测试项 | 配置 A | 配置 B | 测量范围 |
+| :--- | ---: | ---: | :--- |
+| 4-bit 底模挂载 LoRA | 无 LoRA：246.37 s（12.11 GiB） | 双 LoRA：**255.46 s（12.03 GiB）** | 耗时 +3.7%，挂载时无需整体反量化 |
+| MiniMini-H3 FL2VA NVFP4（124 帧，20 步） | 249.89 s（SDPA） | **197.02 s（SageFP8）** | 仅 DiT 采样阶段 |
+| LTX-2.5 22B 分块 VAE 解码（1536×896，97 帧） | 39.93 s（14.77 GiB） | **28.40 s（8.63 GiB）** | 仅 VAE 解码（耗时 −28.9%，解码阶段显存 −41.6%） |
+
+### MiniMini-H3 NVFP4 端到端耗时
+
+| 测试项 | FP16 VAE 基线 | SageFP8 + AV StepCache + Comfy-Org INT8-ConvRot VAE | 备注 |
+| :--- | ---: | ---: | :--- |
+| Scene D（FL2VA，832×480，124 帧，20 步） | 278.27 s | **164.09 s** | 端到端 |
+| Scene E（Ref2VA，832×480，124 帧，20 步） | 276.93 s | **166.07 s** | 端到端，音频保护阻止了 6 次跳步 |
+
+*H3，90 帧，仅 VAE 解码*：FP16 VAE 为 13.85 秒、5.40 GiB；Comfy-Org INT8-ConvRot VAE 为 3.85 秒、2.47 GiB。
+
+[完整低显存记录、紧主机内存与画质数据 →](https://github.com/OrientLuna/OrbitX2V#benchmarks)
 
 ## 文档
 
@@ -153,10 +163,8 @@ RTX 5060 Ti · 16 GB
 
 请使用 `example_workflows/ui/` 下的画布 JSON。`api/` 下的文件用于 API 请求。
 
-**为什么在 FastH3-Omni 上开启后没有跳步？**
+**为什么 FastH3-Omni 启用 AV StepCache 后没有跳步？**
 
-这是保护机制：`vsa_gate_active` 与短步蒸馏保护会自动接管 4–8 步权重以避免画质崩坏。请确认双仓均更新至 `v0.8.0`（`orbit-x2v >= 0.8.0`）并重启 ComfyUI。
+4–8 步蒸馏工作流可能触发短步保护。查看 `[orbit:perf]` 日志确认本次运行的保护状态。请确认 `ComfyUI-OrbitX2V` 已更新至 `v0.8.0`、`orbit-x2v >= 0.8.0`，并重启 ComfyUI。
 
 </details>
-
-[Apache-2.0](LICENSE)
