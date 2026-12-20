@@ -10,7 +10,7 @@
   <p><strong>Generate video or video with audio in ComfyUI.</strong></p>
 
   <p>
-    <a href="CHANGELOG.md">v0.8.0</a>
+    <a href="CHANGELOG.md">v0.9.0 (pre-release)</a>
     &nbsp;·&nbsp;
     <a href="#quickstart">Install</a>
     &nbsp;·&nbsp;
@@ -21,18 +21,18 @@
 
   <a href="#benchmarks">
     <picture>
-      <source media="(prefers-color-scheme: light)" srcset="assets/brand/comfy_hero_v080_light.png">
-      <source media="(prefers-color-scheme: dark)" srcset="assets/brand/comfy_hero_v080_dark.png">
-      <img src="assets/brand/comfy_hero_v080_dark.png"
+      <source media="(prefers-color-scheme: light)" srcset="assets/brand/comfy_hero_v090_light.png">
+      <source media="(prefers-color-scheme: dark)" srcset="assets/brand/comfy_hero_v090_dark.png">
+      <img src="assets/brand/comfy_hero_v090_dark.png"
            width="840"
-           alt="Three model workflows completed on a physical 10 GB CMP 90HX; MiniMini-H3 FL2VA NVFP4 124-frame 20-step AV generation completed in 164.09 s end to end on RTX 5060 Ti 16 GB">
+           alt="ComfyUI-OrbitX2V v0.9.0 Sol-Attn DiT-only benchmarks: RTX 5060 Ti 16 GB 249.89 s to 117.05 s, RTX 4090 D 24 GB 89.35 s to 42.82 s">
     </picture>
   </a>
 </div>
 
 - **Run ComfyUI workflows on 10 GB of physical VRAM.** With the default `ownership_mode="auto"`, ComfyUI manages the model when VRAM allows, and the node switches to block streaming when memory is tight. Tested on a 10 GB CMP 90HX with HunyuanVideo 1.5, Wan2.2 A14B, and MiniMini-H3 FL2VA.
 - **Choose quantized weights for your GPU.** For RTX 30, 40, and 50 series GPUs and unified-memory devices, check the hardware matrix for compatible W4A8, INT8, or FP8 configurations. RTX 50 series users can also run the Blackwell NVFP4 workflow and enable SageFP8 attention.
-- **Control sampling and VAE decoding separately.** Adjust the AV StepCache skip threshold with `step_cache_thresh` (it can veto skips using the audio signal). Short-step protection automatically limits skips for supported 4–8-step distilled models such as FastH3-Omni. The `OrbitX2VFastVAEDecode` node provides adaptive VAE decoding.
+- **Control sampling, sparse attention, and VAE decoding separately.** Choose `sparse_attention` (`Sol-Attn` / `SLA` / `VSA2`; note that sparse attention can alter composition and trajectories), tune AV StepCache with `step_cache_thresh` (4–8-step distilled models such as FastH3-Omni are protected automatically), and use `OrbitX2VFastVAEDecode` for adaptive VAE decoding.
 
 <a id="demos"></a>
 

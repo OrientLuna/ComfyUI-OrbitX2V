@@ -1,5 +1,15 @@
 # ComfyUI-OrbitX2V
 
+## v0.9.0 — Unreleased (Pre-release)
+
+- **Sparse Attention Controls & FastH3 `vsa2` Preset (`nodes.py`)**:
+  - Exposed `sparse_attention` (`Sol-Attn` / `SLA` / `VSA2`) and FastH3 `vsa2` options with `cu128`/CPU fallback guards and diagnostic key `attn_diag["hook_installed"]`.
+  - Minimum engine dependency floor remains **`orbit-x2v >= 0.6.1`**; pair with **`orbit-x2v >= 0.9.0`** for sparse attention backends, atomic mixed SVDQ LoRA attachment, and 42-block pruned H3 compatibility.
+
+- **稀疏注意力开关与 FastH3 `vsa2` 预设（`nodes.py`）**：
+  - 在节点暴露 `sparse_attention`（`Sol-Attn` / `SLA` / `VSA2`）与 FastH3 `vsa2` 预设，补齐 `cu128`/CPU 回退守卫，并将诊断键名规范为 `attn_diag["hook_installed"]`。
+  - 最低引擎依赖下限保持 **`orbit-x2v >= 0.6.1`**；建议搭配 **`orbit-x2v >= 0.9.0`** 使用完整稀疏注意力、原子混合 SVDQ LoRA 挂载与 42 块剪枝 H3 兼容性。
+
 ## v0.8.0 — 2026-12-20
 
 - **Frozen 12-Node Contract Verification & Expanded CI Matrix (`tests/test_v07_node_contract_snapshot.py`, `.github/workflows/test-unit.yml`)**:

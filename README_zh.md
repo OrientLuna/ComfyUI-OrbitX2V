@@ -10,7 +10,7 @@
   <p><strong>在 ComfyUI 中生成视频或带声音的视频。</strong></p>
 
   <p>
-    <a href="CHANGELOG.md">v0.8.0</a>
+    <a href="CHANGELOG.md">v0.9.0 (预发布)</a>
     &nbsp;·&nbsp;
     <a href="#quickstart">安装</a>
     &nbsp;·&nbsp;
@@ -21,18 +21,18 @@
 
   <a href="#benchmarks">
     <picture>
-      <source media="(prefers-color-scheme: light)" srcset="assets/brand/comfy_hero_v080_light.png">
-      <source media="(prefers-color-scheme: dark)" srcset="assets/brand/comfy_hero_v080_dark.png">
-      <img src="assets/brand/comfy_hero_v080_dark.png"
+      <source media="(prefers-color-scheme: light)" srcset="assets/brand/comfy_hero_v090_light.png">
+      <source media="(prefers-color-scheme: dark)" srcset="assets/brand/comfy_hero_v090_dark.png">
+      <img src="assets/brand/comfy_hero_v090_dark.png"
            width="840"
-           alt="CMP 90HX 10 GB 跑通三个模型工作流；RTX 5060 Ti 16 GB 生成 MiniMini-H3 FL2VA NVFP4 音视频（124 帧、20 步）耗时 164.09 秒">
+           alt="ComfyUI-OrbitX2V v0.9.0 Sol-Attn DiT 仅采样耗时对比：RTX 5060 Ti 16 GB 249.89 s → 117.05 s，RTX 4090 D 24 GB 89.35 s → 42.82 s">
     </picture>
   </a>
 </div>
 
 - **在 10 GB 物理显存上运行 ComfyUI 工作流。** 保留默认的 `ownership_mode="auto"`，显存充足时由 ComfyUI 管理模型，显存紧张时自动按块加载。已在 10 GB 卡（CMP 90HX）上跑通 HunyuanVideo 1.5、Wan2.2 A14B 和 MiniMini-H3 FL2VA。
 - **按显卡选量化权重。** RTX 30、40、50 系及统一内存设备可查硬件矩阵，选择对应配置支持的 W4A8、INT8 或 FP8 权重。RTX 50 系另有 Blackwell NVFP4 工作流，可启用 SageFP8 注意力。
-- **音视频采样和 VAE 解码可分别调节。** 用 `step_cache_thresh` 调节 AV StepCache 跳步阈值（可根据音频信号否决跳步），FastH3-Omni 等受保护的 4–8 步蒸馏模型会自动限制跳步；`OrbitX2VFastVAEDecode` 提供自适应 VAE 解码。
+- **音视频采样、稀疏注意力与 VAE 解码可分别调节。** 支持 `sparse_attention`（`Sol-Attn` / `SLA` / `VSA2`，注：稀疏注意力可能改变构图与轨迹）；用 `step_cache_thresh` 调节 AV StepCache 跳步阈值（FastH3-Omni 等受保护的 4–8 步蒸馏模型会自动限制跳步）；`OrbitX2VFastVAEDecode` 提供自适应 VAE 解码。
 
 <a id="demos"></a>
 
